@@ -1,18 +1,27 @@
 import { App, Modal, Notice } from "obsidian";
 import type { AuditController } from "../audit/audit-controller";
 import type { AuditBranch, AuditCommit, GitHistoryReader } from "../git/types";
-import { buildCommitGraph, getBranchColor, type GraphNode } from "./commit-graph";
-import { type PreviewViewMode, renderCommitPreview } from "./diff-preview-renderer";
-import { renderCommitGraphSvg, updateGraphSvgSelection } from "./graph-svg-renderer";
+import { buildCommitGraph, getBranchColor } from "./commit-graph";
+import { type PreviewTarget, type PreviewViewMode, renderCommitPreview } from "./diff-preview-renderer";
+import {
+  renderCommitGraphSvg,
+  renderLinearTimelineSvg,
+  updateGraphSvgSelection,
+} from "./graph-svg-renderer";
+import { buildLinearTimeline } from "./linear-timeline";
 
 const LOG_PAGE_SIZE = 200;
+type HistoryViewMode = "linear" | "graph";
 
 /**
  * Modal de inspeção do histórico de auditoria da nota ativa.
- * Suporta paginação incremental e atualização de seleção in-place sem reconstruir o DOM.
+ * Modo padrão `linear` (branch virtual unificada com passos de `Ctrl+Z` repetidos)
+ * com alternância para o modo `graph` (grafo multi-branch real).
  */
 export class AuditHistoryModal extends Modal {
-  private selectedCommitSha: string | null = null;
+  private historyMode: HistoryViewMode = "linear";
+  private selectedKey: string | null = null;
+  private activeKey: string | null = null;
   private viewMode: PreviewViewMode = "diff";
   private logLimit = LOG_PAGE_SIZE;
   private hasMoreCommits = false;
@@ -20,8 +29,8 @@ export class AuditHistoryModal extends Modal {
   private logsByBranch = new Map<string, AuditCommit[]>();
   private activeBranch: string | null = null;
   private activeCommitSha: string | null = null;
-  private nodeBySha = new Map<string, GraphNode>();
-  private rowBySha = new Map<string, HTMLElement>();
+  private targetByKey = new Map<string, PreviewTarget>();
+  private rowByKey = new Map<string, HTMLElement>();
   private graphSvg: SVGSVGElement | null = null;
   private previewPane: HTMLElement | null = null;
 
@@ -41,15 +50,14 @@ export class AuditHistoryModal extends Modal {
     this.branches = state.branches;
     this.activeBranch = state.activeBranch;
     this.activeCommitSha = state.activeCommitSha;
-    this.selectedCommitSha = state.activeCommitSha ?? this.branches[this.branches.length - 1]?.tipSha ?? null;
 
     await this.loadLogs();
     this.render();
   }
 
   onClose(): void {
-    this.nodeBySha.clear();
-    this.rowBySha.clear();
+    this.targetByKey.clear();
+    this.rowByKey.clear();
     this.graphSvg = null;
     this.previewPane = null;
     this.contentEl.empty();
@@ -75,21 +83,14 @@ export class AuditHistoryModal extends Modal {
     const prevScrollTop = prevGraphPane?.scrollTop ?? 0;
     const prevScrollLeft = prevGraphPane?.scrollLeft ?? 0;
 
-    this.nodeBySha.clear();
-    this.rowBySha.clear();
+    this.targetByKey.clear();
+    this.rowByKey.clear();
     this.graphSvg = null;
 
     contentEl.empty();
     contentEl.addClass("audit-history-modal");
 
-    const header = contentEl.createDiv({ cls: "audit-modal-header" });
-    header.createEl("h2", { text: "Histórico de Auditoria" });
-    header.createDiv({
-      cls: "audit-modal-meta",
-      text: `Arquivo: ${this.vaultPath} | Branch ativa: ${this.activeBranch ?? "-"} | Commit: ${
-        this.activeCommitSha ? this.activeCommitSha.slice(0, 7) : "-"
-      }`,
-    });
+    this.renderTopBar(contentEl);
 
     if (this.branches.length === 0) {
       contentEl.createDiv({
@@ -99,53 +100,203 @@ export class AuditHistoryModal extends Modal {
       return;
     }
 
-    const graph = buildCommitGraph(this.branches, this.logsByBranch);
-    const branchLaneMap = new Map<string, number>();
-    this.branches.forEach((b, idx) => branchLaneMap.set(b.name, idx));
-
     const body = contentEl.createDiv({ cls: "audit-modal-body" });
     const graphPane = body.createDiv({ cls: "audit-graph-pane" });
     const previewPane = body.createDiv({ cls: "audit-preview-pane" });
     this.previewPane = previewPane;
 
-    if (graph.rowCount === 0) {
+    if (this.historyMode === "linear") {
+      this.renderLinearPane(graphPane);
+    } else {
+      this.renderGraphPane(graphPane);
+    }
+
+    if (this.hasMoreCommits) {
+      const loadMoreBtn = graphPane.createEl("button", {
+        cls: "audit-load-more-btn",
+        text: "Carregar mais commits",
+      });
+      loadMoreBtn.addEventListener("click", async () => {
+        loadMoreBtn.disabled = true;
+        loadMoreBtn.setText("Carregando...");
+        this.logLimit += LOG_PAGE_SIZE;
+        await this.loadLogs();
+        this.render();
+      });
+    }
+
+    const selectedTarget = this.selectedKey ? (this.targetByKey.get(this.selectedKey) ?? null) : null;
+    this.mountPreview(previewPane, selectedTarget);
+
+    graphPane.scrollTop = prevScrollTop;
+    graphPane.scrollLeft = prevScrollLeft;
+  }
+
+  private renderTopBar(contentEl: HTMLElement): void {
+    const topBar = contentEl.createDiv({ cls: "audit-modal-topbar" });
+    const headerLeft = topBar.createDiv({ cls: "audit-modal-header" });
+    headerLeft.createEl("h2", { text: "Histórico de Auditoria" });
+    headerLeft.createDiv({
+      cls: "audit-modal-meta",
+      text: `Arquivo: ${this.vaultPath} | Branch ativa: ${this.activeBranch ?? "-"} | Commit: ${
+        this.activeCommitSha ? this.activeCommitSha.slice(0, 7) : "-"
+      } | Branches: ${this.branches.length}`,
+    });
+
+    if (this.branches.length === 0) return;
+
+    const modeSwitch = topBar.createDiv({ cls: "audit-view-toggle" });
+    const linearBtn = modeSwitch.createEl("button", {
+      cls: "audit-toggle-btn",
+      text: "Linear",
+    });
+    if (this.historyMode === "linear") linearBtn.addClass("is-active");
+    linearBtn.addEventListener("click", () => {
+      if (this.historyMode !== "linear") {
+        this.historyMode = "linear";
+        this.selectedKey = null;
+        this.render();
+      }
+    });
+
+    const graphBtn = modeSwitch.createEl("button", {
+      cls: "audit-toggle-btn",
+      text: "Grafo",
+    });
+    if (this.historyMode === "graph") graphBtn.addClass("is-active");
+    graphBtn.addEventListener("click", () => {
+      if (this.historyMode !== "graph") {
+        this.historyMode = "graph";
+        this.selectedKey = this.activeCommitSha;
+        this.render();
+      }
+    });
+  }
+
+  private renderLinearPane(graphPane: HTMLElement): void {
+    const timeline = buildLinearTimeline(this.branches, this.logsByBranch, this.activeCommitSha);
+    if (timeline.rowCount === 0) {
       graphPane.createDiv({ cls: "audit-empty", text: "Nenhum commit nesta visualização." });
-      this.mountPreview(previewPane, null);
       return;
     }
 
+    const activeStep = timeline.steps.find((s) => s.isActive);
+    this.activeKey = activeStep?.stepId ?? null;
+    if (!this.selectedKey || !timeline.steps.some((s) => s.stepId === this.selectedKey)) {
+      this.selectedKey = this.activeKey ?? timeline.steps[0].stepId;
+    }
+
+    const branchLaneMap = new Map<string, number>();
+    this.branches.forEach((b, idx) => branchLaneMap.set(b.name, idx));
+
+    const container = graphPane.createDiv({ cls: "audit-graph-container" });
+    const svg = renderLinearTimelineSvg(timeline, {
+      selectedStepId: this.selectedKey,
+      onSelectStep: (stepId) => this.selectItem(stepId),
+    });
+    this.graphSvg = svg;
+    container.appendChild(svg);
+
+    const rowsList = container.createDiv({ cls: "audit-graph-rows" });
+    for (const step of timeline.steps) {
+      this.targetByKey.set(step.stepId, {
+        selectionKey: step.stepId,
+        commit: step.commit,
+        branchName: step.branchName,
+        diffBaseSha: step.diffBaseSha,
+        isUndoRepeat: step.isUndoRepeat,
+      });
+
+      const rowEl = rowsList.createDiv({ cls: "audit-commit-row" });
+      if (step.isUndoRepeat) {
+        rowEl.addClass("is-undo-step");
+      }
+      if (step.stepId === this.selectedKey) {
+        rowEl.addClass("is-selected");
+      }
+      this.rowByKey.set(step.stepId, rowEl);
+
+      const topRow = rowEl.createDiv({ cls: "audit-commit-top" });
+      const shaSpan = topRow.createSpan({
+        cls: "audit-commit-sha",
+        text: step.commit.sha.slice(0, 7),
+      });
+      shaSpan.style.color = step.color;
+
+      if (step.isActive) {
+        topRow.createSpan({ cls: "audit-badge is-current", text: "ATUAL" });
+      }
+      if (step.isUndoRepeat) {
+        topRow.createSpan({ cls: "audit-badge is-undo", text: "↩ Ctrl+Z" });
+      }
+      for (const tipBranch of step.tipOfBranches) {
+        const tipBadge = topRow.createSpan({
+          cls: "audit-badge is-tip",
+          text: `PONTA #${tipBranch.sequence}`,
+        });
+        const tipLane = branchLaneMap.get(tipBranch.name) ?? 0;
+        tipBadge.style.borderColor = getBranchColor(tipLane);
+      }
+
+      const msgText = step.isUndoRepeat
+        ? `Retorno para ${step.commit.sha.slice(0, 7)} — ${step.commit.message || "(sem mensagem)"}`
+        : step.commit.message || "(sem mensagem)";
+      const msgEl = rowEl.createDiv({ cls: "audit-commit-msg", text: msgText });
+      msgEl.setAttr("title", msgText);
+      rowEl.createDiv({ cls: "audit-commit-date", text: step.commit.timestamp });
+
+      rowEl.addEventListener("click", () => this.selectItem(step.stepId));
+    }
+  }
+
+  private renderGraphPane(graphPane: HTMLElement): void {
+    const graph = buildCommitGraph(this.branches, this.logsByBranch);
+    if (graph.rowCount === 0) {
+      graphPane.createDiv({ cls: "audit-empty", text: "Nenhum commit nesta visualização." });
+      return;
+    }
+
+    this.activeKey = this.activeCommitSha;
+    if (!this.selectedKey || !graph.nodes.some((n) => n.commit.sha === this.selectedKey)) {
+      this.selectedKey = this.activeCommitSha ?? graph.nodes[0].commit.sha;
+    }
+
+    const branchLaneMap = new Map<string, number>();
+    this.branches.forEach((b, idx) => branchLaneMap.set(b.name, idx));
+
     const graphContainer = graphPane.createDiv({ cls: "audit-graph-container" });
     const svg = renderCommitGraphSvg(graph, {
-      selectedCommitSha: this.selectedCommitSha,
+      selectedCommitSha: this.selectedKey,
       activeCommitSha: this.activeCommitSha,
-      onSelectCommit: (sha) => this.selectCommit(sha),
+      onSelectCommit: (sha) => this.selectItem(sha),
     });
     this.graphSvg = svg;
     graphContainer.appendChild(svg);
 
     const rowsList = graphContainer.createDiv({ cls: "audit-graph-rows" });
-    let selectedNode: GraphNode | null = null;
-
     for (const node of graph.nodes) {
-      this.nodeBySha.set(node.commit.sha, node);
-      if (node.commit.sha === this.selectedCommitSha) {
-        selectedNode = node;
-      }
+      const sha = node.commit.sha;
+      this.targetByKey.set(sha, {
+        selectionKey: sha,
+        commit: node.commit,
+        branchName: node.branchName,
+        diffBaseSha: node.commit.parentSha,
+      });
 
       const rowEl = rowsList.createDiv({ cls: "audit-commit-row" });
-      this.rowBySha.set(node.commit.sha, rowEl);
-      if (node.commit.sha === this.selectedCommitSha) {
+      this.rowByKey.set(sha, rowEl);
+      if (sha === this.selectedKey) {
         rowEl.addClass("is-selected");
       }
 
       const topRow = rowEl.createDiv({ cls: "audit-commit-top" });
       const shaSpan = topRow.createSpan({
         cls: "audit-commit-sha",
-        text: node.commit.sha.slice(0, 7),
+        text: sha.slice(0, 7),
       });
       shaSpan.style.color = node.color;
 
-      if (node.commit.sha === this.activeCommitSha) {
+      if (sha === this.activeCommitSha) {
         topRow.createSpan({ cls: "audit-badge is-current", text: "ATUAL" });
       }
 
@@ -165,55 +316,37 @@ export class AuditHistoryModal extends Modal {
       msgEl.setAttr("title", node.commit.message);
       rowEl.createDiv({ cls: "audit-commit-date", text: node.commit.timestamp });
 
-      rowEl.addEventListener("click", () => this.selectCommit(node.commit.sha));
+      rowEl.addEventListener("click", () => this.selectItem(sha));
     }
-
-    if (this.hasMoreCommits) {
-      const loadMoreBtn = graphPane.createEl("button", {
-        cls: "audit-load-more-btn",
-        text: "Carregar mais commits",
-      });
-      loadMoreBtn.addEventListener("click", async () => {
-        loadMoreBtn.disabled = true;
-        loadMoreBtn.setText("Carregando...");
-        this.logLimit += LOG_PAGE_SIZE;
-        await this.loadLogs();
-        this.render();
-      });
-    }
-
-    this.mountPreview(previewPane, selectedNode);
-    graphPane.scrollTop = prevScrollTop;
-    graphPane.scrollLeft = prevScrollLeft;
   }
 
-  private selectCommit(commitSha: string): void {
-    if (this.selectedCommitSha === commitSha) return;
+  private selectItem(key: string): void {
+    if (this.selectedKey === key) return;
 
-    if (this.selectedCommitSha) {
-      this.rowBySha.get(this.selectedCommitSha)?.removeClass("is-selected");
+    if (this.selectedKey) {
+      this.rowByKey.get(this.selectedKey)?.removeClass("is-selected");
     }
-    this.selectedCommitSha = commitSha;
-    this.rowBySha.get(commitSha)?.addClass("is-selected");
+    this.selectedKey = key;
+    this.rowByKey.get(key)?.addClass("is-selected");
 
     if (this.graphSvg) {
-      updateGraphSvgSelection(this.graphSvg, this.selectedCommitSha, this.activeCommitSha);
+      updateGraphSvgSelection(this.graphSvg, this.selectedKey, this.activeKey);
     }
     if (this.previewPane) {
-      this.mountPreview(this.previewPane, this.nodeBySha.get(commitSha) ?? null);
+      this.mountPreview(this.previewPane, this.targetByKey.get(key) ?? null);
     }
   }
 
-  private mountPreview(container: HTMLElement, selectedNode: GraphNode | null): void {
+  private mountPreview(container: HTMLElement, target: PreviewTarget | null): void {
     renderCommitPreview(container, {
       vaultPath: this.vaultPath,
       reader: this.reader,
-      selectedNode,
+      target,
       getViewMode: () => this.viewMode,
       setViewMode: (mode) => {
         this.viewMode = mode;
       },
-      isStillSelected: (sha, mode) => this.selectedCommitSha === sha && this.viewMode === mode,
+      isStillSelected: (key, mode) => this.selectedKey === key && this.viewMode === mode,
       onCheckout: async (branchName, commitSha) => {
         const res = await this.controller.checkoutCommit(this.vaultPath, branchName, commitSha);
         if (!res) {

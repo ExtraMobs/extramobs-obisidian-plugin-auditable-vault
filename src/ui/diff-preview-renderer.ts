@@ -1,16 +1,23 @@
-import type { GitHistoryReader } from "../git/types";
-import type { GraphNode } from "./commit-graph";
+import type { AuditCommit, GitHistoryReader } from "../git/types";
 import { computeDiffStats, computeLineDiff, type InlineSegment } from "./text-diff";
 
 export type PreviewViewMode = "diff" | "full";
 
+export interface PreviewTarget {
+  selectionKey: string;
+  commit: AuditCommit;
+  branchName: string;
+  diffBaseSha: string | null;
+  isUndoRepeat?: boolean;
+}
+
 export interface CommitPreviewOptions {
   vaultPath: string;
   reader: GitHistoryReader;
-  selectedNode: GraphNode | null;
+  target: PreviewTarget | null;
   getViewMode: () => PreviewViewMode;
   setViewMode: (mode: PreviewViewMode) => void;
-  isStillSelected: (commitSha: string, mode: PreviewViewMode) => boolean;
+  isStillSelected: (selectionKey: string, mode: PreviewViewMode) => boolean;
   onCheckout: (branchName: string, commitSha: string) => Promise<void>;
 }
 
@@ -23,22 +30,21 @@ export function renderCommitPreview(
   options: CommitPreviewOptions
 ): void {
   container.empty();
-  const { selectedNode, reader, vaultPath } = options;
+  const { target, reader, vaultPath } = options;
 
-  if (!selectedNode) {
-    container.createDiv({ cls: "audit-empty", text: "Selecione um commit no grafo para visualizar." });
+  if (!target) {
+    container.createDiv({ cls: "audit-empty", text: "Selecione um ponto no histórico para visualizar." });
     return;
   }
 
-  const branchName = selectedNode.branchName;
-  const commitSha = selectedNode.commit.sha;
-  const parentSha = selectedNode.commit.parentSha;
+  const { selectionKey, branchName, commit, diffBaseSha, isUndoRepeat } = target;
+  const commitSha = commit.sha;
   const mode = options.getViewMode();
 
   const actions = container.createDiv({ cls: "audit-preview-actions" });
   actions.createSpan({
     cls: "audit-preview-title",
-    text: `${branchName} @ ${commitSha.slice(0, 7)}`,
+    text: `${branchName} @ ${commitSha.slice(0, 7)}${isUndoRepeat ? " (↩ Ctrl+Z)" : ""}`,
   });
 
   const controls = actions.createDiv({ cls: "audit-preview-controls" });
@@ -81,7 +87,7 @@ export function renderCommitPreview(
 
   if (mode === "full") {
     void reader.readFileAtCommit(vaultPath, commitSha).then((content) => {
-      if (!options.isStillSelected(commitSha, "full")) return;
+      if (!options.isStillSelected(selectionKey, "full")) return;
       bodyEl.empty();
       bodyEl.createEl("pre", {
         cls: "audit-preview-content",
@@ -93,9 +99,9 @@ export function renderCommitPreview(
 
   void Promise.all([
     reader.readFileAtCommit(vaultPath, commitSha),
-    parentSha ? reader.readFileAtCommit(vaultPath, parentSha) : Promise.resolve(""),
+    diffBaseSha ? reader.readFileAtCommit(vaultPath, diffBaseSha) : Promise.resolve(""),
   ]).then(([currentContent, parentContent]) => {
-    if (!options.isStillSelected(commitSha, "diff")) return;
+    if (!options.isStillSelected(selectionKey, "diff")) return;
     bodyEl.empty();
 
     if (currentContent === null) {

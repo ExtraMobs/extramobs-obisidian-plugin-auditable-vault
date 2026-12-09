@@ -24,7 +24,7 @@ Plugin de arquivamento e auditoria robusto para o Obsidian com versionamento int
 - `src/git/`: camada de abstração Git segregada por responsabilidade (`types.ts`, `branch-naming.ts`, `memfs-disk-sync.ts`, `wasm-runtime.ts`, `git-object-reader.ts`, `git-ref-store.ts`, `wasm-git-engine.ts`).
 - `src/audit/`: orquestração do versionamento reativo (`draft-queue.ts`, `audit-controller.ts`).
 - `src/editor/`: extensão reativa do CodeMirror 6 (`cm6-audit-extension.ts`).
-- `src/ui/`: modal de histórico e renderizadores dedicados (`audit-modal.ts`, `commit-graph.ts`, `graph-svg-renderer.ts`, `diff-preview-renderer.ts`, `text-diff.ts`).
+- `src/ui/`: modal de histórico e renderizadores dedicados (`audit-modal.ts`, `linear-timeline.ts`, `commit-graph.ts`, `graph-svg-renderer.ts`, `diff-preview-renderer.ts`, `text-diff.ts`).
 - `src/settings/`: configuração, saneamento e aba de ajustes (`audit-settings.ts`).
 - `ARCHITECTURE_AUDIT.md`: análise de pendências, correções e investigações futuras.
 - `styles.css`: estilos customizados do plugin.

@@ -14,6 +14,7 @@ let branchNaming;
 let WasmGitEngine;
 let AuditController;
 let buildCommitGraph;
+let buildLinearTimeline;
 let computeLineDiff;
 let computeDiffStats;
 let AsyncSerialQueue;
@@ -61,6 +62,7 @@ export { createAuditEditorExtension } from ${JSON.stringify(join(projectRoot, "s
 export { EditorState } from "@codemirror/state";
 export { history, undo, redo } from "@codemirror/commands";
 export { buildCommitGraph } from ${JSON.stringify(join(projectRoot, "src/ui/commit-graph.ts"))};
+export { buildLinearTimeline } from ${JSON.stringify(join(projectRoot, "src/ui/linear-timeline.ts"))};
 export { computeLineDiff, computeDiffStats } from ${JSON.stringify(join(projectRoot, "src/ui/text-diff.ts"))};
 `
   );
@@ -88,6 +90,7 @@ export { computeLineDiff, computeDiffStats } from ${JSON.stringify(join(projectR
   WasmGitEngine = loaded.WasmGitEngine;
   AuditController = loaded.AuditController;
   buildCommitGraph = loaded.buildCommitGraph;
+  buildLinearTimeline = loaded.buildLinearTimeline;
   computeLineDiff = loaded.computeLineDiff;
   computeDiffStats = loaded.computeDiffStats;
   AsyncSerialQueue = loaded.AsyncSerialQueue;
@@ -866,5 +869,63 @@ describe("Double native undo after parent fallback & sanitizeSettings & CM6 exte
     assert.equal(events[0][3], "v1 a");
     assert.ok(events.some((e) => e[0] === "undo" && e[3] === "v1"));
     assert.ok(events.some((e) => e[0] === "redo" && e[2] === "v1 a b"));
+  });
+});
+
+describe("linear-timeline", () => {
+  it("unifies bifurcated branches linearly with step-by-step Ctrl+Z hash repeats", () => {
+    const mkCommit = (sha, parentSha, msg) => ({
+      sha,
+      parentSha,
+      message: msg,
+      timestamp: "2026-12-09 09:30:00",
+      author: "Audit",
+    });
+
+    const branches = [
+      { name: "Nota.md/1", pathKey: "Nota.md", sequence: 1, tipSha: "c3" },
+      { name: "Nota.md/2", pathKey: "Nota.md", sequence: 2, tipSha: "c5" },
+    ];
+    const logs = new Map([
+      ["Nota.md/1", [mkCommit("c3", "c2", "e3"), mkCommit("c2", "c1", "e2"), mkCommit("c1", null, "init")]],
+      [
+        "Nota.md/2",
+        [
+          mkCommit("c5", "c4", "e5"),
+          mkCommit("c4", "c1", "e4"),
+          mkCommit("c1", null, "init"),
+        ],
+      ],
+    ]);
+
+    // Passo a passo: c1 -> c2 -> c3 -> (Ctrl+Z c2) -> (Ctrl+Z c1) -> c4 -> c5
+    const layout = buildLinearTimeline(branches, logs, "c5");
+    assert.equal(layout.rowCount, 7);
+
+    // Ordem bottom-up: row 0 é o mais recente (c5), row 6 é a raiz (c1)
+    const chronological = [...layout.steps].reverse();
+    assert.deepEqual(
+      chronological.map((s) => [s.commit.sha, s.isUndoRepeat, s.diffBaseSha]),
+      [
+        ["c1", false, null],
+        ["c2", false, "c1"],
+        ["c3", false, "c2"],
+        ["c2", true, "c3"],
+        ["c1", true, "c2"],
+        ["c4", false, "c1"],
+        ["c5", false, "c4"],
+      ]
+    );
+    assert.equal(chronological[6].isActive, true);
+    assert.equal(layout.edges.filter((e) => e.isUndoEdge).length, 2);
+
+    // Quando usuário deu Ctrl+Z até c4 sem editar ainda: adiciona retorno virtual para c4 no topo
+    const afterUndoLayout = buildLinearTimeline(branches, logs, "c4");
+    assert.equal(afterUndoLayout.rowCount, 8);
+    const topStep = afterUndoLayout.steps[0];
+    assert.equal(topStep.commit.sha, "c4");
+    assert.equal(topStep.isUndoRepeat, true);
+    assert.equal(topStep.diffBaseSha, "c5");
+    assert.equal(topStep.isActive, true);
   });
 });

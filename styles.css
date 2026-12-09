@@ -15,6 +15,14 @@
   min-height: 0;
 }
 
+.audit-modal-topbar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+}
+
 .audit-modal-header h2 {
   margin: 0 0 4px 0;
 }
@@ -86,6 +94,10 @@
   background-color: var(--background-modifier-hover);
 }
 
+.audit-commit-row.is-undo-step {
+  background-color: color-mix(in srgb, var(--color-orange, #f59e0b) 6%, transparent);
+}
+
 .audit-commit-row.is-selected {
   background-color: var(--background-secondary);
   border-left: 3px solid var(--interactive-accent);
@@ -121,6 +133,11 @@
   background-color: var(--background-secondary);
   border: 1px solid var(--background-modifier-border);
   color: var(--text-normal);
+}
+
+.audit-badge.is-undo {
+  background-color: color-mix(in srgb, var(--color-orange, #f59e0b) 18%, transparent);
+  color: var(--color-orange, #f59e0b);
 }
 
 .audit-commit-msg {
