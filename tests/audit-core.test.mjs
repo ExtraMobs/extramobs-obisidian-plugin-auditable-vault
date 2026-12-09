@@ -383,4 +383,15 @@ describe("text-diff", () => {
       { kind: "add", text: "o, do git" },
     ]);
   });
+
+  it("groups unrelated edits without splitting on whitespace-only equal bridges", () => {
+    const rows = computeLineDiff("Se eu testar com Lorem ipsum da certo?", "Talvezs n");
+    assert.equal(rows.length, 1);
+    const row = rows[0];
+    assert.equal(row.type, "modified");
+    assert.deepEqual(row.unifiedSegments, [
+      { kind: "del", text: "Se eu testar com Lorem ipsum da certo?" },
+      { kind: "add", text: "Talvezs n" },
+    ]);
+  });
 });

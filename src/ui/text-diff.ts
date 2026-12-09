@@ -100,8 +100,59 @@ function coalesceSegments(segments: InlineSegment[]): InlineSegment[] {
   return out;
 }
 
-function refineUnifiedSegments(segments: InlineSegment[]): InlineSegment[] {
+function collapseWhitespaceEqualBridges(segments: InlineSegment[]): InlineSegment[] {
   const coalesced = coalesceSegments(segments);
+  const expanded: InlineSegment[] = [];
+
+  for (let i = 0; i < coalesced.length; i++) {
+    const seg = coalesced[i];
+    const prev = coalesced[i - 1];
+    const next = coalesced[i + 1];
+
+    if (
+      seg.kind === "equal" &&
+      seg.text.trim().length === 0 &&
+      prev &&
+      next &&
+      prev.kind !== "equal" &&
+      next.kind !== "equal"
+    ) {
+      expanded.push({ text: seg.text, kind: "del" });
+      expanded.push({ text: seg.text, kind: "add" });
+    } else {
+      expanded.push(seg);
+    }
+  }
+
+  // Agrupa corridas contíguas de del/add em um bloco del seguido de um bloco add
+  const normalized: InlineSegment[] = [];
+  let idx = 0;
+  while (idx < expanded.length) {
+    if (expanded[idx].kind === "equal") {
+      normalized.push(expanded[idx]);
+      idx++;
+      continue;
+    }
+
+    let delText = "";
+    let addText = "";
+    while (idx < expanded.length && expanded[idx].kind !== "equal") {
+      if (expanded[idx].kind === "del") {
+        delText += expanded[idx].text;
+      } else {
+        addText += expanded[idx].text;
+      }
+      idx++;
+    }
+    if (delText.length > 0) normalized.push({ text: delText, kind: "del" });
+    if (addText.length > 0) normalized.push({ text: addText, kind: "add" });
+  }
+
+  return normalized;
+}
+
+function refineUnifiedSegments(segments: InlineSegment[]): InlineSegment[] {
+  const coalesced = collapseWhitespaceEqualBridges(segments);
   const out: InlineSegment[] = [];
 
   let i = 0;
