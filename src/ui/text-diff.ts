@@ -100,6 +100,63 @@ function coalesceSegments(segments: InlineSegment[]): InlineSegment[] {
   return out;
 }
 
+function refineUnifiedSegments(segments: InlineSegment[]): InlineSegment[] {
+  const coalesced = coalesceSegments(segments);
+  const out: InlineSegment[] = [];
+
+  let i = 0;
+  while (i < coalesced.length) {
+    const cur = coalesced[i];
+    const next = coalesced[i + 1];
+
+    if (cur.kind === "del" && next && next.kind === "add") {
+      const a = cur.text;
+      const b = next.text;
+      const minLen = Math.min(a.length, b.length);
+
+      let prefixLen = 0;
+      while (prefixLen < minLen && a[prefixLen] === b[prefixLen]) {
+        prefixLen++;
+      }
+
+      let suffixLen = 0;
+      while (
+        suffixLen < minLen - prefixLen &&
+        a[a.length - 1 - suffixLen] === b[b.length - 1 - suffixLen]
+      ) {
+        suffixLen++;
+      }
+
+      const usePrefix = prefixLen >= 2 ? prefixLen : 0;
+      const useSuffix = suffixLen >= 2 ? suffixLen : 0;
+
+      if (usePrefix > 0 || useSuffix > 0) {
+        if (usePrefix > 0) {
+          out.push({ text: a.slice(0, usePrefix), kind: "equal" });
+        }
+        const delMid = a.slice(usePrefix, a.length - useSuffix);
+        if (delMid.length > 0) {
+          out.push({ text: delMid, kind: "del" });
+        }
+        const addMid = b.slice(usePrefix, b.length - useSuffix);
+        if (addMid.length > 0) {
+          out.push({ text: addMid, kind: "add" });
+        }
+        if (useSuffix > 0) {
+          out.push({ text: a.slice(a.length - useSuffix), kind: "equal" });
+        }
+        i += 2;
+        continue;
+      }
+    }
+
+    out.push(cur);
+    i++;
+  }
+
+  return coalesceSegments(out);
+}
+
 export function computeInlineDiff(
   oldLine: string,
   newLine: string
@@ -133,7 +190,7 @@ export function computeInlineDiff(
   return {
     oldSegments: coalesceSegments(oldSegments),
     newSegments: coalesceSegments(newSegments),
-    unifiedSegments: coalesceSegments(unifiedSegments),
+    unifiedSegments: refineUnifiedSegments(unifiedSegments),
   };
 }
 

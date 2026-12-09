@@ -288,4 +288,16 @@ describe("text-diff", () => {
     assert.ok(modRow.unifiedSegments.some((s) => s.kind === "del" && s.text.includes("antigo")));
     assert.ok(modRow.unifiedSegments.some((s) => s.kind === "add" && s.text.includes("novo")));
   });
+
+  it("reuses common sub-word prefixes and suffixes when refining inline diffs", () => {
+    const rows = computeLineDiff("testando versionamentr", "testando versionamento, do git");
+    assert.equal(rows.length, 1);
+    const row = rows[0];
+    assert.equal(row.type, "modified");
+    assert.deepEqual(row.unifiedSegments, [
+      { kind: "equal", text: "testando versionament" },
+      { kind: "del", text: "r" },
+      { kind: "add", text: "o, do git" },
+    ]);
+  });
 });
