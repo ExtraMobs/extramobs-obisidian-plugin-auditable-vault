@@ -2,6 +2,7 @@ import { App, Modal, Notice } from "obsidian";
 import type { AuditController } from "../audit/audit-controller";
 import type { AuditBranch, AuditCommit, IGitAuditEngine } from "../git/types";
 import { buildCommitGraph, getBranchColor, type GraphNode } from "./commit-graph";
+import { computeDiffStats, computeLineDiff, type InlineSegment } from "./text-diff";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const ROW_HEIGHT = 46;
@@ -10,6 +11,7 @@ const PAD_X = 14;
 
 export class AuditHistoryModal extends Modal {
   private selectedCommitSha: string | null = null;
+  private viewMode: "diff" | "full" = "diff";
   private branches: AuditBranch[] = [];
   private logsByBranch = new Map<string, AuditCommit[]>();
   private activeBranch: string | null = null;
@@ -207,24 +209,110 @@ export class AuditHistoryModal extends Modal {
 
     const branchName = selectedNode.branchName;
     const commitSha = selectedNode.commit.sha;
+    const parentSha = selectedNode.commit.parentSha;
+    const mode = this.viewMode;
 
     const actions = container.createDiv({ cls: "audit-preview-actions" });
     actions.createSpan({
       cls: "audit-preview-title",
-      text: `Prévia (${branchName} @ ${commitSha.slice(0, 7)})`,
+      text: `${branchName} @ ${commitSha.slice(0, 7)}`,
     });
 
-    const restoreBtn = actions.createEl("button", {
+    const controls = actions.createDiv({ cls: "audit-preview-controls" });
+    const toggleWrap = controls.createDiv({ cls: "audit-view-toggle" });
+
+    const diffBtn = toggleWrap.createEl("button", {
+      cls: "audit-toggle-btn",
+      text: "Diff",
+    });
+    if (mode === "diff") diffBtn.addClass("is-active");
+    diffBtn.addEventListener("click", () => {
+      if (this.viewMode !== "diff") {
+        this.viewMode = "diff";
+        this.renderPreview(container, selectedNode);
+      }
+    });
+
+    const fullBtn = toggleWrap.createEl("button", {
+      cls: "audit-toggle-btn",
+      text: "Conteúdo",
+    });
+    if (mode === "full") fullBtn.addClass("is-active");
+    fullBtn.addEventListener("click", () => {
+      if (this.viewMode !== "full") {
+        this.viewMode = "full";
+        this.renderPreview(container, selectedNode);
+      }
+    });
+
+    const restoreBtn = controls.createEl("button", {
       cls: "mod-cta",
       text: "Restaurar este ponto (Checkout)",
     });
 
-    const pre = container.createEl("pre", { cls: "audit-preview-content", text: "Carregando..." });
+    const bodyEl = container.createDiv({ cls: "audit-preview-body" });
+    bodyEl.createDiv({ cls: "audit-empty", text: "Carregando..." });
 
-    void this.engine.readFileAtCommit(this.vaultPath, commitSha).then((content) => {
-      if (this.selectedCommitSha !== commitSha) return;
-      pre.setText(content ?? "(conteúdo indisponível neste commit)");
-    });
+    if (mode === "full") {
+      void this.engine.readFileAtCommit(this.vaultPath, commitSha).then((content) => {
+        if (this.selectedCommitSha !== commitSha || this.viewMode !== "full") return;
+        bodyEl.empty();
+        bodyEl.createEl("pre", {
+          cls: "audit-preview-content",
+          text: content ?? "(conteúdo indisponível neste commit)",
+        });
+      });
+    } else {
+      void Promise.all([
+        this.engine.readFileAtCommit(this.vaultPath, commitSha),
+        parentSha ? this.engine.readFileAtCommit(this.vaultPath, parentSha) : Promise.resolve(""),
+      ]).then(([currentContent, parentContent]) => {
+        if (this.selectedCommitSha !== commitSha || this.viewMode !== "diff") return;
+        bodyEl.empty();
+
+        if (currentContent === null) {
+          bodyEl.createDiv({ cls: "audit-empty", text: "(conteúdo indisponível neste commit)" });
+          return;
+        }
+
+        const rows = computeLineDiff(parentContent ?? "", currentContent);
+        const stats = computeDiffStats(rows);
+
+        const statsBar = bodyEl.createDiv({ cls: "audit-diff-stats" });
+        if (stats.added === 0 && stats.removed === 0 && stats.modified === 0) {
+          statsBar.createSpan({ cls: "audit-stat-neutral", text: "Sem alterações de texto neste commit" });
+        } else {
+          if (stats.added > 0) {
+            statsBar.createSpan({ cls: "audit-stat-badge audit-stat-add", text: `+${stats.added} adicionada(s)` });
+          }
+          if (stats.removed > 0) {
+            statsBar.createSpan({ cls: "audit-stat-badge audit-stat-del", text: `-${stats.removed} removida(s)` });
+          }
+          if (stats.modified > 0) {
+            statsBar.createSpan({ cls: "audit-stat-badge audit-stat-mod", text: `~${stats.modified} modificada(s)` });
+          }
+        }
+
+        const diffView = bodyEl.createDiv({ cls: "audit-diff-view" });
+        if (rows.length === 0) {
+          diffView.createDiv({ cls: "audit-empty", text: "(arquivo vazio)" });
+          return;
+        }
+
+        for (const row of rows) {
+          if (row.type === "modified") {
+            this.renderDiffLine(diffView, "is-modified-old", row.oldLine, "-", row.oldSegments);
+            this.renderDiffLine(diffView, "is-modified-new", row.newLine, "+", row.newSegments);
+          } else if (row.type === "removed") {
+            this.renderDiffLine(diffView, "is-removed", row.oldLine, "-", [{ text: row.text, kind: "equal" }]);
+          } else if (row.type === "added") {
+            this.renderDiffLine(diffView, "is-added", row.newLine, "+", [{ text: row.text, kind: "equal" }]);
+          } else {
+            this.renderDiffLine(diffView, "is-unchanged", row.newLine, " ", [{ text: row.text, kind: "equal" }]);
+          }
+        }
+      });
+    }
 
     restoreBtn.addEventListener("click", async () => {
       const res = await this.controller.checkoutCommit(this.vaultPath, branchName, commitSha);
@@ -236,5 +324,33 @@ export class AuditHistoryModal extends Modal {
       new Notice(`Checkout aplicado: ${res.branchName} @ ${res.commitSha.slice(0, 7)}`);
       this.close();
     });
+  }
+
+  private renderDiffLine(
+    container: HTMLElement,
+    cls: string,
+    lineNo: number | undefined,
+    marker: string,
+    segments: InlineSegment[]
+  ): void {
+    const lineEl = container.createDiv({ cls: `audit-diff-line ${cls}` });
+    lineEl.createSpan({ cls: "audit-diff-gutter", text: lineNo !== undefined ? String(lineNo) : "" });
+    lineEl.createSpan({ cls: "audit-diff-marker", text: marker });
+    const textEl = lineEl.createSpan({ cls: "audit-diff-text" });
+
+    if (segments.length === 0 || (segments.length === 1 && segments[0].text === "")) {
+      textEl.setText("\u00A0");
+      return;
+    }
+
+    for (const seg of segments) {
+      if (seg.kind === "del") {
+        textEl.createSpan({ cls: "audit-diff-inline-del", text: seg.text });
+      } else if (seg.kind === "add") {
+        textEl.createSpan({ cls: "audit-diff-inline-add", text: seg.text });
+      } else {
+        textEl.appendText(seg.text);
+      }
+    }
   }
 }

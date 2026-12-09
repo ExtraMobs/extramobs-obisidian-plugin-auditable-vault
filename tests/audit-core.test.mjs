@@ -14,6 +14,8 @@ let branchNaming;
 let WasmGitEngine;
 let AuditController;
 let buildCommitGraph;
+let computeLineDiff;
+let computeDiffStats;
 
 before(async () => {
   testBundleDir = mkdtempSync(join(tmpdir(), "obsidian-audit-test-"));
@@ -27,6 +29,7 @@ export * as branchNaming from ${JSON.stringify(join(projectRoot, "src/git/branch
 export { WasmGitEngine } from ${JSON.stringify(join(projectRoot, "src/git/wasm-git-engine.ts"))};
 export { AuditController } from ${JSON.stringify(join(projectRoot, "src/audit/audit-controller.ts"))};
 export { buildCommitGraph } from ${JSON.stringify(join(projectRoot, "src/ui/commit-graph.ts"))};
+export { computeLineDiff, computeDiffStats } from ${JSON.stringify(join(projectRoot, "src/ui/text-diff.ts"))};
 `
   );
 
@@ -49,6 +52,8 @@ export { buildCommitGraph } from ${JSON.stringify(join(projectRoot, "src/ui/comm
   WasmGitEngine = loaded.WasmGitEngine;
   AuditController = loaded.AuditController;
   buildCommitGraph = loaded.buildCommitGraph;
+  computeLineDiff = loaded.computeLineDiff;
+  computeDiffStats = loaded.computeDiffStats;
 });
 
 after(() => {
@@ -250,5 +255,24 @@ describe("commit-graph", () => {
     assert.equal(forkEdge.fromLane, 0);
     assert.equal(forkEdge.fromRow, root.row);
     assert.equal(forkEdge.toRow, c3.row);
+  });
+});
+
+describe("text-diff", () => {
+  it("computes added, removed, modified (with inline segments), and unchanged lines", () => {
+    const before = "titulo\nlinha removida\nmeio\nola mundo antigo\nfim";
+    const after = "titulo\nmeio\nola mundo novo\nlinha adicionada\nfim";
+
+    const rows = computeLineDiff(before, after);
+    const stats = computeDiffStats(rows);
+
+    assert.equal(stats.modified, 1);
+    assert.equal(stats.removed, 1);
+    assert.equal(stats.added, 1);
+
+    const modRow = rows.find((r) => r.type === "modified");
+    assert.ok(modRow);
+    assert.ok(modRow.oldSegments.some((s) => s.kind === "del" && s.text.includes("antigo")));
+    assert.ok(modRow.newSegments.some((s) => s.kind === "add" && s.text.includes("novo")));
   });
 });
