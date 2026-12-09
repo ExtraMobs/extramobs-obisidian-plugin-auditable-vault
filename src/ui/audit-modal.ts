@@ -9,8 +9,6 @@ const LANE_WIDTH = 18;
 const PAD_X = 14;
 
 export class AuditHistoryModal extends Modal {
-  /** `null` exibe o grafo unificado de todas as branches. */
-  private selectedBranch: string | null = null;
   private selectedCommitSha: string | null = null;
   private branches: AuditBranch[] = [];
   private logsByBranch = new Map<string, AuditCommit[]>();
@@ -32,7 +30,6 @@ export class AuditHistoryModal extends Modal {
     this.branches = state.branches;
     this.activeBranch = state.activeBranch;
     this.activeCommitSha = state.activeCommitSha;
-    this.selectedBranch = null;
     this.selectedCommitSha = state.activeCommitSha ?? this.branches[this.branches.length - 1]?.tipSha ?? null;
 
     await Promise.all(
@@ -71,52 +68,7 @@ export class AuditHistoryModal extends Modal {
       return;
     }
 
-    const branchesBar = contentEl.createDiv({ cls: "audit-branches-bar" });
-    branchesBar.createSpan({ cls: "audit-section-label", text: "Branches:" });
-    const branchList = branchesBar.createDiv({ cls: "audit-branch-pills" });
-
-    const allBtn = branchList.createEl("button", {
-      cls: "audit-branch-pill",
-      text: `Todas (${this.branches.length})`,
-    });
-    if (this.selectedBranch === null) {
-      allBtn.addClass("is-selected");
-    }
-    allBtn.addEventListener("click", () => {
-      this.selectedBranch = null;
-      this.render();
-    });
-
-    this.branches.forEach((branch, idx) => {
-      const color = getBranchColor(idx);
-      const btn = branchList.createEl("button", { cls: "audit-branch-pill" });
-      const dot = btn.createSpan({ cls: "audit-branch-dot" });
-      dot.style.backgroundColor = color;
-      btn.createSpan({ text: `#${branch.sequence} (${branch.tipSha.slice(0, 7)})` });
-
-      if (branch.name === this.selectedBranch) {
-        btn.addClass("is-selected");
-      }
-      if (branch.name === this.activeBranch) {
-        btn.addClass("is-active");
-      }
-      btn.setAttr("title", branch.name);
-      btn.addEventListener("click", () => {
-        this.selectedBranch = branch.name;
-        const branchCommits = this.logsByBranch.get(branch.name) ?? [];
-        if (!branchCommits.some((c) => c.sha === this.selectedCommitSha)) {
-          this.selectedCommitSha = branchCommits[0]?.sha ?? null;
-        }
-        this.render();
-      });
-    });
-
-    const visibleBranches =
-      this.selectedBranch === null
-        ? this.branches
-        : this.branches.filter((b) => b.name === this.selectedBranch);
-
-    const graph = buildCommitGraph(visibleBranches, this.logsByBranch);
+    const graph = buildCommitGraph(this.branches, this.logsByBranch);
     const branchLaneMap = new Map<string, number>();
     this.branches.forEach((b, idx) => branchLaneMap.set(b.name, idx));
 
@@ -252,7 +204,7 @@ export class AuditHistoryModal extends Modal {
       return;
     }
 
-    const branchName = this.selectedBranch ?? selectedNode.branchName;
+    const branchName = selectedNode.branchName;
     const commitSha = selectedNode.commit.sha;
 
     const actions = container.createDiv({ cls: "audit-preview-actions" });

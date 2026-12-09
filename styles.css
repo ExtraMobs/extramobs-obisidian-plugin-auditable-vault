@@ -14,50 +14,6 @@
   word-break: break-all;
 }
 
-.audit-branches-bar {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.audit-section-label {
-  font-size: var(--font-ui-small);
-  font-weight: 600;
-}
-
-.audit-branch-pills {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
-.audit-branch-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 4px 10px;
-  border-radius: 6px;
-  font-size: var(--font-ui-smaller);
-  cursor: pointer;
-}
-
-.audit-branch-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  display: inline-block;
-  flex-shrink: 0;
-}
-
-.audit-branch-pill.is-selected {
-  background-color: var(--interactive-accent);
-  color: var(--text-on-accent);
-}
-
-.audit-branch-pill.is-active {
-  outline: 1px solid var(--interactive-accent);
-}
-
 .audit-modal-body {
   display: grid;
   grid-template-columns: 1.05fr 1.15fr;

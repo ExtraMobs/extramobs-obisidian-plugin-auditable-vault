@@ -11,3 +11,4 @@
 - `[2026-12-09 02:00:03]` — Corrigido carregamento do `lg2.wasm` no Obsidian Desktop via `instantiateWasm` (eliminando `fetch()`), ajustado `getLogSync` para percorrer `parent` via `cat-file -p` em ordem topológica determinística e validado com `npm test` (4/4) e `npm run build`.
 - `[2026-12-09 02:07:11]` — Regra de commit por marco adicionada ao `AGENTS.md` e commit do núcleo completo realizado.
 - `[2026-12-09 02:08:52]` — Adicionado grafo de commits bottom-up no `AuditHistoryModal` (`src/ui/commit-graph.ts`, `src/ui/audit-modal.ts`, `styles.css`) com paleta de cores do Obsidian e testes validados (`npm test` 5/5, `npm run build` OK).
+- `[2026-12-09 02:11:45]` — Simplificado `AuditHistoryModal` para exibir sempre o grafo unificado de todas as branches (removida a barra de filtros superior) e validado com `npm test` (5/5) e `npm run build`.
