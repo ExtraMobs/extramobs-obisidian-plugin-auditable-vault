@@ -9,7 +9,7 @@ Plugin de arquivamento e auditoria robusto para o Obsidian com versionamento int
 - **Repositório único oculto**: `.obsidian/plugins/<id>/audit-repo/` (não interfere em um eventual `.git` do vault).
 - **Isolamento por arquivo (branch órfã)**: cada nota `.md` possui sua própria árvore de histórico como branch órfã, contendo o caminho relativo real do arquivo dentro do commit.
 - **Nomenclatura de branches**: `<caminho-relativo-sanitizado>/<numero-sequencial-de-bifurcacao>` (ex.: `Pasta/Nota.md/1`, `Pasta/Nota.md/2`, ...).
-- **Gatilho de versionamento**: fila sequencial com *coalescing* e `--amend` em tempo real a cada edição enquanto o grupo de undo do editor CodeMirror 6 estiver aberto; ao fechar o grupo (`undoDepth` aumenta, pausa de inatividade, troca de nota, `blur` ou `Ctrl+Z`), o commit é selado.
+- **Gatilho de versionamento**: 100% reativo — fila sequencial com *coalescing* e `--amend` em tempo real a cada edição enquanto o grupo de undo do editor CodeMirror 6 estiver aberto; ao fechar o grupo (`undoDepth` aumenta, troca de nota, `blur`, `onunload` ou `Ctrl+Z`), o commit é selado sem uso de timers.
 - **Sync incremental em disco**: no modo fallback `MEMFS <-> disco`, objetos Git imutáveis já gravados não são reescritos a cada `amend`.
 - **`Ctrl+Z` / `Ctrl+Y` e bifurcação**: controlados pelo plugin com *flush* automático antes de recuar no Git; as branches de ponta anteriores permanecem intactas (protegidas contra reflog/GC) e qualquer nova edição a partir de um commit anterior cria automaticamente uma nova branch de ponta `<caminho>/<N+1>`.
 - **Renomeação, movimentação e exclusão (auditoria imutável)**:

@@ -19,7 +19,6 @@ import { AuditHistoryModal } from "./ui/audit-modal";
 interface AuditPluginSettings {
   authorName: string;
   authorEmail: string;
-  idleFlushMs: number;
   notifyOnBifurcation: boolean;
 }
 
@@ -31,7 +30,6 @@ interface StoredPluginData {
 const DEFAULT_SETTINGS: AuditPluginSettings = {
   authorName: "Obsidian Audit",
   authorEmail: "audit@obsidian.local",
-  idleFlushMs: 2000,
   notifyOnBifurcation: true,
 };
 
@@ -85,7 +83,6 @@ export default class ObsidianAuditPlugin extends Plugin {
       createAuditEditorExtension({
         getActiveMarkdownPath: () => this.getActiveMarkdownFile()?.path ?? null,
         isSuppressed: (vaultPath) => this.controller?.isSuppressed(vaultPath) ?? false,
-        getIdleFlushMs: () => this.settings.idleFlushMs,
         onLiveEdit: (vaultPath, currentContent) => {
           this.controller?.recordLiveEdit(vaultPath, currentContent, "edit: live", (branchName) => {
             this.notifyBifurcation(branchName);
@@ -93,11 +90,6 @@ export default class ObsidianAuditPlugin extends Plugin {
         },
         onGroupBoundary: (vaultPath, closedContent, nextContent) => {
           void this.handleGroupBoundary(vaultPath, closedContent, nextContent);
-        },
-        onIdleSeal: (vaultPath, currentContent) => {
-          void this.controller?.closeEditGroup(vaultPath, currentContent, "edit: idle-flush", (branchName) => {
-            this.notifyBifurcation(branchName);
-          });
         },
         onUndo: (vaultPath, view) => {
           void this.performUndo(vaultPath, view);
@@ -406,21 +398,6 @@ class AuditSettingTab extends PluginSettingTab {
           .onChange(async (value) => {
             this.plugin.settings.authorEmail = value.trim() || DEFAULT_SETTINGS.authorEmail;
             await this.plugin.saveSettings();
-          })
-      );
-
-    new Setting(containerEl)
-      .setName("Pausa para flush automático (ms)")
-      .setDesc("Tempo de inatividade após digitar para garantir commit de segurança.")
-      .addText((text) =>
-        text
-          .setValue(String(this.plugin.settings.idleFlushMs))
-          .onChange(async (value) => {
-            const parsed = Number.parseInt(value, 10);
-            if (!Number.isNaN(parsed) && parsed >= 300) {
-              this.plugin.settings.idleFlushMs = parsed;
-              await this.plugin.saveSettings();
-            }
           })
       );
 
