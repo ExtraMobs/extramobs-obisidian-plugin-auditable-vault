@@ -1,5 +1,5 @@
 import { undoDepth } from "@codemirror/commands";
-import { type Extension, Prec } from "@codemirror/state";
+import { type Extension, Prec, Transaction } from "@codemirror/state";
 import { EditorView, keymap } from "@codemirror/view";
 
 export interface AuditEditorHooks {
@@ -18,6 +18,7 @@ export function replaceEditorContent(view: EditorView, content: string): void {
   view.dispatch({
     changes: { from: 0, to: prevLen, insert: content },
     selection: { anchor: head },
+    annotations: Transaction.addToHistory.of(false),
   });
 }
 

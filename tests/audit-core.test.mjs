@@ -187,6 +187,17 @@ describe("AuditController", () => {
       assert.equal(undo1.content, "linha 1\nlinha 2");
       assert.equal(undo1.branchName, "Notas/Teste.md/1");
 
+      // Simula abrir o modal de histórico após Ctrl+Z e depois dar Ctrl+Z novamente
+      const midState = await controller.getFileAuditState(path);
+      const midLog = await engine.getLog(midState.activeBranch);
+      assert.ok(midLog.length >= 3);
+      await engine.readFileAtCommit(path, midState.activeCommitSha);
+
+      const undoSecond = await controller.undo(path, undo1.content);
+      assert.ok(undoSecond);
+      assert.equal(undoSecond.content, "linha 1");
+      assert.equal(await controller.redo(path).then((r) => r?.content), "linha 1\nlinha 2");
+
       // Redo volta para o flush
       const redo1 = await controller.redo(path);
       assert.ok(redo1);

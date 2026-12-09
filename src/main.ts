@@ -45,6 +45,7 @@ export default class ObsidianAuditPlugin extends Plugin {
   private engine: IGitAuditEngine | null = null;
   private controller: AuditController | null = null;
   private lastActiveMdPath: string | null = null;
+  private navigating = false;
 
   async onload(): Promise<void> {
     await this.loadPluginData();
@@ -123,6 +124,35 @@ export default class ObsidianAuditPlugin extends Plugin {
     this.registerDomEvent(window, "blur", () => {
       void this.flushActiveEditor("edit: window-blur");
     });
+
+    // Intercepta Ctrl+Z / Ctrl+Y em fase de captura antes que o keymap nativo do Obsidian/CM6 atue
+    this.registerDomEvent(
+      window,
+      "keydown",
+      (evt: KeyboardEvent) => {
+        if (!(evt.ctrlKey || evt.metaKey) || evt.altKey) return;
+        if (document.querySelector(".modal-container")) return;
+        if (!(evt.target instanceof HTMLElement) || !evt.target.closest(".cm-editor")) return;
+
+        const mdView = this.app.workspace.getActiveViewOfType(MarkdownView);
+        const file = mdView?.file;
+        if (!mdView || !isMarkdownFile(file)) return;
+        const cmView = this.getCmView(mdView);
+        if (!cmView) return;
+
+        const key = evt.key.toLowerCase();
+        if (key === "z" && !evt.shiftKey) {
+          evt.preventDefault();
+          evt.stopImmediatePropagation();
+          void this.performUndo(file.path, cmView);
+        } else if (key === "y" || (key === "z" && evt.shiftKey)) {
+          evt.preventDefault();
+          evt.stopImmediatePropagation();
+          void this.performRedo(file.path, cmView);
+        }
+      },
+      { capture: true }
+    );
 
     this.addRibbonIcon("history", "Abrir Histórico de Auditoria", () => {
       this.openAuditModal();
@@ -249,30 +279,40 @@ export default class ObsidianAuditPlugin extends Plugin {
   }
 
   private async performUndo(vaultPath: string, view: EditorView): Promise<void> {
-    if (!this.controller) return;
-    const currentContent = view.state.doc.toString();
-    const result = await this.controller.undo(vaultPath, currentContent);
-    if (!result) {
-      new Notice("Audit: já está no commit inicial da nota.");
-      return;
-    }
+    if (!this.controller || this.navigating) return;
+    this.navigating = true;
+    try {
+      const currentContent = view.state.doc.toString();
+      const result = await this.controller.undo(vaultPath, currentContent);
+      if (!result) {
+        new Notice("Audit: já está no commit inicial da nota.");
+        return;
+      }
 
-    await this.controller.withSuppressed(vaultPath, () => {
-      replaceEditorContent(view, result.content);
-    });
+      await this.controller.withSuppressed(vaultPath, () => {
+        replaceEditorContent(view, result.content);
+      });
+    } finally {
+      this.navigating = false;
+    }
   }
 
   private async performRedo(vaultPath: string, view: EditorView): Promise<void> {
-    if (!this.controller) return;
-    const result = await this.controller.redo(vaultPath);
-    if (!result) {
-      new Notice("Audit: já está no commit mais recente da branch.");
-      return;
-    }
+    if (!this.controller || this.navigating) return;
+    this.navigating = true;
+    try {
+      const result = await this.controller.redo(vaultPath);
+      if (!result) {
+        new Notice("Audit: já está no commit mais recente da branch.");
+        return;
+      }
 
-    await this.controller.withSuppressed(vaultPath, () => {
-      replaceEditorContent(view, result.content);
-    });
+      await this.controller.withSuppressed(vaultPath, () => {
+        replaceEditorContent(view, result.content);
+      });
+    } finally {
+      this.navigating = false;
+    }
   }
 
   private openAuditModal(): void {
