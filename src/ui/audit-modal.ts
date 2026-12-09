@@ -26,6 +26,7 @@ export class AuditHistoryModal extends Modal {
   }
 
   async onOpen(): Promise<void> {
+    this.modalEl.addClass("audit-history-modal-container");
     const state = await this.controller.getFileAuditState(this.vaultPath);
     this.branches = state.branches;
     this.activeBranch = state.activeBranch;

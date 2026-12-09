@@ -1,7 +1,18 @@
+.modal.audit-history-modal-container {
+  width: fit-content;
+  min-width: min(760px, 92vw);
+  max-width: 92vw;
+  max-height: 88vh;
+  display: flex;
+  flex-direction: column;
+}
+
 .audit-history-modal {
   display: flex;
   flex-direction: column;
   gap: 12px;
+  flex: 1 1 auto;
+  min-height: 0;
 }
 
 .audit-modal-header h2 {
@@ -16,10 +27,11 @@
 
 .audit-modal-body {
   display: grid;
-  grid-template-columns: 1.05fr 1.15fr;
+  grid-template-columns: minmax(320px, max-content) minmax(360px, 1fr);
   gap: 12px;
   min-height: 340px;
-  max-height: 62vh;
+  max-height: 72vh;
+  overflow: hidden;
 }
 
 .audit-graph-pane,
@@ -27,7 +39,8 @@
   border: 1px solid var(--background-modifier-border);
   border-radius: 6px;
   padding: 8px;
-  overflow-y: auto;
+  overflow: auto;
+  min-width: 0;
 }
 
 .audit-graph-container {
@@ -48,8 +61,9 @@
 
 .audit-commit-row {
   height: 46px;
+  min-height: 46px;
   box-sizing: border-box;
-  padding: 4px 8px;
+  padding: 4px 12px 4px 8px;
   border-radius: 4px;
   cursor: pointer;
   border-bottom: 1px solid var(--background-modifier-border);
@@ -114,6 +128,7 @@
 
 .audit-preview-actions {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
   gap: 8px;
