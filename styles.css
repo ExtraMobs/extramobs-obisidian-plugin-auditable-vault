@@ -140,6 +140,31 @@
   color: var(--color-orange, #f59e0b);
 }
 
+.audit-badge.is-group-init {
+  background-color: color-mix(in srgb, var(--color-green, #22c55e) 18%, transparent);
+  color: var(--color-green, #22c55e);
+}
+
+.audit-badge.is-group-edit {
+  background-color: color-mix(in srgb, var(--interactive-accent) 18%, transparent);
+  color: var(--interactive-accent);
+}
+
+.audit-badge.is-group-rename {
+  background-color: color-mix(in srgb, var(--color-purple, #a855f7) 18%, transparent);
+  color: var(--color-purple, #a855f7);
+}
+
+.audit-badge.is-group-delete {
+  background-color: color-mix(in srgb, var(--color-red, #ef4444) 18%, transparent);
+  color: var(--color-red, #ef4444);
+}
+
+.audit-badge.is-group-unknown {
+  background-color: var(--background-secondary);
+  color: var(--text-muted);
+}
+
 .audit-commit-msg {
   font-size: var(--font-ui-smaller);
   white-space: nowrap;

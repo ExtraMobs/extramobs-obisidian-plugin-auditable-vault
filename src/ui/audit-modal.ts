@@ -2,6 +2,7 @@ import { App, Modal, Notice } from "obsidian";
 import type { AuditController } from "../audit/audit-controller";
 import type { AuditBranch, AuditCommit, GitHistoryReader } from "../git/types";
 import { buildCommitGraph, getBranchColor } from "./commit-graph";
+import { presentCommit } from "./commit-presenter";
 import { type PreviewTarget, type PreviewViewMode, renderCommitPreview } from "./diff-preview-renderer";
 import {
   renderCommitGraphSvg,
@@ -216,12 +217,19 @@ export class AuditHistoryModal extends Modal {
       }
       this.rowByKey.set(step.stepId, rowEl);
 
+      const presentation = presentCommit(step.commit, { isUndoRepeat: step.isUndoRepeat });
+
       const topRow = rowEl.createDiv({ cls: "audit-commit-top" });
       const shaSpan = topRow.createSpan({
         cls: "audit-commit-sha",
         text: step.commit.sha.slice(0, 7),
       });
       shaSpan.style.color = step.color;
+
+      topRow.createSpan({
+        cls: `audit-badge ${presentation.groupBadgeClass}`,
+        text: presentation.groupLabel,
+      });
 
       if (step.isActive) {
         topRow.createSpan({ cls: "audit-badge is-current", text: "ATUAL" });
@@ -238,11 +246,8 @@ export class AuditHistoryModal extends Modal {
         tipBadge.style.borderColor = getBranchColor(tipLane);
       }
 
-      const msgText = step.isUndoRepeat
-        ? `Retorno para ${step.commit.sha.slice(0, 7)} — ${step.commit.message || "(sem mensagem)"}`
-        : step.commit.message || "(sem mensagem)";
-      const msgEl = rowEl.createDiv({ cls: "audit-commit-msg", text: msgText });
-      msgEl.setAttr("title", msgText);
+      const msgEl = rowEl.createDiv({ cls: "audit-commit-msg", text: presentation.displayText });
+      msgEl.setAttr("title", presentation.tooltip);
       rowEl.createDiv({ cls: "audit-commit-date", text: step.commit.timestamp });
 
       rowEl.addEventListener("click", () => this.selectItem(step.stepId));
@@ -289,12 +294,19 @@ export class AuditHistoryModal extends Modal {
         rowEl.addClass("is-selected");
       }
 
+      const presentation = presentCommit(node.commit);
+
       const topRow = rowEl.createDiv({ cls: "audit-commit-top" });
       const shaSpan = topRow.createSpan({
         cls: "audit-commit-sha",
         text: sha.slice(0, 7),
       });
       shaSpan.style.color = node.color;
+
+      topRow.createSpan({
+        cls: `audit-badge ${presentation.groupBadgeClass}`,
+        text: presentation.groupLabel,
+      });
 
       if (sha === this.activeCommitSha) {
         topRow.createSpan({ cls: "audit-badge is-current", text: "ATUAL" });
@@ -311,9 +323,9 @@ export class AuditHistoryModal extends Modal {
 
       const msgEl = rowEl.createDiv({
         cls: "audit-commit-msg",
-        text: node.commit.message || "(sem mensagem)",
+        text: presentation.displayText,
       });
-      msgEl.setAttr("title", node.commit.message);
+      msgEl.setAttr("title", presentation.tooltip);
       rowEl.createDiv({ cls: "audit-commit-date", text: node.commit.timestamp });
 
       rowEl.addEventListener("click", () => this.selectItem(sha));

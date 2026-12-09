@@ -8,6 +8,7 @@ import {
   formatEditBranchName,
   normalizeVaultPath,
 } from "./branch-naming";
+import { formatCommitMessage } from "./commit-message";
 import { GitObjectReader } from "./git-object-reader";
 import { GitRefStore } from "./git-ref-store";
 import { MemfsDiskSync } from "./memfs-disk-sync";
@@ -208,7 +209,7 @@ export class WasmGitEngine implements IGitAuditEngine {
           const commitSha = this.stageAndCommit(
             normalizedNew,
             content,
-            `rename: ${oldVaultPath} -> ${newVaultPath}`,
+            formatCommitMessage("rename", "note_renamed", `${oldVaultPath} -> ${newVaultPath}`),
             branchName
           );
 
@@ -237,7 +238,7 @@ export class WasmGitEngine implements IGitAuditEngine {
           const commitSha = this.stageAndCommit(
             ".deleted",
             `deleted: ${normalizedPath}\n`,
-            `delete: ${normalizedPath}`,
+            formatCommitMessage("delete", "note_deleted", normalizedPath),
             latest.name
           );
 

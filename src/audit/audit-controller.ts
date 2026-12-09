@@ -1,4 +1,5 @@
 import { AsyncSerialQueue } from "../core/async-queue";
+import { formatCommitMessage } from "../git/commit-message";
 import type { CommitResult, FileAuditState, IGitAuditEngine } from "../git/types";
 import { DraftQueue } from "./draft-queue";
 
@@ -28,6 +29,7 @@ export class AuditController {
   private readonly cursors = new Map<string, PersistedFileCursor>();
   private readonly suppressingFiles = new Set<string>();
   private readonly openGroups = new Set<string>();
+  private readonly openGroupMessages = new Map<string, string>();
   private readonly queue = new AsyncSerialQueue();
   private readonly drafts: DraftQueue;
 
@@ -73,7 +75,7 @@ export class AuditController {
   recordLiveEdit(
     vaultPath: string,
     content: string,
-    message = "edit: live",
+    message = formatCommitMessage("edit", "live"),
     onBifurcation?: (branchName: string) => void
   ): void {
     this.drafts.enqueueDraft(vaultPath, { content, message, onBifurcation }, (path, draft) =>
@@ -93,7 +95,7 @@ export class AuditController {
   async closeEditGroup(
     vaultPath: string,
     finalContent?: string,
-    message = "edit: group-closed",
+    message = formatCommitMessage("edit", "group_closed"),
     onBifurcation?: (branchName: string) => void
   ): Promise<void> {
     const cutoffSeq = this.drafts.nextSeq();
@@ -109,10 +111,14 @@ export class AuditController {
         const res = await this.commitOrAmendInternal(vaultPath, content, msg);
         if (res?.bifurcated) {
           notify?.(res.branchName);
+        } else if (!res) {
+          await this.sealOpenGroupMessageIfNeeded(vaultPath, msg);
         }
+      } else {
+        await this.sealOpenGroupMessageIfNeeded(vaultPath, msg);
       }
 
-      this.openGroups.delete(vaultPath);
+      this.clearOpenGroup(vaultPath);
     });
   }
 
@@ -132,15 +138,22 @@ export class AuditController {
     return this.queue.enqueue(async () => {
       this.drafts.clearStale(vaultPath, boundarySeq);
 
-      const sealedRes = await this.commitOrAmendInternal(vaultPath, closedContent, "edit: undo-group");
+      const sealedMsg = formatCommitMessage("edit", "undo_group");
+      const sealedRes = await this.commitOrAmendInternal(vaultPath, closedContent, sealedMsg);
       if (sealedRes?.bifurcated) {
         onBifurcation?.(sealedRes.branchName);
+      } else if (!sealedRes) {
+        await this.sealOpenGroupMessageIfNeeded(vaultPath, sealedMsg);
       }
-      this.openGroups.delete(vaultPath);
+      this.clearOpenGroup(vaultPath);
 
       const newerPending = this.drafts.takeNewer(vaultPath, boundarySeq);
       const liveContent = newerPending ? newerPending.content : nextContent;
-      const liveRes = await this.commitOrAmendInternal(vaultPath, liveContent, "edit: live");
+      const liveRes = await this.commitOrAmendInternal(
+        vaultPath,
+        liveContent,
+        formatCommitMessage("edit", "live")
+      );
       if (liveRes?.bifurcated) {
         (newerPending?.onBifurcation ?? onBifurcation)?.(liveRes.branchName);
       }
@@ -158,7 +171,10 @@ export class AuditController {
     return this.queue.enqueue(async () => {
       this.drafts.clearStale(vaultPath, cutoffSeq);
       const res = await this.commitOrAmendInternal(vaultPath, content, message);
-      this.openGroups.delete(vaultPath);
+      if (!res) {
+        await this.sealOpenGroupMessageIfNeeded(vaultPath, message);
+      }
+      this.clearOpenGroup(vaultPath);
       return res;
     });
   }
@@ -171,10 +187,13 @@ export class AuditController {
       await this.ensureFileTrackedInternal(vaultPath, currentContent);
 
       this.drafts.clearStale(vaultPath, cutoffSeq);
+      const beforeUndoMsg = formatCommitMessage("edit", "before_undo");
       if (this.lastCommittedContent.get(vaultPath) !== currentContent) {
-        await this.commitOrAmendInternal(vaultPath, currentContent, "flush: before undo");
+        await this.commitOrAmendInternal(vaultPath, currentContent, beforeUndoMsg);
+      } else {
+        await this.sealOpenGroupMessageIfNeeded(vaultPath, beforeUndoMsg);
       }
-      this.openGroups.delete(vaultPath);
+      this.clearOpenGroup(vaultPath);
 
       const cursor = this.cursors.get(vaultPath);
       if (!cursor) return null;
@@ -202,7 +221,7 @@ export class AuditController {
 
     return this.queue.enqueue(async () => {
       this.drafts.clearStale(vaultPath, cutoffSeq);
-      this.openGroups.delete(vaultPath);
+      this.clearOpenGroup(vaultPath);
 
       const cursor = this.cursors.get(vaultPath);
       if (!cursor) return null;
@@ -234,10 +253,13 @@ export class AuditController {
       await this.ensureFileTrackedInternal(vaultPath, beforeContent);
 
       this.drafts.clearStale(vaultPath, undoSeq);
+      const beforeUndoMsg = formatCommitMessage("edit", "before_undo");
       if (this.lastCommittedContent.get(vaultPath) !== beforeContent) {
-        await this.commitOrAmendInternal(vaultPath, beforeContent, "flush: before undo");
+        await this.commitOrAmendInternal(vaultPath, beforeContent, beforeUndoMsg);
+      } else {
+        await this.sealOpenGroupMessageIfNeeded(vaultPath, beforeUndoMsg);
       }
-      this.openGroups.delete(vaultPath);
+      this.clearOpenGroup(vaultPath);
 
       const cursor = this.cursors.get(vaultPath);
       if (!cursor) {
@@ -281,7 +303,7 @@ export class AuditController {
 
     return this.queue.enqueue(async () => {
       this.drafts.clearStale(vaultPath, cutoffSeq);
-      this.openGroups.delete(vaultPath);
+      this.clearOpenGroup(vaultPath);
 
       const cursor = this.cursors.get(vaultPath);
       if (!cursor) {
@@ -321,7 +343,7 @@ export class AuditController {
 
     return this.queue.enqueue(async () => {
       this.drafts.clearStale(vaultPath, cutoffSeq);
-      this.openGroups.delete(vaultPath);
+      this.clearOpenGroup(vaultPath);
 
       const content = await this.engine.readFileAtCommit(vaultPath, commitSha);
       if (content === null) return null;
@@ -342,7 +364,7 @@ export class AuditController {
 
     return this.queue.enqueue(async () => {
       this.drafts.clearStale(oldPath, cutoffSeq);
-      this.openGroups.delete(oldPath);
+      this.clearOpenGroup(oldPath);
 
       const res = await this.engine.renameFile(oldPath, newPath, content);
       this.cursors.delete(oldPath);
@@ -363,7 +385,7 @@ export class AuditController {
 
     return this.queue.enqueue(async () => {
       this.drafts.clearStale(vaultPath, cutoffSeq);
-      this.openGroups.delete(vaultPath);
+      this.clearOpenGroup(vaultPath);
 
       await this.engine.deleteFile(vaultPath);
       this.cursors.delete(vaultPath);
@@ -401,7 +423,11 @@ export class AuditController {
   private async ensureFileTrackedInternal(vaultPath: string, content: string): Promise<void> {
     const branches = await this.engine.listBranches(vaultPath);
     if (branches.length === 0) {
-      const res = await this.engine.commitFile(vaultPath, content, `init: ${vaultPath}`);
+      const res = await this.engine.commitFile(
+        vaultPath,
+        content,
+        formatCommitMessage("init", "note_created", vaultPath)
+      );
       await this.moveCursorTo(vaultPath, res.branchName, res.commitSha, content);
       return;
     }
@@ -440,20 +466,40 @@ export class AuditController {
 
     // Nunca sobrescrever via amend uma nota com conteúdo por uma nota vazia
     if (this.openGroups.has(vaultPath) && (prevContent?.length ?? 0) > 0 && content.length === 0) {
-      this.openGroups.delete(vaultPath);
+      this.clearOpenGroup(vaultPath);
     }
 
     const cursor = this.cursors.get(vaultPath);
     if (this.openGroups.has(vaultPath) && cursor) {
       const res = await this.engine.amendFile(vaultPath, cursor.activeBranch, content, message);
+      this.openGroupMessages.set(vaultPath, message);
       await this.moveCursorTo(vaultPath, res.branchName, res.commitSha, content, false);
       return { branchName: res.branchName, commitSha: res.commitSha, bifurcated: false };
     }
 
     const res = await this.engine.commitFile(vaultPath, content, message, cursor?.activeCommitSha);
     this.openGroups.add(vaultPath);
+    this.openGroupMessages.set(vaultPath, message);
     await this.moveCursorTo(vaultPath, res.branchName, res.commitSha, content);
     return res;
+  }
+
+  private async sealOpenGroupMessageIfNeeded(vaultPath: string, message: string): Promise<void> {
+    if (!this.openGroups.has(vaultPath)) return;
+    if (this.openGroupMessages.get(vaultPath) === message) return;
+
+    const cursor = this.cursors.get(vaultPath);
+    const content = this.lastCommittedContent.get(vaultPath);
+    if (!cursor || content === undefined) return;
+
+    const res = await this.engine.amendFile(vaultPath, cursor.activeBranch, content, message);
+    this.openGroupMessages.set(vaultPath, message);
+    await this.moveCursorTo(vaultPath, res.branchName, res.commitSha, content, true);
+  }
+
+  private clearOpenGroup(vaultPath: string): void {
+    this.openGroups.delete(vaultPath);
+    this.openGroupMessages.delete(vaultPath);
   }
 
   private async moveCursorTo(

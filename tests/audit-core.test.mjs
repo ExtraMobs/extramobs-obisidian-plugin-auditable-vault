@@ -15,6 +15,9 @@ let WasmGitEngine;
 let AuditController;
 let buildCommitGraph;
 let buildLinearTimeline;
+let formatCommitMessage;
+let parseCommitMessage;
+let presentCommit;
 let computeLineDiff;
 let computeDiffStats;
 let AsyncSerialQueue;
@@ -63,6 +66,8 @@ export { EditorState } from "@codemirror/state";
 export { history, undo, redo } from "@codemirror/commands";
 export { buildCommitGraph } from ${JSON.stringify(join(projectRoot, "src/ui/commit-graph.ts"))};
 export { buildLinearTimeline } from ${JSON.stringify(join(projectRoot, "src/ui/linear-timeline.ts"))};
+export { formatCommitMessage, parseCommitMessage } from ${JSON.stringify(join(projectRoot, "src/git/commit-message.ts"))};
+export { presentCommit } from ${JSON.stringify(join(projectRoot, "src/ui/commit-presenter.ts"))};
 export { computeLineDiff, computeDiffStats } from ${JSON.stringify(join(projectRoot, "src/ui/text-diff.ts"))};
 `
   );
@@ -91,6 +96,9 @@ export { computeLineDiff, computeDiffStats } from ${JSON.stringify(join(projectR
   AuditController = loaded.AuditController;
   buildCommitGraph = loaded.buildCommitGraph;
   buildLinearTimeline = loaded.buildLinearTimeline;
+  formatCommitMessage = loaded.formatCommitMessage;
+  parseCommitMessage = loaded.parseCommitMessage;
+  presentCommit = loaded.presentCommit;
   computeLineDiff = loaded.computeLineDiff;
   computeDiffStats = loaded.computeDiffStats;
   AsyncSerialQueue = loaded.AsyncSerialQueue;
@@ -191,7 +199,7 @@ for (const forceMemfs of [false, true]) {
         assert.match(del.branchName, /^deleted-\d{8}-\d{6}-NotaB\.md\/1$/);
         const logB = await engine.getLog(del.branchName);
         assert.equal(logB.length, 2);
-        assert.match(logB[0].message, /^delete: NotaB\.md/);
+        assert.equal(logB[0].message, formatCommitMessage("delete", "note_deleted", "NotaB.md"));
         assert.deepEqual(await engine.listBranches("NotaB.md"), []);
 
         const recreatedB = await engine.commitFile("NotaB.md", "nova nota B", "new b1");
@@ -927,5 +935,82 @@ describe("linear-timeline", () => {
     assert.equal(topStep.isUndoRepeat, true);
     assert.equal(topStep.diffBaseSha, "c5");
     assert.equal(topStep.isActive, true);
+  });
+});
+
+describe("commit-message & presenter & message sealing", () => {
+  it("formats and parses structured commit messages strictly with unknown fallback", () => {
+    const renameMsg = formatCommitMessage("rename", "note_renamed", "A.md -> B.md");
+    assert.equal(renameMsg, "rename\n\nnote_renamed\nA.md -> B.md");
+    assert.deepEqual(parseCommitMessage(renameMsg), {
+      group: "rename",
+      detail: "note_renamed",
+      context: "A.md -> B.md",
+      raw: renameMsg,
+    });
+
+    // Mensagens legadas ou fora do enum caem estritamente em `unknown`
+    const legacy = parseCommitMessage("edit: live");
+    assert.equal(legacy.group, "unknown");
+    assert.equal(legacy.detail, "unknown");
+
+    const badDetail = parseCommitMessage("edit\n\ncoisa_estranha");
+    assert.equal(badDetail.group, "edit");
+    assert.equal(badDetail.detail, "unknown");
+
+    const pres = presentCommit({
+      sha: "abcdef1234567890",
+      parentSha: null,
+      message: formatCommitMessage("edit", "switch_note"),
+      timestamp: "2026-12-09 10:00:00",
+      author: "Audit",
+    });
+    assert.equal(pres.groupLabel, "edit");
+    assert.equal(pres.groupBadgeClass, "is-group-edit");
+    assert.equal(pres.displayText, "Salvo ao trocar de nota");
+
+    const undoPres = presentCommit(
+      {
+        sha: "abcdef1234567890",
+        parentSha: null,
+        message: formatCommitMessage("edit", "undo_group"),
+        timestamp: "2026-12-09 10:00:00",
+        author: "Audit",
+      },
+      { isUndoRepeat: true }
+    );
+    assert.equal(undoPres.displayText, "Retorno para abcdef1 — Bloco de edição finalizado");
+  });
+
+  it("seals open group commit message via --amend when closed without text changes", async () => {
+    const repoDir = mkdtempSync(join(tmpdir(), "audit-seal-msg-"));
+    try {
+      const engine = new WasmGitEngine({
+        repoDir,
+        pluginDir: join(projectRoot, "node_modules", "wasm-git"),
+      });
+      await engine.init();
+
+      const controller = new AuditController(engine, { cursors: {} }, async () => {}, 0);
+      const path = "Notas/SealMsg.md";
+      await controller.ensureFileTracked(path, "v1");
+      await controller.closeEditGroup(path, "v1", formatCommitMessage("edit", "group_closed"));
+
+      controller.recordLiveEdit(path, "v2", formatCommitMessage("edit", "live"));
+      await controller.waitForIdle();
+
+      let log = await engine.getLog("Notas/SealMsg.md/1");
+      assert.equal(log[0].message, formatCommitMessage("edit", "live"));
+
+      // Fecha o grupo ao trocar de nota sem alterar o texto: deve selar a mensagem via --amend
+      await controller.closeEditGroup(path, undefined, formatCommitMessage("edit", "switch_note"));
+      log = await engine.getLog("Notas/SealMsg.md/1");
+      assert.equal(log.length, 2);
+      assert.equal(log[0].message, formatCommitMessage("edit", "switch_note"));
+
+      await engine.dispose();
+    } finally {
+      rmSync(repoDir, { recursive: true, force: true });
+    }
   });
 });

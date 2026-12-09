@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { FileSystemAdapter, MarkdownView, Notice, Plugin, TFile } from "obsidian";
 import { AuditController, type PersistedAuditState } from "./audit/audit-controller";
 import { createAuditEditorExtension, replaceEditorContent } from "./editor/cm6-audit-extension";
+import { formatCommitMessage } from "./git/commit-message";
 import type { IGitAuditEngine } from "./git/types";
 import { WasmGitEngine } from "./git/wasm-git-engine";
 import {
@@ -74,7 +75,7 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
   }
 
   async onunload(): Promise<void> {
-    await this.flushActiveEditor("edit: unload");
+    await this.flushActiveEditor(formatCommitMessage("edit", "unload"));
     await this.engine?.dispose();
     this.engine = null;
     this.controller = null;
@@ -94,9 +95,14 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
         getActiveMarkdownPath: () => this.getActiveMarkdownFile()?.path ?? null,
         isSuppressed: (vaultPath) => this.controller?.isSuppressed(vaultPath) ?? false,
         onLiveEdit: (vaultPath, currentContent) => {
-          this.controller?.recordLiveEdit(vaultPath, currentContent, "edit: live", (branchName) => {
-            this.notifyBifurcation(branchName);
-          });
+          this.controller?.recordLiveEdit(
+            vaultPath,
+            currentContent,
+            formatCommitMessage("edit", "live"),
+            (branchName) => {
+              this.notifyBifurcation(branchName);
+            }
+          );
         },
         onGroupBoundary: (vaultPath, closedContent, nextContent) => {
           void this.handleGroupBoundary(vaultPath, closedContent, nextContent);
@@ -137,7 +143,7 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
     );
 
     this.registerDomEvent(window, "blur", () => {
-      void this.flushActiveEditor("edit: window-blur");
+      void this.flushActiveEditor(formatCommitMessage("edit", "window_blur"));
     });
   }
 
@@ -158,7 +164,7 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
       id: "audit-flush-commit",
       name: "Salvar snapshot de auditoria agora",
       callback: () => {
-        void this.flushActiveEditor("manual: snapshot");
+        void this.flushActiveEditor(formatCommitMessage("edit", "manual_snapshot"));
       },
     });
 
@@ -256,7 +262,7 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
         await this.controller.closeEditGroup(
           prevAbstract.path,
           undefined,
-          "edit: switch-note",
+          formatCommitMessage("edit", "switch_note"),
           (branchName) => this.notifyBifurcation(branchName)
         );
       }
@@ -324,7 +330,7 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
     }
 
     try {
-      await this.flushActiveEditor("edit: open-modal");
+      await this.flushActiveEditor(formatCommitMessage("edit", "open_modal"));
     } catch (err) {
       console.error("Audit flush before modal failed:", err);
     }

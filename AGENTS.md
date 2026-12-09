@@ -21,10 +21,10 @@ Plugin de arquivamento e auditoria robusto para o Obsidian com versionamento int
 ## Estrutura do projeto
 - `src/main.ts`: ponto de entrada do plugin (ciclo de vida `onload`/`onunload`, hooks do workspace, comandos).
 - `src/core/`: primitivas reutilizáveis (`async-queue.ts`).
-- `src/git/`: camada de abstração Git segregada por responsabilidade (`types.ts`, `branch-naming.ts`, `memfs-disk-sync.ts`, `wasm-runtime.ts`, `git-object-reader.ts`, `git-ref-store.ts`, `wasm-git-engine.ts`).
+- `src/git/`: camada de abstração Git segregada por responsabilidade (`types.ts`, `branch-naming.ts`, `commit-message.ts`, `memfs-disk-sync.ts`, `wasm-runtime.ts`, `git-object-reader.ts`, `git-ref-store.ts`, `wasm-git-engine.ts`).
 - `src/audit/`: orquestração do versionamento reativo (`draft-queue.ts`, `audit-controller.ts`).
 - `src/editor/`: extensão reativa do CodeMirror 6 (`cm6-audit-extension.ts`).
-- `src/ui/`: modal de histórico e renderizadores dedicados (`audit-modal.ts`, `linear-timeline.ts`, `commit-graph.ts`, `graph-svg-renderer.ts`, `diff-preview-renderer.ts`, `text-diff.ts`).
+- `src/ui/`: modal de histórico e renderizadores dedicados (`audit-modal.ts`, `linear-timeline.ts`, `commit-graph.ts`, `commit-presenter.ts`, `graph-svg-renderer.ts`, `diff-preview-renderer.ts`, `text-diff.ts`).
 - `src/settings/`: configuração, saneamento e aba de ajustes (`audit-settings.ts`).
 - `ARCHITECTURE_AUDIT.md`: análise de pendências, correções e investigações futuras.
 - `styles.css`: estilos customizados do plugin.

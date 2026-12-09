@@ -1,0 +1,82 @@
+export const COMMIT_GROUPS = ["init", "edit", "rename", "delete"] as const;
+export type CommitGroup = (typeof COMMIT_GROUPS)[number];
+
+export const COMMIT_DETAIL_CODES = [
+  "note_created",
+  "live",
+  "undo_group",
+  "group_closed",
+  "switch_note",
+  "window_blur",
+  "open_modal",
+  "unload",
+  "before_undo",
+  "manual_snapshot",
+  "note_renamed",
+  "note_deleted",
+] as const;
+export type CommitDetailCode = (typeof COMMIT_DETAIL_CODES)[number];
+
+export type ParsedCommitGroup = CommitGroup | "unknown";
+export type ParsedCommitDetailCode = CommitDetailCode | "unknown";
+
+export interface ParsedCommitMessage {
+  group: ParsedCommitGroup;
+  detail: ParsedCommitDetailCode;
+  context: string | null;
+  raw: string;
+}
+
+const GROUP_SET: ReadonlySet<string> = new Set(COMMIT_GROUPS);
+const DETAIL_SET: ReadonlySet<string> = new Set(COMMIT_DETAIL_CODES);
+
+/**
+ * Formata uma mensagem de commit estruturada:
+ * - Linha 1 (título): grupo (`init` | `edit` | `rename` | `delete`)
+ * - Corpo: código `snake_case` do evento e contexto opcional nas linhas seguintes.
+ */
+export function formatCommitMessage(
+  group: CommitGroup,
+  detail: CommitDetailCode,
+  context?: string
+): string {
+  const cleanContext = context?.trim();
+  return cleanContext ? `${group}\n\n${detail}\n${cleanContext}` : `${group}\n\n${detail}`;
+}
+
+/**
+ * Faz o parse estrito de uma mensagem de commit para o modelo estruturado.
+ * Mensagens fora do padrão (ex.: formatos antigos) retornam `unknown`.
+ */
+export function parseCommitMessage(raw: string): ParsedCommitMessage {
+  const lines = raw.split(/\r?\n/);
+  const rawGroup = (lines[0] ?? "").trim();
+  const group: ParsedCommitGroup = GROUP_SET.has(rawGroup) ? (rawGroup as CommitGroup) : "unknown";
+
+  const bodyLines = lines
+    .slice(1)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+
+  if (bodyLines.length === 0) {
+    return {
+      group,
+      detail: "unknown",
+      context: null,
+      raw,
+    };
+  }
+
+  const rawDetail = bodyLines[0];
+  const detail: ParsedCommitDetailCode = DETAIL_SET.has(rawDetail)
+    ? (rawDetail as CommitDetailCode)
+    : "unknown";
+  const context = bodyLines.length > 1 ? bodyLines.slice(1).join("\n") : null;
+
+  return {
+    group,
+    detail,
+    context,
+    raw,
+  };
+}
