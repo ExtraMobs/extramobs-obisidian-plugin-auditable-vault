@@ -233,14 +233,16 @@
   line-height: 1.45;
 }
 
-.audit-diff-line.is-added,
-.audit-diff-line.is-modified-new {
+.audit-diff-line.is-added {
   background-color: color-mix(in srgb, var(--color-green, #22c55e) 12%, transparent);
 }
 
-.audit-diff-line.is-removed,
-.audit-diff-line.is-modified-old {
+.audit-diff-line.is-removed {
   background-color: color-mix(in srgb, var(--color-red, #ef4444) 12%, transparent);
+}
+
+.audit-diff-line.is-modified {
+  background-color: color-mix(in srgb, var(--color-orange, #f59e0b) 9%, transparent);
 }
 
 .audit-diff-line.is-unchanged {
@@ -261,14 +263,16 @@
   user-select: none;
 }
 
-.audit-diff-line.is-added .audit-diff-marker,
-.audit-diff-line.is-modified-new .audit-diff-marker {
+.audit-diff-line.is-added .audit-diff-marker {
   color: var(--color-green, #22c55e);
 }
 
-.audit-diff-line.is-removed .audit-diff-marker,
-.audit-diff-line.is-modified-old .audit-diff-marker {
+.audit-diff-line.is-removed .audit-diff-marker {
   color: var(--color-red, #ef4444);
+}
+
+.audit-diff-line.is-modified .audit-diff-marker {
+  color: var(--color-orange, #f59e0b);
 }
 
 .audit-diff-text {
@@ -279,10 +283,12 @@
 .audit-diff-inline-del {
   background-color: color-mix(in srgb, var(--color-red, #ef4444) 28%, transparent);
   border-radius: 3px;
+  padding: 0 2px;
   text-decoration: line-through;
 }
 
 .audit-diff-inline-add {
   background-color: color-mix(in srgb, var(--color-green, #22c55e) 28%, transparent);
   border-radius: 3px;
+  padding: 0 2px;
 }

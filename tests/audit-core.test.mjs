@@ -274,5 +274,8 @@ describe("text-diff", () => {
     assert.ok(modRow);
     assert.ok(modRow.oldSegments.some((s) => s.kind === "del" && s.text.includes("antigo")));
     assert.ok(modRow.newSegments.some((s) => s.kind === "add" && s.text.includes("novo")));
+    assert.ok(modRow.unifiedSegments.some((s) => s.kind === "equal" && s.text.includes("ola mundo")));
+    assert.ok(modRow.unifiedSegments.some((s) => s.kind === "del" && s.text.includes("antigo")));
+    assert.ok(modRow.unifiedSegments.some((s) => s.kind === "add" && s.text.includes("novo")));
   });
 });

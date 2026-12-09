@@ -301,8 +301,7 @@ export class AuditHistoryModal extends Modal {
 
         for (const row of rows) {
           if (row.type === "modified") {
-            this.renderDiffLine(diffView, "is-modified-old", row.oldLine, "-", row.oldSegments);
-            this.renderDiffLine(diffView, "is-modified-new", row.newLine, "+", row.newSegments);
+            this.renderDiffLine(diffView, "is-modified", row.newLine, "~", row.unifiedSegments);
           } else if (row.type === "removed") {
             this.renderDiffLine(diffView, "is-removed", row.oldLine, "-", [{ text: row.text, kind: "equal" }]);
           } else if (row.type === "added") {

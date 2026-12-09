@@ -14,3 +14,4 @@
 - `[2026-12-09 02:11:45]` — Simplificado `AuditHistoryModal` para exibir sempre o grafo unificado de todas as branches (removida a barra de filtros superior) e validado com `npm test` (5/5) e `npm run build`.
 - `[2026-12-09 02:13:51]` — Ajustado tamanho responsivo do `AuditHistoryModal` (`fit-content`, até `92vw` / `88vh`, colunas adaptáveis sem cortes) e validado com `npm test` (5/5) e `npm run build`.
 - `[2026-12-09 02:16:24]` — Adicionado visualizador de diff por linha e por palavra (`src/ui/text-diff.ts`, `src/ui/audit-modal.ts`, `styles.css`) com alternância `Diff` / `Conteúdo`, contadores de alterações e testes (`npm test` 6/6, `npm run build` OK).
+- `[2026-12-09 02:19:11]` — Atualizado visualizador de diff para exibir linhas modificadas in-place em uma única linha (`~`) com palavras removidas e adicionadas no ponto exato da edição (`src/ui/text-diff.ts`, `src/ui/audit-modal.ts`, `styles.css`), validado com `npm test` (6/6) e `npm run build`.
