@@ -3,7 +3,6 @@ export type CommitGroup = (typeof COMMIT_GROUPS)[number];
 
 export const COMMIT_DETAIL_CODES = [
   "note_created",
-  "live",
   "undo_group",
   "group_closed",
   "switch_note",
@@ -18,7 +17,7 @@ export const COMMIT_DETAIL_CODES = [
 export type CommitDetailCode = (typeof COMMIT_DETAIL_CODES)[number];
 
 export type ParsedCommitGroup = CommitGroup | "unknown";
-export type ParsedCommitDetailCode = CommitDetailCode | "unknown";
+export type ParsedCommitDetailCode = CommitDetailCode | "unknown" | null;
 
 export interface ParsedCommitMessage {
   group: ParsedCommitGroup;
@@ -33,20 +32,21 @@ const DETAIL_SET: ReadonlySet<string> = new Set(COMMIT_DETAIL_CODES);
 /**
  * Formata uma mensagem de commit estruturada:
  * - Linha 1 (título): grupo (`init` | `edit` | `rename` | `delete`)
- * - Corpo: código `snake_case` do evento e contexto opcional nas linhas seguintes.
+ * - Corpo (opcional): código `snake_case` do evento e contexto nas linhas seguintes.
  */
 export function formatCommitMessage(
   group: CommitGroup,
-  detail: CommitDetailCode,
+  detail?: CommitDetailCode,
   context?: string
 ): string {
+  if (!detail) return group;
   const cleanContext = context?.trim();
   return cleanContext ? `${group}\n\n${detail}\n${cleanContext}` : `${group}\n\n${detail}`;
 }
 
 /**
  * Faz o parse estrito de uma mensagem de commit para o modelo estruturado.
- * Mensagens fora do padrão (ex.: formatos antigos) retornam `unknown`.
+ * Um grupo válido sem corpo retorna `detail: null`. Mensagens fora do padrão retornam `unknown`.
  */
 export function parseCommitMessage(raw: string): ParsedCommitMessage {
   const lines = raw.split(/\r?\n/);
@@ -61,7 +61,7 @@ export function parseCommitMessage(raw: string): ParsedCommitMessage {
   if (bodyLines.length === 0) {
     return {
       group,
-      detail: "unknown",
+      detail: group === "unknown" ? "unknown" : null,
       context: null,
       raw,
     };

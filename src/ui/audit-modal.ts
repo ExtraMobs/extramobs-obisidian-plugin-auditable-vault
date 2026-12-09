@@ -246,8 +246,12 @@ export class AuditHistoryModal extends Modal {
         tipBadge.style.borderColor = getBranchColor(tipLane);
       }
 
-      const msgEl = rowEl.createDiv({ cls: "audit-commit-msg", text: presentation.displayText });
-      msgEl.setAttr("title", presentation.tooltip);
+      if (presentation.displayText !== null) {
+        const msgEl = rowEl.createDiv({ cls: "audit-commit-msg", text: presentation.displayText });
+        msgEl.setAttr("title", presentation.tooltip);
+      } else {
+        rowEl.setAttr("title", presentation.tooltip);
+      }
       rowEl.createDiv({ cls: "audit-commit-date", text: step.commit.timestamp });
 
       rowEl.addEventListener("click", () => this.selectItem(step.stepId));
@@ -321,11 +325,15 @@ export class AuditHistoryModal extends Modal {
         tipBadge.style.borderColor = getBranchColor(tipLane);
       }
 
-      const msgEl = rowEl.createDiv({
-        cls: "audit-commit-msg",
-        text: presentation.displayText,
-      });
-      msgEl.setAttr("title", presentation.tooltip);
+      if (presentation.displayText !== null) {
+        const msgEl = rowEl.createDiv({
+          cls: "audit-commit-msg",
+          text: presentation.displayText,
+        });
+        msgEl.setAttr("title", presentation.tooltip);
+      } else {
+        rowEl.setAttr("title", presentation.tooltip);
+      }
       rowEl.createDiv({ cls: "audit-commit-date", text: node.commit.timestamp });
 
       rowEl.addEventListener("click", () => this.selectItem(sha));

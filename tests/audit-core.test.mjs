@@ -939,7 +939,27 @@ describe("linear-timeline", () => {
 });
 
 describe("commit-message & presenter & message sealing", () => {
-  it("formats and parses structured commit messages strictly with unknown fallback", () => {
+  it("formats and parses structured commit messages strictly with empty-body edit and unknown fallback", () => {
+    const bareEdit = formatCommitMessage("edit");
+    assert.equal(bareEdit, "edit");
+    assert.deepEqual(parseCommitMessage(bareEdit), {
+      group: "edit",
+      detail: null,
+      context: null,
+      raw: "edit",
+    });
+
+    const barePres = presentCommit({
+      sha: "abcdef1234567890",
+      parentSha: null,
+      message: bareEdit,
+      timestamp: "2026-12-09 10:00:00",
+      author: "Audit",
+    });
+    assert.equal(barePres.groupLabel, "edit");
+    assert.equal(barePres.groupBadgeClass, "is-group-edit");
+    assert.equal(barePres.displayText, null);
+
     const renameMsg = formatCommitMessage("rename", "note_renamed", "A.md -> B.md");
     assert.equal(renameMsg, "rename\n\nnote_renamed\nA.md -> B.md");
     assert.deepEqual(parseCommitMessage(renameMsg), {
@@ -949,14 +969,14 @@ describe("commit-message & presenter & message sealing", () => {
       raw: renameMsg,
     });
 
-    // Mensagens legadas ou fora do enum caem estritamente em `unknown`
+    // Mensagens legadas ou `live` removido caem estritamente em `unknown`
     const legacy = parseCommitMessage("edit: live");
     assert.equal(legacy.group, "unknown");
     assert.equal(legacy.detail, "unknown");
 
-    const badDetail = parseCommitMessage("edit\n\ncoisa_estranha");
-    assert.equal(badDetail.group, "edit");
-    assert.equal(badDetail.detail, "unknown");
+    const removedLive = parseCommitMessage("edit\n\nlive");
+    assert.equal(removedLive.group, "edit");
+    assert.equal(removedLive.detail, "unknown");
 
     const pres = presentCommit({
       sha: "abcdef1234567890",
@@ -996,11 +1016,11 @@ describe("commit-message & presenter & message sealing", () => {
       await controller.ensureFileTracked(path, "v1");
       await controller.closeEditGroup(path, "v1", formatCommitMessage("edit", "group_closed"));
 
-      controller.recordLiveEdit(path, "v2", formatCommitMessage("edit", "live"));
+      controller.recordLiveEdit(path, "v2", formatCommitMessage("edit"));
       await controller.waitForIdle();
 
       let log = await engine.getLog("Notas/SealMsg.md/1");
-      assert.equal(log[0].message, formatCommitMessage("edit", "live"));
+      assert.equal(log[0].message, "edit");
 
       // Fecha o grupo ao trocar de nota sem alterar o texto: deve selar a mensagem via --amend
       await controller.closeEditGroup(path, undefined, formatCommitMessage("edit", "switch_note"));

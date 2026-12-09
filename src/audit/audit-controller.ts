@@ -75,7 +75,7 @@ export class AuditController {
   recordLiveEdit(
     vaultPath: string,
     content: string,
-    message = formatCommitMessage("edit", "live"),
+    message = formatCommitMessage("edit"),
     onBifurcation?: (branchName: string) => void
   ): void {
     this.drafts.enqueueDraft(vaultPath, { content, message, onBifurcation }, (path, draft) =>
@@ -152,7 +152,7 @@ export class AuditController {
       const liveRes = await this.commitOrAmendInternal(
         vaultPath,
         liveContent,
-        formatCommitMessage("edit", "live")
+        formatCommitMessage("edit")
       );
       if (liveRes?.bifurcated) {
         (newerPending?.onBifurcation ?? onBifurcation)?.(liveRes.branchName);

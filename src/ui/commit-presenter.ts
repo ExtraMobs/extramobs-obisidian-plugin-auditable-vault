@@ -1,4 +1,5 @@
 import {
+  type CommitDetailCode,
   type ParsedCommitDetailCode,
   type ParsedCommitGroup,
   parseCommitMessage,
@@ -10,13 +11,12 @@ export interface CommitPresentation {
   groupLabel: string;
   groupBadgeClass: string;
   detailCode: ParsedCommitDetailCode;
-  displayText: string;
+  displayText: string | null;
   tooltip: string;
 }
 
-const DETAIL_DISPLAY_TEXT: Record<ParsedCommitDetailCode, string> = {
+const DETAIL_DISPLAY_TEXT: Record<CommitDetailCode | "unknown", string> = {
   note_created: "Nota criada",
-  live: "Edição em andamento",
   undo_group: "Bloco de edição finalizado",
   group_closed: "Grupo de edição finalizado",
   switch_note: "Salvo ao trocar de nota",
@@ -31,23 +31,31 @@ const DETAIL_DISPLAY_TEXT: Record<ParsedCommitDetailCode, string> = {
 };
 
 /**
- * Camada de abstração visual para commits: traduz o grupo e o código `snake_case`
- * em badge colorida e texto padronizado para exibição na UI.
+ * Camada de abstração visual para commits: traduz o grupo em badge colorida
+ * e o código `snake_case` em texto padronizado (ou `null` quando não há corpo).
  */
 export function presentCommit(
   commit: AuditCommit,
   options?: { isUndoRepeat?: boolean }
 ): CommitPresentation {
   const parsed = parseCommitMessage(commit.message);
-  const label = DETAIL_DISPLAY_TEXT[parsed.detail];
-  const baseText = parsed.context ? `${label} (${parsed.context})` : label;
-  const displayText = options?.isUndoRepeat
-    ? `Retorno para ${commit.sha.slice(0, 7)} — ${baseText}`
-    : baseText;
 
-  const tooltip = parsed.context
-    ? `${parsed.group} / ${parsed.detail}\n${parsed.context}`
-    : `${parsed.group} / ${parsed.detail}`;
+  let displayText: string | null = null;
+  if (parsed.detail !== null) {
+    const label = DETAIL_DISPLAY_TEXT[parsed.detail];
+    const baseText = parsed.context ? `${label} (${parsed.context})` : label;
+    displayText = options?.isUndoRepeat
+      ? `Retorno para ${commit.sha.slice(0, 7)} — ${baseText}`
+      : baseText;
+  } else if (options?.isUndoRepeat) {
+    displayText = `Retorno para ${commit.sha.slice(0, 7)}`;
+  }
+
+  const tooltip = parsed.detail
+    ? parsed.context
+      ? `${parsed.group} / ${parsed.detail}\n${parsed.context}`
+      : `${parsed.group} / ${parsed.detail}`
+    : parsed.group;
 
   return {
     group: parsed.group,

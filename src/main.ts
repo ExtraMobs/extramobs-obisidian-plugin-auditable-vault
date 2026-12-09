@@ -98,7 +98,7 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
           this.controller?.recordLiveEdit(
             vaultPath,
             currentContent,
-            formatCommitMessage("edit", "live"),
+            formatCommitMessage("edit"),
             (branchName) => {
               this.notifyBifurcation(branchName);
             }
