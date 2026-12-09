@@ -1,18 +1,32 @@
 # AGENTS.md
 
 ## Objetivo do plugin
-A definir — será preenchido conforme a descrição do usuário.
+Plugin de arquivamento e auditoria robusto para o Obsidian com versionamento inteligente baseado em Git.
+
+### Arquitetura acordada
+- **Motor Git**: `wasm-git` (`libgit2` em WebAssembly, sem depender do executável `git` do sistema).
+- **Plataforma**: Desktop-first (`isDesktopOnly: true`), com a camada de armazenamento/Git isolada atrás de uma interface abstrata (`IGitAuditEngine`) para viabilizar suporte a Mobile no futuro.
+- **Repositório único oculto**: `.obsidian/plugins/<id>/audit-repo/` (não interfere em um eventual `.git` do vault).
+- **Isolamento por arquivo (branch órfã)**: cada nota `.md` possui sua própria árvore de histórico como branch órfã, contendo o caminho relativo real do arquivo dentro do commit.
+- **Nomenclatura de branches**: `<caminho-relativo-sanitizado>/<numero-sequencial-de-bifurcacao>` (ex.: `Pasta/Nota.md/1`, `Pasta/Nota.md/2`, ...).
+- **Gatilho de versionamento**: sincronizado com os grupos de undo do editor CodeMirror 6 (`undoDepth` via `EditorView.updateListener`), além de *flush* automático ao trocar de arquivo, fechar ou acionar `Ctrl+Z`.
+- **`Ctrl+Z` / `Ctrl+Y` e bifurcação**: controlados pelo plugin com *flush* automático antes de recuar no Git; as branches de ponta anteriores permanecem intactas (protegidas contra reflog/GC) e qualquer nova edição a partir de um commit anterior cria automaticamente uma nova branch de ponta `<caminho>/<N+1>`.
+- **Renomeação, movimentação e exclusão (auditoria imutável)**:
+  - Renomear/mover: as branches antigas permanecem congeladas; cria-se uma nova branch no novo caminho tendo o último commit do caminho antigo como pai.
+  - Excluir: registra um commit final removendo o arquivo e congela a branch.
+- **Escopo da Fase 1**: monitoramento de arquivos `.md` + Modal simples para inspecionar branches/commits da nota ativa e alternar entre qualquer ponto da árvore.
 
 ## Estrutura do projeto
 - `src/main.ts`: ponto de entrada do plugin (ciclo de vida `onload`/`onunload`, comandos, configurações).
+- `src/git/`: camada de abstração Git (`types.ts`, `branch-naming.ts`, `wasm-git-engine.ts`).
 - `styles.css`: estilos customizados do plugin.
-- `manifest.json`: metadados do plugin (`id`, `name`, `version`, `minAppVersion`).
-- `esbuild.config.mjs`: configuração de build (`main.js`) e sincronização automática com o `test-vault/`.
+- `manifest.json`: metadados do plugin (`id`, `name`, `version`, `minAppVersion`, `isDesktopOnly`).
+- `esbuild.config.mjs`: configuração de build (`main.js`), cópia do `.wasm` e sincronização automática com o `test-vault/`.
 - `test-vault/`: vault local de testes para validar o plugin no Obsidian.
 - `progress.md`: registro cronológico de cada passo concluído com timestamp progressivo.
 
 ## Comandos
-- `npm run dev`: inicia o modo watch do esbuild e sincroniza automaticamente `main.js`, `manifest.json` e `styles.css` em `test-vault/.obsidian/plugins/<id>`.
+- `npm run dev`: inicia o modo watch do esbuild e sincroniza automaticamente `main.js`, `manifest.json`, `styles.css` e o `.wasm` em `test-vault/.obsidian/plugins/<id>`.
 - `npm run build`: executa verificação de tipos (`tsc -noEmit -skipLibCheck`), gera o bundle de produção e sincroniza os arquivos no `test-vault/`.
 
 ## Vault de teste
@@ -23,3 +37,4 @@ A definir — será preenchido conforme a descrição do usuário.
 1. Sempre atualizar `progress.md` ao concluir cada passo/marco, adicionando uma nova entrada ao final com timestamp progressivo no formato `[YYYY-MM-DD HH:mm:ss]` (horário local, obtido do relógio do sistema, sempre maior ou igual ao anterior, nunca reescrevendo entradas passadas).
 2. Rodar `npm run build` para validar alterações antes de finalizar qualquer tarefa.
 3. Se o `id` em `manifest.json` mudar, atualizar também `test-vault/.obsidian/community-plugins.json`.
+4. Sempre fazer um commit no Git ao concluir cada marco (após atualizar `progress.md` e validar build/testes).

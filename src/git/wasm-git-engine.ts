@@ -1,0 +1,527 @@
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { inflateSync } from "node:zlib";
+import initGit, { type WasmGitModule } from "wasm-git/lg2.js";
+import { formatBranchName, parseBranchName, sanitizePathForRef } from "./branch-naming";
+import type { AuditBranch, AuditCommit, IGitAuditEngine } from "./types";
+
+export interface WasmGitEngineOptions {
+  /** Diretório físico onde o repositório de auditoria será persistido. */
+  repoDir: string;
+  /** Diretório do plugin onde `lg2.wasm` está localizado. */
+  pluginDir: string;
+  authorName?: string;
+  authorEmail?: string;
+  /** Força o uso de MEMFS sincronizado com disco (útil para testes e fallback Electron). */
+  forceMemfs?: boolean;
+}
+
+const REPO_MOUNT = "/repo";
+
+export class WasmGitEngine implements IGitAuditEngine {
+  private lg: WasmGitModule | null = null;
+  private initialized = false;
+  private useMemfsSync = false;
+  private mutex: Promise<unknown> = Promise.resolve();
+  private readonly options: Omit<Required<WasmGitEngineOptions>, "forceMemfs"> & { forceMemfs: boolean };
+
+  constructor(options: WasmGitEngineOptions) {
+    this.options = {
+      authorName: "Obsidian Audit",
+      authorEmail: "audit@obsidian.local",
+      forceMemfs: false,
+      ...options,
+    };
+  }
+
+  async init(): Promise<void> {
+    return this.enqueue(async () => {
+      if (this.initialized) return;
+
+      mkdirSync(this.options.repoDir, { recursive: true });
+      const wasmPath = join(this.options.pluginDir, "lg2.wasm");
+      if (!existsSync(wasmPath)) {
+        throw new Error(`Arquivo lg2.wasm não encontrado em: ${wasmPath}`);
+      }
+      const wasmBytes = readFileSync(wasmPath);
+
+      // IMPORTANTE: não passar `print` ou `printErr` para que `lg2.js` anexe `callWithOutput`.
+      // Usamos `instantiateWasm` para carregar `lg2.wasm` direto do disco sem `fetch()`.
+      this.lg = await initGit({
+        instantiateWasm: (imports, receiveInstance) => {
+          void WebAssembly.instantiate(wasmBytes, imports).then((result) => {
+            receiveInstance(result.instance);
+          });
+          return {};
+        },
+      });
+
+      const FS = this.lg.FS;
+      try {
+        FS.mkdir("/home");
+      } catch {
+        // already exists
+      }
+      try {
+        FS.mkdir("/home/web_user");
+      } catch {
+        // already exists
+      }
+      FS.writeFile(
+        "/home/web_user/.gitconfig",
+        `[user]\nname = ${this.options.authorName}\nemail = ${this.options.authorEmail}\n`
+      );
+
+      try {
+        FS.mkdir(REPO_MOUNT);
+      } catch {
+        // already exists
+      }
+
+      if (!this.options.forceMemfs) {
+        try {
+          FS.mount(FS.filesystems.NODEFS, { root: this.options.repoDir }, REPO_MOUNT);
+          this.useMemfsSync = false;
+        } catch {
+          this.useMemfsSync = true;
+        }
+      } else {
+        this.useMemfsSync = true;
+      }
+
+      FS.chdir(REPO_MOUNT);
+
+      if (this.useMemfsSync && existsSync(join(this.options.repoDir, ".git"))) {
+        this.hydrateGitDirFromDisk();
+      }
+
+      if (!existsSync(join(this.options.repoDir, ".git"))) {
+        this.exec(["init", "."]);
+        if (this.useMemfsSync) {
+          this.flushGitDirToDisk();
+        }
+      }
+
+      this.initialized = true;
+    });
+  }
+
+  async dispose(): Promise<void> {
+    return this.enqueue(() => {
+      if (this.initialized && this.useMemfsSync) {
+        this.flushGitDirToDisk();
+      }
+      this.lg = null;
+      this.initialized = false;
+    });
+  }
+
+  async commitFile(
+    vaultPath: string,
+    content: string,
+    message: string,
+    fromCommitSha?: string | null
+  ): Promise<{ branchName: string; commitSha: string; bifurcated: boolean }> {
+    return this.enqueue(async () => {
+      const lg = this.requireModule();
+      const FS = lg.FS;
+      const normalizedPath = vaultPath.replace(/\\/g, "/").replace(/^\/+/, "");
+      const branches = this.listBranchesSync(vaultPath);
+
+      let branchName: string;
+      let bifurcated = false;
+
+      if (branches.length === 0) {
+        branchName = formatBranchName(vaultPath, 1);
+        this.setOrphanHead(branchName);
+      } else if (fromCommitSha) {
+        const matchingTip = branches.find((b) => b.tipSha === fromCommitSha);
+        if (matchingTip) {
+          branchName = matchingTip.name;
+          this.pointHeadToBranch(branchName);
+        } else {
+          const nextSeq = Math.max(...branches.map((b) => b.sequence)) + 1;
+          branchName = formatBranchName(vaultPath, nextSeq);
+          this.createBranchAt(branchName, fromCommitSha);
+          this.pointHeadToBranch(branchName);
+          bifurcated = true;
+        }
+      } else {
+        const latest = branches[branches.length - 1];
+        branchName = latest.name;
+        this.pointHeadToBranch(branchName);
+      }
+
+      this.clearIndex();
+      const virtualFilePath = `${REPO_MOUNT}/${normalizedPath}`;
+      const parentDir = dirname(virtualFilePath).replace(/\\/g, "/");
+      if (parentDir && parentDir !== REPO_MOUNT) {
+        FS.mkdirTree(parentDir);
+      }
+      FS.writeFile(virtualFilePath, content);
+
+      this.exec(["add", normalizedPath]);
+      this.exec(["commit", "-m", message]);
+
+      const commitSha = this.exec(["rev-parse", `refs/heads/${branchName}`]).trim();
+      if (this.useMemfsSync) {
+        this.flushGitDirToDisk();
+      }
+      return { branchName, commitSha, bifurcated };
+    });
+  }
+
+  async renameFile(
+    oldVaultPath: string,
+    newVaultPath: string,
+    content: string
+  ): Promise<{ branchName: string; commitSha: string }> {
+    return this.enqueue(() => {
+      const oldBranches = this.listBranchesSync(oldVaultPath);
+      const newBranches = this.listBranchesSync(newVaultPath);
+      const nextSeq = newBranches.length === 0 ? 1 : Math.max(...newBranches.map((b) => b.sequence)) + 1;
+      const branchName = formatBranchName(newVaultPath, nextSeq);
+
+      if (oldBranches.length > 0) {
+        const parentSha = oldBranches[oldBranches.length - 1].tipSha;
+        this.createBranchAt(branchName, parentSha);
+        this.pointHeadToBranch(branchName);
+      } else {
+        this.setOrphanHead(branchName);
+      }
+
+      const lg = this.requireModule();
+      const FS = lg.FS;
+      const normalizedNew = newVaultPath.replace(/\\/g, "/").replace(/^\/+/, "");
+      this.clearIndex();
+
+      const virtualFilePath = `${REPO_MOUNT}/${normalizedNew}`;
+      const parentDir = dirname(virtualFilePath).replace(/\\/g, "/");
+      if (parentDir && parentDir !== REPO_MOUNT) {
+        FS.mkdirTree(parentDir);
+      }
+      FS.writeFile(virtualFilePath, content);
+
+      this.exec(["add", normalizedNew]);
+      this.exec(["commit", "-m", `rename: ${oldVaultPath} -> ${newVaultPath}`]);
+
+      const commitSha = this.exec(["rev-parse", `refs/heads/${branchName}`]).trim();
+      if (this.useMemfsSync) {
+        this.flushGitDirToDisk();
+      }
+      return { branchName, commitSha };
+    });
+  }
+
+  async deleteFile(vaultPath: string): Promise<{ branchName: string; commitSha: string } | null> {
+    return this.enqueue(() => {
+      const branches = this.listBranchesSync(vaultPath);
+      if (branches.length === 0) return null;
+
+      const latest = branches[branches.length - 1];
+      this.pointHeadToBranch(latest.name);
+      this.clearIndex();
+
+      const lg = this.requireModule();
+      const normalizedPath = vaultPath.replace(/\\/g, "/").replace(/^\/+/, "");
+      const tombstonePath = `${REPO_MOUNT}/.deleted`;
+      lg.FS.writeFile(tombstonePath, `deleted: ${normalizedPath}\n`);
+      this.exec(["add", ".deleted"]);
+      this.exec(["commit", "-m", `delete: ${normalizedPath}`]);
+
+      const commitSha = this.exec(["rev-parse", `refs/heads/${latest.name}`]).trim();
+      if (this.useMemfsSync) {
+        this.flushGitDirToDisk();
+      }
+      return { branchName: latest.name, commitSha };
+    });
+  }
+
+  async listBranches(vaultPath: string): Promise<AuditBranch[]> {
+    return this.enqueue(() => this.listBranchesSync(vaultPath));
+  }
+
+  async getLog(branchName: string, limit = 50): Promise<AuditCommit[]> {
+    return this.enqueue(() => this.getLogSync(branchName, limit));
+  }
+
+  async readFileAtCommit(vaultPath: string, commitSha: string): Promise<string | null> {
+    return this.enqueue(() => {
+      try {
+        const commitObj = this.exec(["cat-file", "-p", commitSha]);
+        const treeMatch = commitObj.match(/^tree\s+([0-9a-f]{40})/m);
+        if (!treeMatch) return null;
+
+        const rootTreeSha = treeMatch[1];
+        const exact = this.readPathFromTree(rootTreeSha, vaultPath);
+        if (exact !== null) return exact;
+
+        // Fallback para commits anteriores a um rename (cada branch órfã rastreia apenas uma nota)
+        return this.findFirstMarkdownBlobInTree(rootTreeSha);
+      } catch {
+        return null;
+      }
+    });
+  }
+
+  async getParentCommit(commitSha: string): Promise<string | null> {
+    return this.enqueue(() => {
+      try {
+        const commitObj = this.exec(["cat-file", "-p", commitSha]);
+        const parentMatch = commitObj.match(/^parent\s+([0-9a-f]{40})/m);
+        return parentMatch ? parentMatch[1] : null;
+      } catch {
+        return null;
+      }
+    });
+  }
+
+  async getChildCommit(branchName: string, commitSha: string): Promise<string | null> {
+    return this.enqueue(() => {
+      const commits = this.getLogSync(branchName, 500);
+      const idx = commits.findIndex((c) => c.sha === commitSha);
+      if (idx <= 0) return null;
+      return commits[idx - 1].sha;
+    });
+  }
+
+  private enqueue<T>(fn: () => Promise<T> | T): Promise<T> {
+    const next = this.mutex.then(fn, fn);
+    this.mutex = next.catch(() => {});
+    return next;
+  }
+
+  private listBranchesSync(vaultPath: string): AuditBranch[] {
+    const pathKey = sanitizePathForRef(vaultPath);
+    let raw = "";
+    try {
+      raw = this.exec(["for-each-ref"]);
+    } catch {
+      return [];
+    }
+
+    const branches: AuditBranch[] = [];
+    const seen = new Set<string>();
+
+    for (const line of raw.split(/\r?\n/)) {
+      const match = line.match(/^([0-9a-f]{40})\s+commit\s+refs\/heads\/(.+)$/i);
+      if (!match) continue;
+      const [, tipSha, branchName] = match;
+      if (seen.has(branchName)) continue;
+
+      const parsed = parseBranchName(branchName);
+      if (!parsed || parsed.pathKey !== pathKey) continue;
+
+      seen.add(branchName);
+      branches.push({
+        name: branchName,
+        pathKey: parsed.pathKey,
+        sequence: parsed.seq,
+        tipSha,
+      });
+    }
+
+    return branches.sort((a, b) => a.sequence - b.sequence);
+  }
+
+  private getLogSync(branchName: string, limit = 50): AuditCommit[] {
+    let currentSha: string;
+    try {
+      currentSha = this.exec(["rev-parse", `refs/heads/${branchName}`]).trim();
+    } catch {
+      return [];
+    }
+
+    const commits: AuditCommit[] = [];
+    const seen = new Set<string>();
+
+    while (currentSha && !seen.has(currentSha) && commits.length < limit) {
+      seen.add(currentSha);
+      let raw = "";
+      try {
+        raw = this.exec(["cat-file", "-p", currentSha]);
+      } catch {
+        break;
+      }
+
+      const parentMatch = raw.match(/^parent\s+([0-9a-f]{40})/m);
+      const authorLine = raw.match(/^author\s+(.+?)\s+(\d+)\s+([+-]\d{4})$/m);
+      const sepIdx = raw.indexOf("\n\n");
+      const message = sepIdx !== -1 ? raw.slice(sepIdx + 2).trim() : "";
+
+      let author = "";
+      let timestamp = "";
+      if (authorLine) {
+        author = authorLine[1].trim();
+        const epochMs = Number.parseInt(authorLine[2], 10) * 1000;
+        timestamp = new Date(epochMs).toLocaleString();
+      }
+
+      commits.push({
+        sha: currentSha,
+        author,
+        timestamp,
+        message,
+      });
+
+      currentSha = parentMatch ? parentMatch[1] : "";
+    }
+
+    return commits;
+  }
+
+  private readPathFromTree(rootTreeSha: string, vaultPath: string): string | null {
+    let currentTreeSha = rootTreeSha;
+    const segments = vaultPath.replace(/\\/g, "/").replace(/^\/+/, "").split("/").filter(Boolean);
+
+    for (let i = 0; i < segments.length; i++) {
+      const seg = segments[i];
+      const treeContent = this.exec(["cat-file", "-p", currentTreeSha]);
+      const entryLine = treeContent
+        .split(/\r?\n/)
+        .find((line) => line.endsWith(`\t${seg}`));
+
+      if (!entryLine) return null;
+      const entryMatch = entryLine.match(/^\d+\s+(blob|tree)\s+([0-9a-f]{40})\t/);
+      if (!entryMatch) return null;
+
+      const [, kind, sha] = entryMatch;
+      if (i === segments.length - 1) {
+        if (kind !== "blob") return null;
+        return this.readBlob(sha);
+      }
+
+      if (kind !== "tree") return null;
+      currentTreeSha = sha;
+    }
+
+    return null;
+  }
+
+  private findFirstMarkdownBlobInTree(treeSha: string): string | null {
+    const treeContent = this.exec(["cat-file", "-p", treeSha]);
+    for (const line of treeContent.split(/\r?\n/)) {
+      const match = line.match(/^\d+\s+(blob|tree)\s+([0-9a-f]{40})\t(.+)$/);
+      if (!match) continue;
+      const [, kind, sha, name] = match;
+      if (kind === "blob" && name.toLowerCase().endsWith(".md")) {
+        return this.readBlob(sha);
+      }
+      if (kind === "tree") {
+        const nested = this.findFirstMarkdownBlobInTree(sha);
+        if (nested !== null) return nested;
+      }
+    }
+    return null;
+  }
+
+  private readBlob(blobSha: string): string {
+    const FS = this.requireModule().FS;
+    const objPath = `${REPO_MOUNT}/.git/objects/${blobSha.slice(0, 2)}/${blobSha.slice(2)}`;
+    try {
+      const compressed = FS.readFile(objPath);
+      const raw = inflateSync(compressed);
+      const nullIdx = raw.indexOf(0);
+      if (nullIdx !== -1) {
+        return raw.subarray(nullIdx + 1).toString("utf8");
+      }
+    } catch {
+      // Fallback caso o objeto esteja em packfile
+    }
+    return this.exec(["cat-file", "-p", blobSha]);
+  }
+
+  private requireModule(): WasmGitModule {
+    if (!this.lg) {
+      throw new Error("WasmGitEngine não inicializado. Chame init() primeiro.");
+    }
+    this.lg.FS.chdir(REPO_MOUNT);
+    return this.lg;
+  }
+
+  private exec(args: string[]): string {
+    const lg = this.requireModule();
+    return lg.callWithOutput(args);
+  }
+
+  private clearIndex(): void {
+    const FS = this.requireModule().FS;
+    try {
+      FS.unlink(`${REPO_MOUNT}/.git/index`);
+    } catch {
+      // index may not exist yet
+    }
+  }
+
+  private setOrphanHead(branchName: string): void {
+    this.clearIndex();
+    this.pointHeadToBranch(branchName);
+  }
+
+  private pointHeadToBranch(branchName: string): void {
+    const FS = this.requireModule().FS;
+    FS.writeFile(`${REPO_MOUNT}/.git/HEAD`, `ref: refs/heads/${branchName}\n`);
+  }
+
+  private createBranchAt(branchName: string, commitSha: string): void {
+    const FS = this.requireModule().FS;
+    const refPath = `${REPO_MOUNT}/.git/refs/heads/${branchName}`;
+    const dir = refPath.slice(0, refPath.lastIndexOf("/"));
+    FS.mkdirTree(dir);
+    FS.writeFile(refPath, `${commitSha.trim()}\n`);
+  }
+
+  private hydrateGitDirFromDisk(): void {
+    const FS = this.lg!.FS;
+    const diskGit = join(this.options.repoDir, ".git");
+    if (!existsSync(diskGit)) return;
+
+    const copyRecursive = (diskDir: string, vfsDir: string) => {
+      FS.mkdirTree(vfsDir);
+      for (const entry of readdirSync(diskDir)) {
+        const diskPath = join(diskDir, entry);
+        const vfsPath = `${vfsDir}/${entry}`;
+        const st = statSync(diskPath);
+        if (st.isDirectory()) {
+          copyRecursive(diskPath, vfsPath);
+        } else {
+          FS.writeFile(vfsPath, new Uint8Array(readFileSync(diskPath)));
+        }
+      }
+    };
+
+    copyRecursive(diskGit, `${REPO_MOUNT}/.git`);
+  }
+
+  private flushGitDirToDisk(): void {
+    if (!this.lg) return;
+    const FS = this.lg.FS;
+    const vfsGit = `${REPO_MOUNT}/.git`;
+    const diskGit = join(this.options.repoDir, ".git");
+
+    const syncRecursive = (vfsDir: string, diskDir: string) => {
+      mkdirSync(diskDir, { recursive: true });
+      let entries: string[] = [];
+      try {
+        entries = FS.readdir(vfsDir);
+      } catch {
+        return;
+      }
+
+      for (const entry of entries) {
+        if (entry === "." || entry === "..") continue;
+        const vfsPath = `${vfsDir}/${entry}`;
+        const diskPath = join(diskDir, entry);
+        const st = FS.stat(vfsPath);
+        if (FS.isDir(st.mode)) {
+          syncRecursive(vfsPath, diskPath);
+        } else {
+          const data = FS.readFile(vfsPath);
+          writeFileSync(diskPath, data);
+        }
+      }
+    };
+
+    syncRecursive(vfsGit, diskGit);
+  }
+}

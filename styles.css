@@ -1,1 +1,148 @@
-/* Estilos do plugin */
+.audit-history-modal {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.audit-modal-header h2 {
+  margin: 0 0 4px 0;
+}
+
+.audit-modal-meta {
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+  word-break: break-all;
+}
+
+.audit-branches-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.audit-section-label {
+  font-size: var(--font-ui-small);
+  font-weight: 600;
+}
+
+.audit-branch-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.audit-branch-pill {
+  padding: 4px 10px;
+  border-radius: 6px;
+  font-size: var(--font-ui-smaller);
+  cursor: pointer;
+}
+
+.audit-branch-pill.is-selected {
+  background-color: var(--interactive-accent);
+  color: var(--text-on-accent);
+}
+
+.audit-branch-pill.is-active {
+  outline: 1px solid var(--interactive-accent);
+}
+
+.audit-modal-body {
+  display: grid;
+  grid-template-columns: 1fr 1.2fr;
+  gap: 12px;
+  min-height: 320px;
+  max-height: 60vh;
+}
+
+.audit-commits-pane,
+.audit-preview-pane {
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 6px;
+  padding: 8px;
+  overflow-y: auto;
+}
+
+.audit-commit-item {
+  padding: 8px;
+  border-radius: 4px;
+  cursor: pointer;
+  border-bottom: 1px solid var(--background-modifier-border);
+}
+
+.audit-commit-item:hover {
+  background-color: var(--background-modifier-hover);
+}
+
+.audit-commit-item.is-selected {
+  background-color: var(--background-secondary);
+  border-left: 3px solid var(--interactive-accent);
+}
+
+.audit-commit-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+
+.audit-commit-sha {
+  font-family: var(--font-monospace);
+  font-size: var(--font-ui-smaller);
+  font-weight: 600;
+}
+
+.audit-badge {
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-weight: 600;
+}
+
+.audit-badge.is-current {
+  background-color: var(--interactive-accent);
+  color: var(--text-on-accent);
+}
+
+.audit-badge.is-tip {
+  background-color: var(--background-modifier-border);
+  color: var(--text-normal);
+}
+
+.audit-commit-msg {
+  font-size: var(--font-ui-small);
+  margin-bottom: 2px;
+}
+
+.audit-commit-date {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.audit-preview-actions {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.audit-preview-title {
+  font-size: var(--font-ui-smaller);
+  font-family: var(--font-monospace);
+  color: var(--text-muted);
+}
+
+.audit-preview-content {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: var(--font-monospace);
+  font-size: var(--font-ui-smaller);
+}
+
+.audit-empty {
+  color: var(--text-muted);
+  padding: 16px;
+  text-align: center;
+}

@@ -1,0 +1,197 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { after, before, describe, it } from "node:test";
+import esbuild from "esbuild";
+
+const require = createRequire(import.meta.url);
+const projectRoot = resolve(".");
+
+let testBundleDir;
+let branchNaming;
+let WasmGitEngine;
+let AuditController;
+
+before(async () => {
+  testBundleDir = mkdtempSync(join(tmpdir(), "obsidian-audit-test-"));
+  const entryFile = join(testBundleDir, "entry.ts");
+  const outFile = join(testBundleDir, "bundle.cjs");
+
+  writeFileSync(
+    entryFile,
+    `
+export * as branchNaming from ${JSON.stringify(join(projectRoot, "src/git/branch-naming.ts"))};
+export { WasmGitEngine } from ${JSON.stringify(join(projectRoot, "src/git/wasm-git-engine.ts"))};
+export { AuditController } from ${JSON.stringify(join(projectRoot, "src/audit/audit-controller.ts"))};
+`
+  );
+
+  await esbuild.build({
+    entryPoints: [entryFile],
+    bundle: true,
+    platform: "node",
+    format: "cjs",
+    define: {
+      "import.meta.url": "import_meta_url",
+    },
+    banner: {
+      js: 'var import_meta_url = require("node:url").pathToFileURL(__filename).href;',
+    },
+    outfile: outFile,
+  });
+
+  const loaded = require(outFile);
+  branchNaming = loaded.branchNaming;
+  WasmGitEngine = loaded.WasmGitEngine;
+  AuditController = loaded.AuditController;
+});
+
+after(() => {
+  if (testBundleDir) {
+    rmSync(testBundleDir, { recursive: true, force: true });
+  }
+});
+
+describe("branch-naming", () => {
+  it("sanitizes vault paths and parses sequence numbers", () => {
+    assert.equal(branchNaming.sanitizePathForRef("Pasta Com Espaços/Nota 1.md"), "Pasta_Com_Espaços/Nota_1.md");
+    assert.equal(branchNaming.sanitizePathForRef("a\\b\\nota.lock"), "a/b/nota_lock");
+    const full = branchNaming.formatBranchName("Pasta/Nota A.md", 3);
+    assert.equal(full, "Pasta/Nota_A.md/3");
+    assert.deepEqual(branchNaming.parseBranchName(full), {
+      pathKey: "Pasta/Nota_A.md",
+      seq: 3,
+    });
+    assert.equal(branchNaming.parseBranchName("invalido"), null);
+  });
+});
+
+for (const forceMemfs of [false, true]) {
+  describe(`WasmGitEngine (${forceMemfs ? "MEMFS<->disk" : "NODEFS"})`, () => {
+    it("isolates orphan branches, supports bifurcation, rename, delete, and persistence", async () => {
+      const repoDir = mkdtempSync(join(tmpdir(), "audit-repo-"));
+      try {
+        const engine = new WasmGitEngine({
+          repoDir,
+          pluginDir: join(projectRoot, "node_modules", "wasm-git"),
+          forceMemfs,
+        });
+        await engine.init();
+
+        // 1. Duas notas em branches órfãs isoladas
+        const a1 = await engine.commitFile("Pasta/NotaA.md", "conteudo A v1", "v1");
+        const a2 = await engine.commitFile("Pasta/NotaA.md", "conteudo A v2", "v2", a1.commitSha);
+        const b1 = await engine.commitFile("NotaB.md", "conteudo B v1", "b1");
+
+        assert.equal(a1.branchName, "Pasta/NotaA.md/1");
+        assert.equal(a2.branchName, "Pasta/NotaA.md/1");
+        assert.equal(a2.bifurcated, false);
+        assert.equal(b1.branchName, "NotaB.md/1");
+
+        assert.equal(await engine.readFileAtCommit("Pasta/NotaA.md", a1.commitSha), "conteudo A v1");
+        assert.equal(await engine.readFileAtCommit("Pasta/NotaA.md", a2.commitSha), "conteudo A v2");
+        assert.equal(await engine.readFileAtCommit("NotaB.md", b1.commitSha), "conteudo B v1");
+
+        // 2. Navegação pai/filho e bifurcação a partir de a1
+        assert.equal(await engine.getParentCommit(a2.commitSha), a1.commitSha);
+        assert.equal(await engine.getParentCommit(a1.commitSha), null);
+        assert.equal(await engine.getChildCommit("Pasta/NotaA.md/1", a1.commitSha), a2.commitSha);
+
+        const aBif = await engine.commitFile("Pasta/NotaA.md", "conteudo A ramo 2", "ramo2", a1.commitSha);
+        assert.equal(aBif.bifurcated, true);
+        assert.equal(aBif.branchName, "Pasta/NotaA.md/2");
+
+        const branchesA = await engine.listBranches("Pasta/NotaA.md");
+        assert.equal(branchesA.length, 2);
+        assert.equal(branchesA[0].tipSha, a2.commitSha);
+        assert.equal(branchesA[1].tipSha, aBif.commitSha);
+
+        // 3. Rename mantém branches antigas congeladas e continua histórico no novo caminho
+        const renamed = await engine.renameFile("Pasta/NotaA.md", "Arquivo/NotaARenomeada.md", "conteudo A renomeada");
+        assert.equal(renamed.branchName, "Arquivo/NotaARenomeada.md/1");
+        const renamedParent = await engine.getParentCommit(renamed.commitSha);
+        assert.equal(renamedParent, aBif.commitSha);
+        assert.equal(await engine.readFileAtCommit("Arquivo/NotaARenomeada.md", a1.commitSha), "conteudo A v1");
+
+        // 4. Delete registra commit final
+        const del = await engine.deleteFile("NotaB.md");
+        assert.ok(del);
+        const logB = await engine.getLog("NotaB.md/1");
+        assert.equal(logB.length, 2);
+        assert.match(logB[0].message, /^delete: NotaB\.md/);
+
+        // 5. Persistência após dispose + re-init
+        await engine.dispose();
+        const engine2 = new WasmGitEngine({
+          repoDir,
+          pluginDir: join(projectRoot, "node_modules", "wasm-git"),
+          forceMemfs,
+        });
+        await engine2.init();
+        const branchesAfterReload = await engine2.listBranches("Pasta/NotaA.md");
+        assert.equal(branchesAfterReload.length, 2);
+        assert.equal(await engine2.readFileAtCommit("Pasta/NotaA.md", a2.commitSha), "conteudo A v2");
+        await engine2.dispose();
+      } finally {
+        rmSync(repoDir, { recursive: true, force: true });
+      }
+    });
+  });
+}
+
+describe("AuditController", () => {
+  it("handles flush-before-undo, redo, and bifurcation on edit after undo", async () => {
+    const repoDir = mkdtempSync(join(tmpdir(), "audit-ctrl-"));
+    try {
+      const engine = new WasmGitEngine({
+        repoDir,
+        pluginDir: join(projectRoot, "node_modules", "wasm-git"),
+      });
+      await engine.init();
+
+      let savedState = { cursors: {} };
+      const controller = new AuditController(engine, savedState, async (s) => {
+        savedState = s;
+      });
+
+      const path = "Notas/Teste.md";
+      await controller.ensureFileTracked(path, "linha 1");
+      // Sem alteração não deve gerar commit duplicado
+      assert.equal(await controller.commitSnapshot(path, "linha 1", "noop"), null);
+
+      await controller.commitSnapshot(path, "linha 1\nlinha 2", "edit 2");
+
+      // Undo com edição pendente não commitada: deve fazer flush antes de recuar
+      const undo1 = await controller.undo(path, "linha 1\nlinha 2\nlinha 3");
+      assert.ok(undo1);
+      assert.equal(undo1.content, "linha 1\nlinha 2");
+      assert.equal(undo1.branchName, "Notas/Teste.md/1");
+
+      // Redo volta para o flush
+      const redo1 = await controller.redo(path);
+      assert.ok(redo1);
+      assert.equal(redo1.content, "linha 1\nlinha 2\nlinha 3");
+
+      // Undo duas vezes até v1 e edita -> cria bifurcação /2
+      await controller.undo(path, redo1.content);
+      const undoRoot = await controller.undo(path, "linha 1\nlinha 2");
+      assert.ok(undoRoot);
+      assert.equal(undoRoot.content, "linha 1");
+
+      const bif = await controller.commitSnapshot(path, "linha 1 alternativa", "alt");
+      assert.ok(bif);
+      assert.equal(bif.bifurcated, true);
+      assert.equal(bif.branchName, "Notas/Teste.md/2");
+
+      const state = await controller.getFileAuditState(path);
+      assert.equal(state.branches.length, 2);
+      assert.equal(savedState.cursors[path].activeBranch, "Notas/Teste.md/2");
+
+      await engine.dispose();
+    } finally {
+      rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
+});
