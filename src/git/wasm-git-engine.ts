@@ -171,6 +171,48 @@ export class WasmGitEngine implements IGitAuditEngine {
     });
   }
 
+  async amendFile(
+    vaultPath: string,
+    branchName: string,
+    content: string,
+    message: string
+  ): Promise<{ branchName: string; commitSha: string }> {
+    return this.enqueue(() => {
+      const lg = this.requireModule();
+      const FS = lg.FS;
+      const normalizedPath = vaultPath.replace(/\\/g, "/").replace(/^\/+/, "");
+
+      const currentTip = this.exec(["rev-parse", `refs/heads/${branchName}`]).trim();
+      const commitObj = this.exec(["cat-file", "-p", currentTip]);
+      const parentMatch = commitObj.match(/^parent\s+([0-9a-f]{40})/m);
+
+      if (parentMatch) {
+        this.createBranchAt(branchName, parentMatch[1]);
+        this.pointHeadToBranch(branchName);
+      } else {
+        this.deleteBranchRef(branchName);
+        this.setOrphanHead(branchName);
+      }
+
+      this.clearIndex();
+      const virtualFilePath = `${REPO_MOUNT}/${normalizedPath}`;
+      const parentDir = dirname(virtualFilePath).replace(/\\/g, "/");
+      if (parentDir && parentDir !== REPO_MOUNT) {
+        FS.mkdirTree(parentDir);
+      }
+      FS.writeFile(virtualFilePath, content);
+
+      this.exec(["add", normalizedPath]);
+      this.exec(["commit", "-m", message]);
+
+      const commitSha = this.exec(["rev-parse", `refs/heads/${branchName}`]).trim();
+      if (this.useMemfsSync) {
+        this.flushGitDirToDisk();
+      }
+      return { branchName, commitSha };
+    });
+  }
+
   async renameFile(
     oldVaultPath: string,
     newVaultPath: string,
@@ -534,7 +576,7 @@ export class WasmGitEngine implements IGitAuditEngine {
     const vfsGit = `${REPO_MOUNT}/.git`;
     const diskGit = join(this.options.repoDir, ".git");
 
-    const syncRecursive = (vfsDir: string, diskDir: string) => {
+    const syncRecursive = (vfsDir: string, diskDir: string, inObjectsDir: boolean) => {
       mkdirSync(diskDir, { recursive: true });
       let entries: string[] = [];
       try {
@@ -549,14 +591,16 @@ export class WasmGitEngine implements IGitAuditEngine {
         const diskPath = join(diskDir, entry);
         const st = FS.stat(vfsPath);
         if (FS.isDir(st.mode)) {
-          syncRecursive(vfsPath, diskPath);
+          syncRecursive(vfsPath, diskPath, inObjectsDir || entry === "objects");
         } else {
+          // Objetos Git são imutáveis por hash SHA: evita regravações em disco
+          if (inObjectsDir && existsSync(diskPath)) continue;
           const data = FS.readFile(vfsPath);
           writeFileSync(diskPath, data);
         }
       }
     };
 
-    syncRecursive(vfsGit, diskGit);
+    syncRecursive(vfsGit, diskGit, false);
   }
 }

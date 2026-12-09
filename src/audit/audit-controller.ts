@@ -15,10 +15,20 @@ export interface NavigationResult {
   branchName: string;
 }
 
+interface PendingDraft {
+  content: string;
+  message: string;
+  onBifurcation?: (branchName: string) => void;
+}
+
 export class AuditController {
   private readonly lastCommittedContent = new Map<string, string>();
   private readonly cursors = new Map<string, PersistedFileCursor>();
   private readonly suppressingFiles = new Set<string>();
+  private readonly openGroups = new Set<string>();
+  private readonly pendingDrafts = new Map<string, PendingDraft>();
+  private readonly draftDraining = new Set<string>();
+  private queue: Promise<unknown> = Promise.resolve();
 
   constructor(
     private readonly engine: IGitAuditEngine,
@@ -48,6 +58,245 @@ export class AuditController {
   }
 
   async ensureFileTracked(vaultPath: string, content: string): Promise<void> {
+    return this.enqueue(() => this.ensureFileTrackedInternal(vaultPath, content));
+  }
+
+  /**
+   * Enfileira uma edição em tempo real com coalescing:
+   * - 1ª edição do grupo cria o commit (ou bifurca se estiver em commit histórico)
+   * - Edições subsequentes enquanto o grupo está aberto fazem `--amend`
+   */
+  recordLiveEdit(
+    vaultPath: string,
+    content: string,
+    message = "edit: live",
+    onBifurcation?: (branchName: string) => void
+  ): void {
+    this.pendingDrafts.set(vaultPath, { content, message, onBifurcation });
+    if (this.draftDraining.has(vaultPath)) return;
+
+    this.draftDraining.add(vaultPath);
+    void this.drainDraftsLoop(vaultPath);
+  }
+
+  /**
+   * Fecha o grupo de edição atual, drenando qualquer alteração pendente
+   * e selando o commit para que a próxima edição gere um novo commit filho.
+   */
+  async closeEditGroup(
+    vaultPath: string,
+    finalContent?: string,
+    message = "edit: group-closed",
+    onBifurcation?: (branchName: string) => void
+  ): Promise<void> {
+    return this.enqueue(async () => {
+      const pending = this.pendingDrafts.get(vaultPath);
+      this.pendingDrafts.delete(vaultPath);
+
+      const content = finalContent ?? pending?.content;
+      const msg = finalContent !== undefined ? message : (pending?.message ?? message);
+      const notify = onBifurcation ?? pending?.onBifurcation;
+
+      if (content !== undefined) {
+        const res = await this.commitOrAmendInternal(vaultPath, content, msg);
+        if (res?.bifurcated) {
+          notify?.(res.branchName);
+        }
+      }
+
+      this.openGroups.delete(vaultPath);
+    });
+  }
+
+  async commitSnapshot(
+    vaultPath: string,
+    content: string,
+    message: string
+  ): Promise<{ branchName: string; commitSha: string; bifurcated: boolean } | null> {
+    return this.enqueue(async () => {
+      this.pendingDrafts.delete(vaultPath);
+      const res = await this.commitOrAmendInternal(vaultPath, content, message);
+      this.openGroups.delete(vaultPath);
+      return res;
+    });
+  }
+
+  async undo(vaultPath: string, currentContent: string): Promise<NavigationResult | null> {
+    return this.enqueue(async () => {
+      await this.ensureFileTrackedInternal(vaultPath, currentContent);
+
+      this.pendingDrafts.delete(vaultPath);
+      if (this.lastCommittedContent.get(vaultPath) !== currentContent) {
+        await this.commitOrAmendInternal(vaultPath, currentContent, "flush: before undo");
+      }
+      this.openGroups.delete(vaultPath);
+
+      const cursor = this.cursors.get(vaultPath);
+      if (!cursor) return null;
+
+      const parentSha = await this.engine.getParentCommit(cursor.activeCommitSha);
+      if (!parentSha) return null;
+
+      const parentContent = await this.engine.readFileAtCommit(vaultPath, parentSha);
+      if (parentContent === null) return null;
+
+      // Mantém `activeBranch` intacta para preservar a branch de ponta contra reflog/GC
+      this.cursors.set(vaultPath, {
+        activeBranch: cursor.activeBranch,
+        activeCommitSha: parentSha,
+      });
+      this.lastCommittedContent.set(vaultPath, parentContent);
+      await this.flushPersistedState();
+
+      return {
+        content: parentContent,
+        commitSha: parentSha,
+        branchName: cursor.activeBranch,
+      };
+    });
+  }
+
+  async redo(vaultPath: string): Promise<NavigationResult | null> {
+    return this.enqueue(async () => {
+      this.pendingDrafts.delete(vaultPath);
+      this.openGroups.delete(vaultPath);
+
+      const cursor = this.cursors.get(vaultPath);
+      if (!cursor) return null;
+
+      const childSha = await this.engine.getChildCommit(cursor.activeBranch, cursor.activeCommitSha);
+      if (!childSha) return null;
+
+      const childContent = await this.engine.readFileAtCommit(vaultPath, childSha);
+      if (childContent === null) return null;
+
+      this.cursors.set(vaultPath, {
+        activeBranch: cursor.activeBranch,
+        activeCommitSha: childSha,
+      });
+      this.lastCommittedContent.set(vaultPath, childContent);
+      await this.flushPersistedState();
+
+      return {
+        content: childContent,
+        commitSha: childSha,
+        branchName: cursor.activeBranch,
+      };
+    });
+  }
+
+  async checkoutCommit(
+    vaultPath: string,
+    branchName: string,
+    commitSha: string
+  ): Promise<NavigationResult | null> {
+    return this.enqueue(async () => {
+      this.pendingDrafts.delete(vaultPath);
+      this.openGroups.delete(vaultPath);
+
+      const content = await this.engine.readFileAtCommit(vaultPath, commitSha);
+      if (content === null) return null;
+
+      this.cursors.set(vaultPath, {
+        activeBranch: branchName,
+        activeCommitSha: commitSha,
+      });
+      this.lastCommittedContent.set(vaultPath, content);
+      await this.flushPersistedState();
+
+      return {
+        content,
+        commitSha,
+        branchName,
+      };
+    });
+  }
+
+  async handleRename(oldPath: string, newPath: string, content: string): Promise<void> {
+    return this.enqueue(async () => {
+      this.pendingDrafts.delete(oldPath);
+      this.openGroups.delete(oldPath);
+
+      const res = await this.engine.renameFile(oldPath, newPath, content);
+      this.cursors.delete(oldPath);
+      this.lastCommittedContent.delete(oldPath);
+
+      this.cursors.set(newPath, {
+        activeBranch: res.branchName,
+        activeCommitSha: res.commitSha,
+      });
+      this.lastCommittedContent.set(newPath, content);
+      await this.flushPersistedState();
+    });
+  }
+
+  async handleDelete(vaultPath: string): Promise<void> {
+    return this.enqueue(async () => {
+      this.pendingDrafts.delete(vaultPath);
+      this.openGroups.delete(vaultPath);
+
+      await this.engine.deleteFile(vaultPath);
+      this.cursors.delete(vaultPath);
+      this.lastCommittedContent.delete(vaultPath);
+      await this.flushPersistedState();
+    });
+  }
+
+  async getFileAuditState(vaultPath: string): Promise<FileAuditState> {
+    return this.enqueue(async () => {
+      const branches = await this.engine.listBranches(vaultPath);
+      const cursor = this.cursors.get(vaultPath);
+      return {
+        vaultPath,
+        activeBranch: cursor?.activeBranch ?? branches[branches.length - 1]?.name ?? null,
+        activeCommitSha: cursor?.activeCommitSha ?? branches[branches.length - 1]?.tipSha ?? null,
+        branches,
+      };
+    });
+  }
+
+  async waitForIdle(): Promise<void> {
+    while (this.draftDraining.size > 0 || this.pendingDrafts.size > 0) {
+      await this.queue;
+      await Promise.resolve();
+    }
+    await this.queue;
+  }
+
+  exportState(): PersistedAuditState {
+    const cursors: Record<string, PersistedFileCursor> = {};
+    for (const [path, cursor] of this.cursors.entries()) {
+      cursors[path] = { ...cursor };
+    }
+    return { cursors };
+  }
+
+  private enqueue<T>(fn: () => Promise<T> | T): Promise<T> {
+    const next = this.queue.then(fn, fn);
+    this.queue = next.catch(() => {});
+    return next;
+  }
+
+  private async drainDraftsLoop(vaultPath: string): Promise<void> {
+    try {
+      while (this.pendingDrafts.has(vaultPath)) {
+        await this.enqueue(async () => {
+          const draft = this.pendingDrafts.get(vaultPath);
+          if (!draft) return;
+          this.pendingDrafts.delete(vaultPath);
+
+          const res = await this.commitOrAmendInternal(vaultPath, draft.content, draft.message);
+          if (res?.bifurcated) {
+            draft.onBifurcation?.(res.branchName);
+          }
+        });
+      }
+    } finally {
+      this.draftDraining.delete(vaultPath);
+    }
+  }
+
+  private async ensureFileTrackedInternal(vaultPath: string, content: string): Promise<void> {
     const branches = await this.engine.listBranches(vaultPath);
     if (branches.length === 0) {
       const res = await this.engine.commitFile(vaultPath, content, `init: ${vaultPath}`);
@@ -76,7 +325,7 @@ export class AuditController {
     }
   }
 
-  async commitSnapshot(
+  private async commitOrAmendInternal(
     vaultPath: string,
     content: string,
     message: string
@@ -86,8 +335,19 @@ export class AuditController {
     }
 
     const cursor = this.cursors.get(vaultPath);
-    const res = await this.engine.commitFile(vaultPath, content, message, cursor?.activeCommitSha);
+    if (this.openGroups.has(vaultPath) && cursor) {
+      const res = await this.engine.amendFile(vaultPath, cursor.activeBranch, content, message);
+      this.cursors.set(vaultPath, {
+        activeBranch: res.branchName,
+        activeCommitSha: res.commitSha,
+      });
+      this.lastCommittedContent.set(vaultPath, content);
+      await this.flushPersistedState();
+      return { branchName: res.branchName, commitSha: res.commitSha, bifurcated: false };
+    }
 
+    const res = await this.engine.commitFile(vaultPath, content, message, cursor?.activeCommitSha);
+    this.openGroups.add(vaultPath);
     this.cursors.set(vaultPath, {
       activeBranch: res.branchName,
       activeCommitSha: res.commitSha,
@@ -95,123 +355,6 @@ export class AuditController {
     this.lastCommittedContent.set(vaultPath, content);
     await this.flushPersistedState();
     return res;
-  }
-
-  async undo(vaultPath: string, currentContent: string): Promise<NavigationResult | null> {
-    await this.ensureFileTracked(vaultPath, currentContent);
-
-    // Flush automático: garante 0% de perda antes de recuar no Git
-    if (this.lastCommittedContent.get(vaultPath) !== currentContent) {
-      await this.commitSnapshot(vaultPath, currentContent, "flush: before undo");
-    }
-
-    const cursor = this.cursors.get(vaultPath);
-    if (!cursor) return null;
-
-    const parentSha = await this.engine.getParentCommit(cursor.activeCommitSha);
-    if (!parentSha) return null;
-
-    const parentContent = await this.engine.readFileAtCommit(vaultPath, parentSha);
-    if (parentContent === null) return null;
-
-    // Mantém `activeBranch` intacta para preservar a branch de ponta contra reflog/GC
-    this.cursors.set(vaultPath, {
-      activeBranch: cursor.activeBranch,
-      activeCommitSha: parentSha,
-    });
-    this.lastCommittedContent.set(vaultPath, parentContent);
-    await this.flushPersistedState();
-
-    return {
-      content: parentContent,
-      commitSha: parentSha,
-      branchName: cursor.activeBranch,
-    };
-  }
-
-  async redo(vaultPath: string): Promise<NavigationResult | null> {
-    const cursor = this.cursors.get(vaultPath);
-    if (!cursor) return null;
-
-    const childSha = await this.engine.getChildCommit(cursor.activeBranch, cursor.activeCommitSha);
-    if (!childSha) return null;
-
-    const childContent = await this.engine.readFileAtCommit(vaultPath, childSha);
-    if (childContent === null) return null;
-
-    this.cursors.set(vaultPath, {
-      activeBranch: cursor.activeBranch,
-      activeCommitSha: childSha,
-    });
-    this.lastCommittedContent.set(vaultPath, childContent);
-    await this.flushPersistedState();
-
-    return {
-      content: childContent,
-      commitSha: childSha,
-      branchName: cursor.activeBranch,
-    };
-  }
-
-  async checkoutCommit(
-    vaultPath: string,
-    branchName: string,
-    commitSha: string
-  ): Promise<NavigationResult | null> {
-    const content = await this.engine.readFileAtCommit(vaultPath, commitSha);
-    if (content === null) return null;
-
-    this.cursors.set(vaultPath, {
-      activeBranch: branchName,
-      activeCommitSha: commitSha,
-    });
-    this.lastCommittedContent.set(vaultPath, content);
-    await this.flushPersistedState();
-
-    return {
-      content,
-      commitSha,
-      branchName,
-    };
-  }
-
-  async handleRename(oldPath: string, newPath: string, content: string): Promise<void> {
-    const res = await this.engine.renameFile(oldPath, newPath, content);
-    this.cursors.delete(oldPath);
-    this.lastCommittedContent.delete(oldPath);
-
-    this.cursors.set(newPath, {
-      activeBranch: res.branchName,
-      activeCommitSha: res.commitSha,
-    });
-    this.lastCommittedContent.set(newPath, content);
-    await this.flushPersistedState();
-  }
-
-  async handleDelete(vaultPath: string): Promise<void> {
-    await this.engine.deleteFile(vaultPath);
-    this.cursors.delete(vaultPath);
-    this.lastCommittedContent.delete(vaultPath);
-    await this.flushPersistedState();
-  }
-
-  async getFileAuditState(vaultPath: string): Promise<FileAuditState> {
-    const branches = await this.engine.listBranches(vaultPath);
-    const cursor = this.cursors.get(vaultPath);
-    return {
-      vaultPath,
-      activeBranch: cursor?.activeBranch ?? branches[branches.length - 1]?.name ?? null,
-      activeCommitSha: cursor?.activeCommitSha ?? branches[branches.length - 1]?.tipSha ?? null,
-      branches,
-    };
-  }
-
-  exportState(): PersistedAuditState {
-    const cursors: Record<string, PersistedFileCursor> = {};
-    for (const [path, cursor] of this.cursors.entries()) {
-      cursors[path] = { ...cursor };
-    }
-    return { cursors };
   }
 
   private async flushPersistedState(): Promise<void> {

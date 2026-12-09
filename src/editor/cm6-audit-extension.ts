@@ -6,8 +6,9 @@ export interface AuditEditorHooks {
   getActiveMarkdownPath(): string | null;
   isSuppressed(vaultPath: string): boolean;
   getIdleFlushMs(): number;
-  onUndoGroupBoundary(vaultPath: string, closedContent: string): void;
-  onIdleFlush(vaultPath: string, currentContent: string): void;
+  onLiveEdit(vaultPath: string, currentContent: string): void;
+  onGroupBoundary(vaultPath: string, closedContent: string, nextContent: string): void;
+  onIdleSeal(vaultPath: string, currentContent: string): void;
   onUndo(vaultPath: string, view: EditorView): void;
   onRedo(vaultPath: string, view: EditorView): void;
 }
@@ -41,10 +42,13 @@ export function createAuditEditorExtension(hooks: AuditEditorHooks): Extension[]
 
     const prevDepth = undoDepth(update.startState);
     const nextDepth = undoDepth(update.state);
+    const nextContent = update.state.doc.toString();
 
     if (nextDepth > prevDepth) {
       // O CodeMirror fechou o grupo anterior de Ctrl+Z e iniciou um novo
-      hooks.onUndoGroupBoundary(path, update.startState.doc.toString());
+      hooks.onGroupBoundary(path, update.startState.doc.toString(), nextContent);
+    } else {
+      hooks.onLiveEdit(path, nextContent);
     }
 
     clearTimer(path);
@@ -52,7 +56,7 @@ export function createAuditEditorExtension(hooks: AuditEditorHooks): Extension[]
     const timer = setTimeout(() => {
       idleTimers.delete(path);
       if (!hooks.isSuppressed(path)) {
-        hooks.onIdleFlush(path, update.view.state.doc.toString());
+        hooks.onIdleSeal(path, update.view.state.doc.toString());
       }
     }, delay);
     idleTimers.set(path, timer);

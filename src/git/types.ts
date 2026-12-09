@@ -31,6 +31,12 @@ export interface IGitAuditEngine {
     bifurcated: boolean;
   }>;
 
+  /** Atualiza (amend) o commit mais recente da branch ativa enquanto o grupo de edição estiver aberto. */
+  amendFile(vaultPath: string, branchName: string, content: string, message: string): Promise<{
+    branchName: string;
+    commitSha: string;
+  }>;
+
   /** Registra continuidade de auditoria ao renomear/mover um arquivo, congelando as branches antigas. */
   renameFile(oldVaultPath: string, newVaultPath: string, content: string): Promise<{
     branchName: string;

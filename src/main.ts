@@ -86,11 +86,18 @@ export default class ObsidianAuditPlugin extends Plugin {
         getActiveMarkdownPath: () => this.getActiveMarkdownFile()?.path ?? null,
         isSuppressed: (vaultPath) => this.controller?.isSuppressed(vaultPath) ?? false,
         getIdleFlushMs: () => this.settings.idleFlushMs,
-        onUndoGroupBoundary: (vaultPath, closedContent) => {
-          void this.commitWithNotice(vaultPath, closedContent, "edit: undo-group");
+        onLiveEdit: (vaultPath, currentContent) => {
+          this.controller?.recordLiveEdit(vaultPath, currentContent, "edit: live", (branchName) => {
+            this.notifyBifurcation(branchName);
+          });
         },
-        onIdleFlush: (vaultPath, currentContent) => {
-          void this.commitWithNotice(vaultPath, currentContent, "edit: idle-flush");
+        onGroupBoundary: (vaultPath, closedContent, nextContent) => {
+          void this.handleGroupBoundary(vaultPath, closedContent, nextContent);
+        },
+        onIdleSeal: (vaultPath, currentContent) => {
+          void this.controller?.closeEditGroup(vaultPath, currentContent, "edit: idle-flush", (branchName) => {
+            this.notifyBifurcation(branchName);
+          });
         },
         onUndo: (vaultPath, view) => {
           void this.performUndo(vaultPath, view);
@@ -232,12 +239,20 @@ export default class ObsidianAuditPlugin extends Plugin {
     return editor?.cm ?? null;
   }
 
-  private async commitWithNotice(vaultPath: string, content: string, message: string): Promise<void> {
-    if (!this.controller) return;
-    const res = await this.controller.commitSnapshot(vaultPath, content, message);
-    if (res?.bifurcated && this.settings.notifyOnBifurcation) {
-      new Notice(`Nova bifurcação criada: ${res.branchName}`);
+  private notifyBifurcation(branchName: string): void {
+    if (this.settings.notifyOnBifurcation) {
+      new Notice(`Nova bifurcação criada: ${branchName}`);
     }
+  }
+
+  private async handleGroupBoundary(vaultPath: string, closedContent: string, nextContent: string): Promise<void> {
+    if (!this.controller) return;
+    await this.controller.closeEditGroup(vaultPath, closedContent, "edit: undo-group", (branchName) => {
+      this.notifyBifurcation(branchName);
+    });
+    this.controller.recordLiveEdit(vaultPath, nextContent, "edit: live", (branchName) => {
+      this.notifyBifurcation(branchName);
+    });
   }
 
   private async flushActiveEditor(reason: string): Promise<void> {
@@ -247,7 +262,9 @@ export default class ObsidianAuditPlugin extends Plugin {
 
     const content = mdView.editor.getValue();
     await this.controller.ensureFileTracked(file.path, content);
-    await this.commitWithNotice(file.path, content, reason);
+    await this.controller.closeEditGroup(file.path, content, reason, (branchName) => {
+      this.notifyBifurcation(branchName);
+    });
   }
 
   private async handleActiveLeafChange(): Promise<void> {
@@ -257,7 +274,9 @@ export default class ObsidianAuditPlugin extends Plugin {
       const prevAbstract = this.app.vault.getAbstractFileByPath(this.lastActiveMdPath);
       if (isMarkdownFile(prevAbstract)) {
         const prevContent = await this.app.vault.read(prevAbstract);
-        await this.commitWithNotice(prevAbstract.path, prevContent, "edit: switch-note");
+        await this.controller.closeEditGroup(prevAbstract.path, prevContent, "edit: switch-note", (branchName) => {
+          this.notifyBifurcation(branchName);
+        });
       }
     }
 

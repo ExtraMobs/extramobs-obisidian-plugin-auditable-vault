@@ -98,6 +98,14 @@ for (const forceMemfs of [false, true]) {
         assert.equal(a2.bifurcated, false);
         assert.equal(b1.branchName, "NotaB.md/1");
 
+        // Amend em commit não-raiz mantém o mesmo pai e não cria commit extra
+        const a2Amended = await engine.amendFile("Pasta/NotaA.md", "Pasta/NotaA.md/1", "conteudo A v2 amended", "v2-amend");
+        assert.equal(await engine.getParentCommit(a2Amended.commitSha), a1.commitSha);
+        assert.equal((await engine.getLog("Pasta/NotaA.md/1")).length, 2);
+        assert.equal(await engine.readFileAtCommit("Pasta/NotaA.md", a2Amended.commitSha), "conteudo A v2 amended");
+        const a2Restored = await engine.amendFile("Pasta/NotaA.md", "Pasta/NotaA.md/1", "conteudo A v2", "v2");
+        a2.commitSha = a2Restored.commitSha;
+
         assert.equal(await engine.readFileAtCommit("Pasta/NotaA.md", a1.commitSha), "conteudo A v1");
         assert.equal(await engine.readFileAtCommit("Pasta/NotaA.md", a2.commitSha), "conteudo A v2");
         assert.equal(await engine.readFileAtCommit("NotaB.md", b1.commitSha), "conteudo B v1");
@@ -222,6 +230,70 @@ describe("AuditController", () => {
       assert.ok(log1.length >= 2);
       assert.equal(log1[log1.length - 1].parentSha, null);
       assert.equal(log1[0].parentSha, log1[1].sha);
+
+      await engine.dispose();
+    } finally {
+      rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  it("coalesces rapid live edits with amend within open group and seals on closeEditGroup", async () => {
+    const repoDir = mkdtempSync(join(tmpdir(), "audit-live-"));
+    try {
+      const engine = new WasmGitEngine({
+        repoDir,
+        pluginDir: join(projectRoot, "node_modules", "wasm-git"),
+      });
+      await engine.init();
+
+      let savedState = { cursors: {} };
+      const controller = new AuditController(engine, savedState, async (s) => {
+        savedState = s;
+      });
+
+      const path = "Notas/Live.md";
+      await controller.ensureFileTracked(path, "");
+
+      // Digitação rápida dentro do mesmo grupo: deve consolidar em 1 único commit (via amend)
+      controller.recordLiveEdit(path, "o", "edit: live");
+      controller.recordLiveEdit(path, "ol", "edit: live");
+      controller.recordLiveEdit(path, "ola", "edit: live");
+      controller.recordLiveEdit(path, "ola mundo", "edit: live");
+      await controller.waitForIdle();
+
+      let branches = await engine.listBranches(path);
+      assert.equal(branches.length, 1);
+      let log = await engine.getLog(branches[0].name);
+      assert.equal(log.length, 2); // init + 1 commit consolidado
+      assert.equal(await engine.readFileAtCommit(path, log[0].sha), "ola mundo");
+
+      // Fecha o grupo: próxima edição gera um novo commit filho
+      await controller.closeEditGroup(path, "ola mundo!", "edit: undo-group");
+      controller.recordLiveEdit(path, "ola mundo! tudo", "edit: live");
+      controller.recordLiveEdit(path, "ola mundo! tudo bem", "edit: live");
+      await controller.waitForIdle();
+
+      log = await engine.getLog(branches[0].name);
+      assert.equal(log.length, 3);
+      assert.equal(await engine.readFileAtCommit(path, log[0].sha), "ola mundo! tudo bem");
+
+      // Undo + edições rápidas após undo -> cria exatamente 1 bifurcação (/2) e faz amend nela
+      const undone = await controller.undo(path, "ola mundo! tudo bem");
+      assert.ok(undone);
+      assert.equal(undone.content, "ola mundo!");
+
+      let bifurcations = 0;
+      controller.recordLiveEdit(path, "ola mundo! ramo", "edit: live", () => bifurcations++);
+      controller.recordLiveEdit(path, "ola mundo! ramo 2", "edit: live", () => bifurcations++);
+      await controller.waitForIdle();
+
+      assert.equal(bifurcations, 1);
+      branches = await engine.listBranches(path);
+      assert.equal(branches.length, 2);
+      assert.equal(branches[1].name, "Notas/Live.md/2");
+      const log2 = await engine.getLog("Notas/Live.md/2");
+      assert.equal(log2.length, 3); // init -> ola mundo! -> ola mundo! ramo 2
+      assert.equal(await engine.readFileAtCommit(path, log2[0].sha), "ola mundo! ramo 2");
 
       await engine.dispose();
     } finally {
