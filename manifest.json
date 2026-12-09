@@ -1,0 +1,10 @@
+{
+  "id": "meu-plugin-obsidian",
+  "name": "Meu Plugin Obsidian",
+  "version": "1.0.0",
+  "minAppVersion": "1.5.0",
+  "description": "Plugin personalizado para o Obsidian.",
+  "author": "",
+  "authorUrl": "",
+  "isDesktopOnly": false
+}
