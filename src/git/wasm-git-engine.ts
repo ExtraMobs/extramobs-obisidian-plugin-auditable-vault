@@ -359,6 +359,7 @@ export class WasmGitEngine implements IGitAuditEngine {
 
       commits.push({
         sha: currentSha,
+        parentSha: parentMatch ? parentMatch[1] : null,
         author,
         timestamp,
         message,

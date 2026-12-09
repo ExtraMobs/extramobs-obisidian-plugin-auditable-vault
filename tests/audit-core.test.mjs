@@ -13,6 +13,7 @@ let testBundleDir;
 let branchNaming;
 let WasmGitEngine;
 let AuditController;
+let buildCommitGraph;
 
 before(async () => {
   testBundleDir = mkdtempSync(join(tmpdir(), "obsidian-audit-test-"));
@@ -25,6 +26,7 @@ before(async () => {
 export * as branchNaming from ${JSON.stringify(join(projectRoot, "src/git/branch-naming.ts"))};
 export { WasmGitEngine } from ${JSON.stringify(join(projectRoot, "src/git/wasm-git-engine.ts"))};
 export { AuditController } from ${JSON.stringify(join(projectRoot, "src/audit/audit-controller.ts"))};
+export { buildCommitGraph } from ${JSON.stringify(join(projectRoot, "src/ui/commit-graph.ts"))};
 `
   );
 
@@ -46,6 +48,7 @@ export { AuditController } from ${JSON.stringify(join(projectRoot, "src/audit/au
   branchNaming = loaded.branchNaming;
   WasmGitEngine = loaded.WasmGitEngine;
   AuditController = loaded.AuditController;
+  buildCommitGraph = loaded.buildCommitGraph;
 });
 
 after(() => {
@@ -189,9 +192,63 @@ describe("AuditController", () => {
       assert.equal(state.branches.length, 2);
       assert.equal(savedState.cursors[path].activeBranch, "Notas/Teste.md/2");
 
+      const log1 = await engine.getLog("Notas/Teste.md/1");
+      assert.ok(log1.length >= 2);
+      assert.equal(log1[log1.length - 1].parentSha, null);
+      assert.equal(log1[0].parentSha, log1[1].sha);
+
       await engine.dispose();
     } finally {
       rmSync(repoDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("commit-graph", () => {
+  it("lays out commits bottom-up with root at bottom and bifurcations in separate lanes", () => {
+    const branches = [
+      { name: "Nota.md/1", pathKey: "Nota.md", sequence: 1, tipSha: "c2" },
+      { name: "Nota.md/2", pathKey: "Nota.md", sequence: 2, tipSha: "c3" },
+    ];
+    const logsByBranch = new Map([
+      [
+        "Nota.md/1",
+        [
+          { sha: "c2", parentSha: "c1", message: "main 2", timestamp: "t2", author: "a" },
+          { sha: "c1", parentSha: null, message: "root", timestamp: "t1", author: "a" },
+        ],
+      ],
+      [
+        "Nota.md/2",
+        [
+          { sha: "c3", parentSha: "c1", message: "fork 1", timestamp: "t3", author: "a" },
+          { sha: "c1", parentSha: null, message: "root", timestamp: "t1", author: "a" },
+        ],
+      ],
+    ]);
+
+    const graph = buildCommitGraph(branches, logsByBranch);
+    assert.equal(graph.rowCount, 3);
+    assert.equal(graph.laneCount, 2);
+
+    const bySha = new Map(graph.nodes.map((n) => [n.commit.sha, n]));
+    const root = bySha.get("c1");
+    const c2 = bySha.get("c2");
+    const c3 = bySha.get("c3");
+
+    // Raiz na base (row 2), filhos acima (rows 1 e 0)
+    assert.equal(root.row, 2);
+    assert.equal(root.lane, 0);
+    assert.equal(c2.lane, 0);
+    assert.equal(c3.lane, 1);
+    assert.ok(c2.row < root.row);
+    assert.ok(c3.row < root.row);
+
+    // Aresta de bifurcação cresce de baixo (lane 0, row 2) para cima (lane 1, row < 2)
+    const forkEdge = graph.edges.find((e) => e.toLane === 1);
+    assert.ok(forkEdge);
+    assert.equal(forkEdge.fromLane, 0);
+    assert.equal(forkEdge.fromRow, root.row);
+    assert.equal(forkEdge.toRow, c3.row);
   });
 });

@@ -32,10 +32,21 @@
 }
 
 .audit-branch-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   padding: 4px 10px;
   border-radius: 6px;
   font-size: var(--font-ui-smaller);
   cursor: pointer;
+}
+
+.audit-branch-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  display: inline-block;
+  flex-shrink: 0;
 }
 
 .audit-branch-pill.is-selected {
@@ -49,13 +60,13 @@
 
 .audit-modal-body {
   display: grid;
-  grid-template-columns: 1fr 1.2fr;
+  grid-template-columns: 1.05fr 1.15fr;
   gap: 12px;
-  min-height: 320px;
-  max-height: 60vh;
+  min-height: 340px;
+  max-height: 62vh;
 }
 
-.audit-commits-pane,
+.audit-graph-pane,
 .audit-preview-pane {
   border: 1px solid var(--background-modifier-border);
   border-radius: 6px;
@@ -63,18 +74,39 @@
   overflow-y: auto;
 }
 
-.audit-commit-item {
-  padding: 8px;
+.audit-graph-container {
+  display: flex;
+  align-items: flex-start;
+  position: relative;
+}
+
+.audit-graph-svg {
+  flex-shrink: 0;
+  display: block;
+}
+
+.audit-graph-rows {
+  flex: 1;
+  min-width: 0;
+}
+
+.audit-commit-row {
+  height: 46px;
+  box-sizing: border-box;
+  padding: 4px 8px;
   border-radius: 4px;
   cursor: pointer;
   border-bottom: 1px solid var(--background-modifier-border);
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
 }
 
-.audit-commit-item:hover {
+.audit-commit-row:hover {
   background-color: var(--background-modifier-hover);
 }
 
-.audit-commit-item.is-selected {
+.audit-commit-row.is-selected {
   background-color: var(--background-secondary);
   border-left: 3px solid var(--interactive-accent);
 }
@@ -82,8 +114,8 @@
 .audit-commit-top {
   display: flex;
   align-items: center;
-  gap: 6px;
-  margin-bottom: 4px;
+  gap: 5px;
+  line-height: 1.2;
 }
 
 .audit-commit-sha {
@@ -93,7 +125,7 @@
 }
 
 .audit-badge {
-  font-size: 10px;
+  font-size: 9px;
   padding: 1px 5px;
   border-radius: 4px;
   font-weight: 600;
@@ -105,18 +137,23 @@
 }
 
 .audit-badge.is-tip {
-  background-color: var(--background-modifier-border);
+  background-color: var(--background-secondary);
+  border: 1px solid var(--background-modifier-border);
   color: var(--text-normal);
 }
 
 .audit-commit-msg {
-  font-size: var(--font-ui-small);
-  margin-bottom: 2px;
+  font-size: var(--font-ui-smaller);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  line-height: 1.25;
 }
 
 .audit-commit-date {
-  font-size: 11px;
+  font-size: 10px;
   color: var(--text-muted);
+  line-height: 1.1;
 }
 
 .audit-preview-actions {
