@@ -187,6 +187,92 @@ export class AuditController {
     });
   }
 
+  /**
+   * Sincroniza o ponteiro Git após um Ctrl+Z nativo do CodeMirror 6 sem interferir no cursor do editor.
+   */
+  async syncAfterNativeUndo(vaultPath: string, beforeContent: string, afterContent: string): Promise<void> {
+    return this.enqueue(async () => {
+      await this.ensureFileTrackedInternal(vaultPath, beforeContent);
+
+      this.pendingDrafts.delete(vaultPath);
+      if (this.lastCommittedContent.get(vaultPath) !== beforeContent) {
+        await this.commitOrAmendInternal(vaultPath, beforeContent, "flush: before undo");
+      }
+      this.openGroups.delete(vaultPath);
+
+      const cursor = this.cursors.get(vaultPath);
+      if (!cursor) {
+        this.lastCommittedContent.set(vaultPath, afterContent);
+        return;
+      }
+
+      let probeSha: string | null = await this.engine.getParentCommit(cursor.activeCommitSha);
+      let matchedSha: string | null = null;
+      for (let step = 0; step < 20 && probeSha; step++) {
+        const probeContent = await this.engine.readFileAtCommit(vaultPath, probeSha);
+        if (probeContent === afterContent) {
+          matchedSha = probeSha;
+          break;
+        }
+        probeSha = await this.engine.getParentCommit(probeSha);
+      }
+
+      if (matchedSha) {
+        this.cursors.set(vaultPath, {
+          activeBranch: cursor.activeBranch,
+          activeCommitSha: matchedSha,
+        });
+        this.lastCommittedContent.set(vaultPath, afterContent);
+        await this.engine.setEditPointer(vaultPath, cursor.activeBranch, matchedSha);
+        await this.flushPersistedState();
+      } else {
+        this.lastCommittedContent.set(vaultPath, afterContent);
+      }
+    });
+  }
+
+  /**
+   * Sincroniza o ponteiro Git após um Ctrl+Y / Ctrl+Shift+Z nativo do CodeMirror 6.
+   */
+  async syncAfterNativeRedo(vaultPath: string, afterContent: string): Promise<void> {
+    return this.enqueue(async () => {
+      this.pendingDrafts.delete(vaultPath);
+      this.openGroups.delete(vaultPath);
+
+      const cursor = this.cursors.get(vaultPath);
+      if (!cursor) {
+        this.lastCommittedContent.set(vaultPath, afterContent);
+        return;
+      }
+
+      const log = await this.engine.getLog(cursor.activeBranch, 200);
+      const currentIdx = log.findIndex((c) => c.sha === cursor.activeCommitSha);
+      let matchedSha: string | null = null;
+
+      if (currentIdx > 0) {
+        for (let i = currentIdx - 1; i >= 0; i--) {
+          const candidateContent = await this.engine.readFileAtCommit(vaultPath, log[i].sha);
+          if (candidateContent === afterContent) {
+            matchedSha = log[i].sha;
+            break;
+          }
+        }
+      }
+
+      if (matchedSha) {
+        this.cursors.set(vaultPath, {
+          activeBranch: cursor.activeBranch,
+          activeCommitSha: matchedSha,
+        });
+        this.lastCommittedContent.set(vaultPath, afterContent);
+        await this.engine.setEditPointer(vaultPath, cursor.activeBranch, matchedSha);
+        await this.flushPersistedState();
+      } else {
+        this.lastCommittedContent.set(vaultPath, afterContent);
+      }
+    });
+  }
+
   async checkoutCommit(
     vaultPath: string,
     branchName: string,

@@ -337,6 +337,58 @@ describe("AuditController", () => {
       rmSync(repoDir, { recursive: true, force: true });
     }
   });
+
+  it("syncs reactively on native CM6 undo/redo and bifurcates on subsequent edit", async () => {
+    const repoDir = mkdtempSync(join(tmpdir(), "audit-native-undo-"));
+    try {
+      const engine = new WasmGitEngine({
+        repoDir,
+        pluginDir: join(projectRoot, "node_modules", "wasm-git"),
+      });
+      await engine.init();
+
+      let savedState = { cursors: {} };
+      const controller = new AuditController(engine, savedState, async (s) => {
+        savedState = s;
+      });
+
+      const path = "Notas/Nativa.md";
+      await controller.ensureFileTracked(path, "v1");
+      await controller.closeEditGroup(path, "v1", "init");
+
+      controller.recordLiveEdit(path, "v2", "edit: live");
+      await controller.waitForIdle();
+      await controller.closeEditGroup(path, "v2", "edit: undo-group");
+
+      // Simula Ctrl+Z nativo (com texto pendente v3 ainda não selado -> v2)
+      await controller.syncAfterNativeUndo(path, "v3", "v2");
+      let state = await controller.getFileAuditState(path);
+      assert.equal(await engine.readFileAtCommit(path, state.activeCommitSha), "v2");
+
+      // Simula Ctrl+Y nativo (volta para v3)
+      await controller.syncAfterNativeRedo(path, "v3");
+      state = await controller.getFileAuditState(path);
+      assert.equal(await engine.readFileAtCommit(path, state.activeCommitSha), "v3");
+
+      // Simula Ctrl+Z nativo de volta para v1 e nova edição -> bifurca para /2
+      await controller.syncAfterNativeUndo(path, "v3", "v2");
+      await controller.syncAfterNativeUndo(path, "v2", "v1");
+      controller.recordLiveEdit(path, "v1-bif", "edit: live");
+      await controller.waitForIdle();
+
+      state = await controller.getFileAuditState(path);
+      assert.equal(state.branches.length, 2);
+      assert.equal(state.activeBranch, "Notas/Nativa.md/2");
+      assert.deepEqual(await engine.getEditPointer(path), {
+        activeBranch: "Notas/Nativa.md/2",
+        activeCommitSha: state.activeCommitSha,
+      });
+
+      await engine.dispose();
+    } finally {
+      rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("commit-graph", () => {
