@@ -16,6 +16,8 @@ let AuditController;
 let buildCommitGraph;
 let computeLineDiff;
 let computeDiffStats;
+let AsyncSerialQueue;
+let DraftQueue;
 
 before(async () => {
   testBundleDir = mkdtempSync(join(tmpdir(), "obsidian-audit-test-"));
@@ -28,6 +30,8 @@ before(async () => {
 export * as branchNaming from ${JSON.stringify(join(projectRoot, "src/git/branch-naming.ts"))};
 export { WasmGitEngine } from ${JSON.stringify(join(projectRoot, "src/git/wasm-git-engine.ts"))};
 export { AuditController } from ${JSON.stringify(join(projectRoot, "src/audit/audit-controller.ts"))};
+export { DraftQueue } from ${JSON.stringify(join(projectRoot, "src/audit/draft-queue.ts"))};
+export { AsyncSerialQueue } from ${JSON.stringify(join(projectRoot, "src/core/async-queue.ts"))};
 export { buildCommitGraph } from ${JSON.stringify(join(projectRoot, "src/ui/commit-graph.ts"))};
 export { computeLineDiff, computeDiffStats } from ${JSON.stringify(join(projectRoot, "src/ui/text-diff.ts"))};
 `
@@ -54,6 +58,8 @@ export { computeLineDiff, computeDiffStats } from ${JSON.stringify(join(projectR
   buildCommitGraph = loaded.buildCommitGraph;
   computeLineDiff = loaded.computeLineDiff;
   computeDiffStats = loaded.computeDiffStats;
+  AsyncSerialQueue = loaded.AsyncSerialQueue;
+  DraftQueue = loaded.DraftQueue;
 });
 
 after(() => {
@@ -567,5 +573,106 @@ describe("text-diff", () => {
       { kind: "del", text: "Se eu testar com Lorem ipsum da certo?" },
       { kind: "add", text: "Talvezs n" },
     ]);
+  });
+});
+
+describe("AsyncSerialQueue & DraftQueue", () => {
+  it("preserves FIFO order and recovers cleanly after a rejected task", async () => {
+    const queue = new AsyncSerialQueue();
+    const order = [];
+
+    const p1 = queue.enqueue(async () => {
+      await new Promise((r) => setTimeout(r, 15));
+      order.push("first");
+      return 1;
+    });
+
+    const p2 = queue.enqueue(() => {
+      order.push("failing");
+      throw new Error("boom");
+    });
+
+    const p3 = queue.enqueue(() => {
+      order.push("third");
+      return 3;
+    });
+
+    assert.equal(await p1, 1);
+    await assert.rejects(p2, /boom/);
+    assert.equal(await p3, 3);
+    await queue.whenIdle();
+    assert.deepEqual(order, ["first", "failing", "third"]);
+  });
+
+  it("coalesces bursts, filters stale drafts, and preserves newer drafts", async () => {
+    const drafts = new DraftQueue(20);
+    const drained = [];
+
+    drafts.enqueueDraft("A.md", { content: "1", message: "m1" }, async (_p, d) => {
+      drained.push(d.content);
+    });
+    drafts.enqueueDraft("A.md", { content: "2", message: "m2" }, async (_p, d) => {
+      drained.push(d.content);
+    });
+    await drafts.waitForIdle();
+    assert.deepEqual(drained, ["2"]);
+
+    const cutoff = drafts.nextSeq();
+    drafts.enqueueDraft("B.md", { content: "new", message: "m" }, async (_p, d) => {
+      drained.push(d.content);
+    });
+    drafts.clearStale("B.md", cutoff);
+    const newer = drafts.takeNewer("B.md", cutoff);
+    assert.equal(newer?.content, "new");
+    await drafts.waitForIdle();
+  });
+});
+
+describe("WasmGitEngine modular ref store & updateAuthor", () => {
+  it("isolates branches across nested folders and updates commit author live", async () => {
+    const repoDir = mkdtempSync(join(tmpdir(), "audit-author-"));
+    try {
+      const engine = new WasmGitEngine({
+        repoDir,
+        pluginDir: join(projectRoot, "node_modules", "wasm-git"),
+        authorName: "Autor Inicial",
+        authorEmail: "inicial@obsidian.local",
+        forceMemfs: true,
+      });
+      await engine.init();
+
+      const c1 = await engine.commitFile("Pasta A/Nota.md", "v1", "init A");
+      await engine.setEditPointer("Pasta A/Nota.md", c1.branchName, c1.commitSha);
+      const c2 = await engine.commitFile("Pasta A/Sub/Nota.md", "v1 sub", "init Sub");
+      await engine.setEditPointer("Pasta A/Sub/Nota.md", c2.branchName, c2.commitSha);
+
+      const branchesA = await engine.listBranches("Pasta A/Nota.md");
+      const branchesSub = await engine.listBranches("Pasta A/Sub/Nota.md");
+      assert.equal(branchesA.length, 1);
+      assert.equal(branchesA[0].name, "Pasta_A/Nota.md/1");
+      assert.equal(branchesSub.length, 1);
+      assert.equal(branchesSub[0].name, "Pasta_A/Sub/Nota.md/1");
+
+      assert.deepEqual(await engine.getEditPointer("Pasta A/Nota.md"), {
+        activeBranch: "Pasta_A/Nota.md/1",
+        activeCommitSha: c1.commitSha,
+      });
+      assert.deepEqual(await engine.getEditPointer("Pasta A/Sub/Nota.md"), {
+        activeBranch: "Pasta_A/Sub/Nota.md/1",
+        activeCommitSha: c2.commitSha,
+      });
+
+      await engine.updateAuthor("Novo Autor", "novo@obsidian.local");
+      await engine.commitFile("Pasta A/Nota.md", "v2", "edit com novo autor");
+
+      const logA = await engine.getLog("Pasta_A/Nota.md/1");
+      assert.equal(logA.length, 2);
+      assert.match(logA[0].author, /Novo Autor <novo@obsidian\.local>/);
+      assert.match(logA[1].author, /Autor Inicial <inicial@obsidian\.local>/);
+
+      await engine.dispose();
+    } finally {
+      rmSync(repoDir, { recursive: true, force: true });
+    }
   });
 });

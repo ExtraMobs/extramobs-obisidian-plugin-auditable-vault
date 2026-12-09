@@ -1,43 +1,25 @@
 import type { EditorView } from "@codemirror/view";
 import { join } from "node:path";
-import {
-  App,
-  FileSystemAdapter,
-  MarkdownView,
-  Notice,
-  Plugin,
-  PluginSettingTab,
-  Setting,
-  TFile,
-} from "obsidian";
+import { FileSystemAdapter, MarkdownView, Notice, Plugin, TFile } from "obsidian";
 import { AuditController, type PersistedAuditState } from "./audit/audit-controller";
 import { createAuditEditorExtension, replaceEditorContent } from "./editor/cm6-audit-extension";
 import type { IGitAuditEngine } from "./git/types";
 import { WasmGitEngine } from "./git/wasm-git-engine";
+import {
+  type AuditPluginSettings,
+  type AuditSettingsHost,
+  AuditSettingTab,
+  DEFAULT_SETTINGS,
+  sanitizeSettings,
+  type StoredPluginData,
+} from "./settings/audit-settings";
 import { AuditHistoryModal } from "./ui/audit-modal";
-
-interface AuditPluginSettings {
-  authorName: string;
-  authorEmail: string;
-  notifyOnBifurcation: boolean;
-}
-
-interface StoredPluginData {
-  settings?: Partial<AuditPluginSettings>;
-  auditState?: PersistedAuditState;
-}
-
-const DEFAULT_SETTINGS: AuditPluginSettings = {
-  authorName: "Obsidian Audit",
-  authorEmail: "audit@obsidian.local",
-  notifyOnBifurcation: true,
-};
 
 function isMarkdownFile(file: unknown): file is TFile {
   return file instanceof TFile && file.extension.toLowerCase() === "md";
 }
 
-export default class ObsidianAuditPlugin extends Plugin {
+export default class ObsidianAuditPlugin extends Plugin implements AuditSettingsHost {
   settings: AuditPluginSettings = { ...DEFAULT_SETTINGS };
   private auditState: PersistedAuditState = { cursors: {} };
   private engine: IGitAuditEngine | null = null;
@@ -79,6 +61,34 @@ export default class ObsidianAuditPlugin extends Plugin {
       await this.savePluginData();
     });
 
+    this.registerEditorAndWorkspaceHooks();
+    this.registerCommandsAndUi();
+
+    // Garante rastreamento da nota já aberta ao iniciar o plugin
+    const initialFile = this.getActiveMarkdownFile();
+    if (initialFile) {
+      this.lastActiveMdPath = initialFile.path;
+      const content = await this.readCurrentNoteContent(initialFile);
+      await this.controller.ensureFileTracked(initialFile.path, content);
+    }
+  }
+
+  async onunload(): Promise<void> {
+    await this.flushActiveEditor("edit: unload");
+    await this.engine?.dispose();
+    this.engine = null;
+    this.controller = null;
+  }
+
+  async saveSettings(): Promise<void> {
+    await this.savePluginData();
+  }
+
+  async onAuthorSettingsChanged(authorName: string, authorEmail: string): Promise<void> {
+    await this.engine?.updateAuthor?.(authorName, authorEmail);
+  }
+
+  private registerEditorAndWorkspaceHooks(): void {
     this.registerEditorExtension(
       createAuditEditorExtension({
         getActiveMarkdownPath: () => this.getActiveMarkdownFile()?.path ?? null,
@@ -129,7 +139,9 @@ export default class ObsidianAuditPlugin extends Plugin {
     this.registerDomEvent(window, "blur", () => {
       void this.flushActiveEditor("edit: window-blur");
     });
+  }
 
+  private registerCommandsAndUi(): void {
     this.addRibbonIcon("history", "Abrir Histórico de Auditoria", () => {
       void this.openAuditModal();
     });
@@ -154,13 +166,7 @@ export default class ObsidianAuditPlugin extends Plugin {
       id: "audit-undo",
       name: "Desfazer via histórico Git (Audit Undo)",
       callback: () => {
-        const mdView = this.app.workspace.getActiveViewOfType(MarkdownView);
-        const file = mdView?.file;
-        if (!mdView || !isMarkdownFile(file)) return;
-        const cmView = this.getCmView(mdView);
-        if (cmView) {
-          void this.performUndo(file.path, cmView);
-        }
+        void this.runActiveNavigation((path, view) => this.performUndo(path, view));
       },
     });
 
@@ -168,36 +174,23 @@ export default class ObsidianAuditPlugin extends Plugin {
       id: "audit-redo",
       name: "Refazer via histórico Git (Audit Redo)",
       callback: () => {
-        const mdView = this.app.workspace.getActiveViewOfType(MarkdownView);
-        const file = mdView?.file;
-        if (!mdView || !isMarkdownFile(file)) return;
-        const cmView = this.getCmView(mdView);
-        if (cmView) {
-          void this.performRedo(file.path, cmView);
-        }
+        void this.runActiveNavigation((path, view) => this.performRedo(path, view));
       },
     });
 
-    this.addSettingTab(new AuditSettingTab(this.app, this));
+    this.addSettingTab(new AuditSettingTab(this.app, this, this));
+  }
 
-    // Garante rastreamento da nota já aberta ao iniciar o plugin
-    const initialFile = this.getActiveMarkdownFile();
-    if (initialFile) {
-      this.lastActiveMdPath = initialFile.path;
-      const content = await this.app.vault.read(initialFile);
-      await this.controller.ensureFileTracked(initialFile.path, content);
+  private async runActiveNavigation(
+    action: (vaultPath: string, view: EditorView) => Promise<void>
+  ): Promise<void> {
+    const mdView = this.app.workspace.getActiveViewOfType(MarkdownView);
+    const file = mdView?.file;
+    if (!mdView || !isMarkdownFile(file)) return;
+    const cmView = this.getCmView(mdView);
+    if (cmView) {
+      await action(file.path, cmView);
     }
-  }
-
-  async onunload(): Promise<void> {
-    await this.flushActiveEditor("edit: unload");
-    await this.engine?.dispose();
-    this.engine = null;
-    this.controller = null;
-  }
-
-  async saveSettings(): Promise<void> {
-    await this.savePluginData();
   }
 
   private getActiveMarkdownFile(): TFile | null {
@@ -208,6 +201,14 @@ export default class ObsidianAuditPlugin extends Plugin {
   private getCmView(mdView: MarkdownView): EditorView | null {
     const editor = mdView.editor as unknown as { cm?: EditorView };
     return editor?.cm ?? null;
+  }
+
+  private async readCurrentNoteContent(file: TFile): Promise<string> {
+    const activeView = this.app.workspace.getActiveViewOfType(MarkdownView);
+    if (activeView?.file?.path === file.path) {
+      return activeView.editor.getValue();
+    }
+    return this.app.vault.read(file);
   }
 
   private notifyBifurcation(branchName: string): void {
@@ -238,27 +239,39 @@ export default class ObsidianAuditPlugin extends Plugin {
   private async handleActiveLeafChange(): Promise<void> {
     if (!this.controller) return;
 
+    const currentFile = this.getActiveMarkdownFile();
+    const currentPath = currentFile?.path ?? null;
+
+    // Deduplica disparos seguidos de `active-leaf-change` e `file-open` na mesma nota
+    if (currentPath && currentPath === this.lastActiveMdPath) {
+      const content = await this.readCurrentNoteContent(currentFile!);
+      await this.controller.ensureFileTracked(currentPath, content);
+      return;
+    }
+
     if (this.lastActiveMdPath) {
       const prevAbstract = this.app.vault.getAbstractFileByPath(this.lastActiveMdPath);
       if (isMarkdownFile(prevAbstract)) {
-        const prevContent = await this.app.vault.read(prevAbstract);
-        await this.controller.closeEditGroup(prevAbstract.path, prevContent, "edit: switch-note", (branchName) => {
-          this.notifyBifurcation(branchName);
-        });
+        const prevContent = await this.readCurrentNoteContent(prevAbstract);
+        await this.controller.closeEditGroup(
+          prevAbstract.path,
+          prevContent,
+          "edit: switch-note",
+          (branchName) => this.notifyBifurcation(branchName)
+        );
       }
     }
 
-    const currentFile = this.getActiveMarkdownFile();
-    this.lastActiveMdPath = currentFile?.path ?? null;
+    this.lastActiveMdPath = currentPath;
     if (currentFile) {
-      const content = await this.app.vault.read(currentFile);
+      const content = await this.readCurrentNoteContent(currentFile);
       await this.controller.ensureFileTracked(currentFile.path, content);
     }
   }
 
   private async handleFileRename(oldPath: string, file: TFile): Promise<void> {
     if (!this.controller) return;
-    const content = await this.app.vault.read(file);
+    const content = await this.readCurrentNoteContent(file);
     await this.controller.handleRename(oldPath, file.path, content);
     if (this.lastActiveMdPath === oldPath) {
       this.lastActiveMdPath = file.path;
@@ -337,62 +350,15 @@ export default class ObsidianAuditPlugin extends Plugin {
 
   private async loadPluginData(): Promise<void> {
     const raw = (await this.loadData()) as StoredPluginData | null;
-    this.settings = Object.assign({}, DEFAULT_SETTINGS, raw?.settings ?? {});
+    this.settings = sanitizeSettings(raw?.settings);
     this.auditState = raw?.auditState ?? { cursors: {} };
   }
 
   private async savePluginData(): Promise<void> {
     const payload: StoredPluginData = {
-      settings: this.settings,
+      settings: sanitizeSettings(this.settings),
       auditState: this.auditState,
     };
     await this.saveData(payload);
-  }
-}
-
-class AuditSettingTab extends PluginSettingTab {
-  constructor(app: App, private readonly plugin: ObsidianAuditPlugin) {
-    super(app, plugin);
-  }
-
-  display(): void {
-    const { containerEl } = this;
-    containerEl.empty();
-
-    new Setting(containerEl)
-      .setName("Autor dos commits")
-      .setDesc("Nome registrado nos commits de auditoria.")
-      .addText((text) =>
-        text
-          .setValue(this.plugin.settings.authorName)
-          .onChange(async (value) => {
-            this.plugin.settings.authorName = value.trim() || DEFAULT_SETTINGS.authorName;
-            await this.plugin.saveSettings();
-          })
-      );
-
-    new Setting(containerEl)
-      .setName("E-mail do autor")
-      .setDesc("E-mail registrado nos commits de auditoria.")
-      .addText((text) =>
-        text
-          .setValue(this.plugin.settings.authorEmail)
-          .onChange(async (value) => {
-            this.plugin.settings.authorEmail = value.trim() || DEFAULT_SETTINGS.authorEmail;
-            await this.plugin.saveSettings();
-          })
-      );
-
-    new Setting(containerEl)
-      .setName("Notificar ao criar bifurcação")
-      .setDesc("Exibe um aviso quando uma edição após Ctrl+Z cria uma nova branch de ponta.")
-      .addToggle((toggle) =>
-        toggle
-          .setValue(this.plugin.settings.notifyOnBifurcation)
-          .onChange(async (value) => {
-            this.plugin.settings.notifyOnBifurcation = value;
-            await this.plugin.saveSettings();
-          })
-      );
   }
 }
