@@ -295,6 +295,17 @@ describe("AuditController", () => {
       assert.equal(log2.length, 3); // init -> ola mundo! -> ola mundo! ramo 2
       assert.equal(await engine.readFileAtCommit(path, log2[0].sha), "ola mundo! ramo 2");
 
+      // Limpar para vazio nunca deve sobrescrever o commit anterior via amend
+      controller.recordLiveEdit(path, "texto importante", "edit: live");
+      await controller.waitForIdle();
+      await controller.commitSnapshot(path, "", "edit: cleared");
+      const undoCleared = await controller.undo(path, "");
+      assert.ok(undoCleared);
+      assert.equal(undoCleared.content, "texto importante");
+      const redoCleared = await controller.redo(path);
+      assert.ok(redoCleared);
+      assert.equal(redoCleared.content, "");
+
       await engine.dispose();
     } finally {
       rmSync(repoDir, { recursive: true, force: true });

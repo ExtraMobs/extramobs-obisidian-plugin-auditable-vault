@@ -330,8 +330,14 @@ export class AuditController {
     content: string,
     message: string
   ): Promise<{ branchName: string; commitSha: string; bifurcated: boolean } | null> {
-    if (this.lastCommittedContent.get(vaultPath) === content) {
+    const prevContent = this.lastCommittedContent.get(vaultPath);
+    if (prevContent === content) {
       return null;
+    }
+
+    // Nunca sobrescrever via amend uma nota com conteúdo por uma nota vazia
+    if (this.openGroups.has(vaultPath) && (prevContent?.length ?? 0) > 0 && content.length === 0) {
+      this.openGroups.delete(vaultPath);
     }
 
     const cursor = this.cursors.get(vaultPath);

@@ -124,12 +124,52 @@ export default class ObsidianAuditPlugin extends Plugin {
       void this.flushActiveEditor("edit: window-blur");
     });
 
-    // Intercepta Ctrl+Z / Ctrl+Y em fase de captura antes que o keymap nativo do Obsidian/CM6 atue
+    // Intercepta Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z em fase de captura antes do Obsidian/CM6
     this.registerDomEvent(
       window,
       "keydown",
       (evt: KeyboardEvent) => {
         if (!(evt.ctrlKey || evt.metaKey) || evt.altKey) return;
+        if (document.querySelector(".modal-container")) return;
+
+        const target = evt.target;
+        if (
+          target instanceof HTMLElement &&
+          !target.closest(".cm-editor") &&
+          target.closest('input, textarea, .inline-title, [contenteditable="true"]')
+        ) {
+          return;
+        }
+
+        const mdView = this.app.workspace.getActiveViewOfType(MarkdownView);
+        const file = mdView?.file;
+        if (!mdView || mdView.getMode() !== "source" || !isMarkdownFile(file)) return;
+        const cmView = this.getCmView(mdView);
+        if (!cmView) return;
+
+        const key = evt.key.toLowerCase();
+        const isZ = key === "z" || evt.code === "KeyZ";
+        const isY = key === "y" || evt.code === "KeyY";
+
+        if (isZ && !evt.shiftKey) {
+          evt.preventDefault();
+          evt.stopImmediatePropagation();
+          void this.performUndo(file.path, cmView);
+        } else if (isY || (isZ && evt.shiftKey)) {
+          evt.preventDefault();
+          evt.stopImmediatePropagation();
+          void this.performRedo(file.path, cmView);
+        }
+      },
+      { capture: true }
+    );
+
+    // Bloqueia historyUndo/historyRedo nativos do Electron dentro do CM6
+    this.registerDomEvent(
+      window,
+      "beforeinput",
+      (evt: InputEvent) => {
+        if (evt.inputType !== "historyUndo" && evt.inputType !== "historyRedo") return;
         if (document.querySelector(".modal-container")) return;
         if (!(evt.target instanceof HTMLElement) || !evt.target.closest(".cm-editor")) return;
 
@@ -139,14 +179,11 @@ export default class ObsidianAuditPlugin extends Plugin {
         const cmView = this.getCmView(mdView);
         if (!cmView) return;
 
-        const key = evt.key.toLowerCase();
-        if (key === "z" && !evt.shiftKey) {
-          evt.preventDefault();
-          evt.stopImmediatePropagation();
+        evt.preventDefault();
+        evt.stopImmediatePropagation();
+        if (evt.inputType === "historyUndo") {
           void this.performUndo(file.path, cmView);
-        } else if (key === "y" || (key === "z" && evt.shiftKey)) {
-          evt.preventDefault();
-          evt.stopImmediatePropagation();
+        } else {
           void this.performRedo(file.path, cmView);
         }
       },
@@ -154,13 +191,15 @@ export default class ObsidianAuditPlugin extends Plugin {
     );
 
     this.addRibbonIcon("history", "Abrir Histórico de Auditoria", () => {
-      this.openAuditModal();
+      void this.openAuditModal();
     });
 
     this.addCommand({
       id: "open-audit-modal",
       name: "Abrir histórico de auditoria da nota atual",
-      callback: () => this.openAuditModal(),
+      callback: () => {
+        void this.openAuditModal();
+      },
     });
 
     this.addCommand({
@@ -326,13 +365,15 @@ export default class ObsidianAuditPlugin extends Plugin {
     }
   }
 
-  private openAuditModal(): void {
+  private async openAuditModal(): Promise<void> {
     const mdView = this.app.workspace.getActiveViewOfType(MarkdownView);
     const file = mdView?.file;
     if (!mdView || !isMarkdownFile(file) || !this.engine || !this.controller) {
       new Notice("Abra uma nota Markdown para inspecionar o histórico de auditoria.");
       return;
     }
+
+    await this.flushActiveEditor("edit: open-modal");
 
     const modal = new AuditHistoryModal(
       this.app,

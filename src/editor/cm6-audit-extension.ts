@@ -24,6 +24,7 @@ export function replaceEditorContent(view: EditorView, content: string): void {
 export function createAuditEditorExtension(hooks: AuditEditorHooks): Extension[] {
   const updateListener = EditorView.updateListener.of((update) => {
     if (!update.docChanged) return;
+    if (update.transactions.some((tr) => tr.isUserEvent("undo") || tr.isUserEvent("redo"))) return;
 
     const path = hooks.getActiveMarkdownPath();
     if (!path || hooks.isSuppressed(path)) return;
