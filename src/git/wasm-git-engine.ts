@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { inflateSync } from "node:zlib";
 import initGit, { type WasmGitModule } from "wasm-git/lg2.js";
@@ -230,10 +230,22 @@ export class WasmGitEngine implements IGitAuditEngine {
       this.exec(["commit", "-m", `delete: ${normalizedPath}`]);
 
       const commitSha = this.exec(["rev-parse", `refs/heads/${latest.name}`]).trim();
+      const ts = this.formatDeleteTimestamp();
+
+      for (const branch of branches) {
+        const tipSha = branch.name === latest.name ? commitSha : branch.tipSha;
+        const archivedName = `deleted-${ts}-${branch.name}`;
+        this.createBranchAt(archivedName, tipSha);
+        this.deleteBranchRef(branch.name);
+      }
+
+      const archivedLatestName = `deleted-${ts}-${latest.name}`;
+      this.pointHeadToBranch(archivedLatestName);
+
       if (this.useMemfsSync) {
         this.flushGitDirToDisk();
       }
-      return { branchName: latest.name, commitSha };
+      return { branchName: archivedLatestName, commitSha };
     });
   }
 
@@ -470,6 +482,28 @@ export class WasmGitEngine implements IGitAuditEngine {
     const dir = refPath.slice(0, refPath.lastIndexOf("/"));
     FS.mkdirTree(dir);
     FS.writeFile(refPath, `${commitSha.trim()}\n`);
+  }
+
+  private deleteBranchRef(branchName: string): void {
+    const FS = this.requireModule().FS;
+    const vfsRefPath = `${REPO_MOUNT}/.git/refs/heads/${branchName}`;
+    try {
+      FS.unlink(vfsRefPath);
+    } catch {
+      // ref pode não existir
+    }
+
+    if (this.useMemfsSync) {
+      const diskRefPath = join(this.options.repoDir, ".git", "refs", "heads", ...branchName.split("/"));
+      rmSync(diskRefPath, { force: true });
+    }
+  }
+
+  private formatDeleteTimestamp(date = new Date()): string {
+    const pad = (n: number) => String(n).padStart(2, "0");
+    return `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}-${pad(
+      date.getHours()
+    )}${pad(date.getMinutes())}${pad(date.getSeconds())}`;
   }
 
   private hydrateGitDirFromDisk(): void {

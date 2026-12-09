@@ -13,7 +13,7 @@ Plugin de arquivamento e auditoria robusto para o Obsidian com versionamento int
 - **`Ctrl+Z` / `Ctrl+Y` e bifurcação**: controlados pelo plugin com *flush* automático antes de recuar no Git; as branches de ponta anteriores permanecem intactas (protegidas contra reflog/GC) e qualquer nova edição a partir de um commit anterior cria automaticamente uma nova branch de ponta `<caminho>/<N+1>`.
 - **Renomeação, movimentação e exclusão (auditoria imutável)**:
   - Renomear/mover: as branches antigas permanecem congeladas; cria-se uma nova branch no novo caminho tendo o último commit do caminho antigo como pai.
-  - Excluir: registra um commit final removendo o arquivo e congela a branch.
+  - Excluir: registra um commit final removendo o arquivo e arquiva todas as branches do caminho sob o prefixo `deleted-<timestamp>-<nome_da_branch>`, permitindo que um novo arquivo com o mesmo nome comece uma branch órfã limpa.
 - **Escopo da Fase 1**: monitoramento de arquivos `.md` + Modal simples para inspecionar branches/commits da nota ativa e alternar entre qualquer ponto da árvore.
 
 ## Estrutura do projeto

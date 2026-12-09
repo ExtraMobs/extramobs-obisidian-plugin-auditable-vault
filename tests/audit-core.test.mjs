@@ -123,12 +123,20 @@ for (const forceMemfs of [false, true]) {
         assert.equal(renamedParent, aBif.commitSha);
         assert.equal(await engine.readFileAtCommit("Arquivo/NotaARenomeada.md", a1.commitSha), "conteudo A v1");
 
-        // 4. Delete registra commit final
+        // 4. Delete arquiva branches sob `deleted-<timestamp>-...` e permite recriar com histórico limpo
         const del = await engine.deleteFile("NotaB.md");
         assert.ok(del);
-        const logB = await engine.getLog("NotaB.md/1");
+        assert.match(del.branchName, /^deleted-\d{8}-\d{6}-NotaB\.md\/1$/);
+        const logB = await engine.getLog(del.branchName);
         assert.equal(logB.length, 2);
         assert.match(logB[0].message, /^delete: NotaB\.md/);
+        assert.deepEqual(await engine.listBranches("NotaB.md"), []);
+
+        const recreatedB = await engine.commitFile("NotaB.md", "nova nota B", "new b1");
+        assert.equal(recreatedB.branchName, "NotaB.md/1");
+        assert.equal(await engine.getParentCommit(recreatedB.commitSha), null);
+        const logNewB = await engine.getLog("NotaB.md/1");
+        assert.equal(logNewB.length, 1);
 
         // 5. Persistência após dispose + re-init
         await engine.dispose();
@@ -141,6 +149,8 @@ for (const forceMemfs of [false, true]) {
         const branchesAfterReload = await engine2.listBranches("Pasta/NotaA.md");
         assert.equal(branchesAfterReload.length, 2);
         assert.equal(await engine2.readFileAtCommit("Pasta/NotaA.md", a2.commitSha), "conteudo A v2");
+        assert.equal((await engine2.getLog("NotaB.md/1")).length, 1);
+        assert.equal(await engine2.readFileAtCommit("NotaB.md", recreatedB.commitSha), "nova nota B");
         await engine2.dispose();
       } finally {
         rmSync(repoDir, { recursive: true, force: true });
