@@ -1,7 +1,7 @@
 {
   "name": "extramobs-auditable-vault",
-  "version": "1.0.0",
-  "description": "Robust Git-based archiving and auditing plugin for Obsidian.",
+  "version": "0.0.1",
+  "description": "Track note history in a hidden Git repository with reactive versioning, branching, and inline diffs.",
   "main": "main.js",
   "scripts": {
     "dev": "node esbuild.config.mjs",

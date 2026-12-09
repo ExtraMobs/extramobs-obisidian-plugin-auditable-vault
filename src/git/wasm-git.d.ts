@@ -32,3 +32,8 @@ declare module "wasm-git/lg2.js" {
     printErr?: (text: string) => void;
   }): Promise<WasmGitModule>;
 }
+
+declare module "wasm-git/lg2.wasm" {
+  const wasmBinary: Uint8Array;
+  export default wasmBinary;
+}

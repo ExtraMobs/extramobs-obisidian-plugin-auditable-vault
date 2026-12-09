@@ -78,6 +78,9 @@ export { computeLineDiff, computeDiffStats } from ${JSON.stringify(join(projectR
     platform: "node",
     format: "cjs",
     nodePaths: [join(projectRoot, "node_modules")],
+    loader: {
+      ".wasm": "binary",
+    },
     alias: {
       obsidian: obsidianStubFile,
     },

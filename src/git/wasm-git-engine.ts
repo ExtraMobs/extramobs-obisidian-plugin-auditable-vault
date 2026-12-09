@@ -25,8 +25,8 @@ import { WasmGitRuntime } from "./wasm-runtime";
 export interface WasmGitEngineOptions {
   /** Diretório físico onde o repositório de auditoria será persistido. */
   repoDir: string;
-  /** Diretório do plugin onde `lg2.wasm` está localizado. */
-  pluginDir: string;
+  /** Diretório opcional do plugin (fallback caso `lg2.wasm` não esteja embutido no bundle). */
+  pluginDir?: string;
   authorName?: string;
   authorEmail?: string;
   /** Força o uso de MEMFS sincronizado com disco (útil para testes e fallback Electron). */

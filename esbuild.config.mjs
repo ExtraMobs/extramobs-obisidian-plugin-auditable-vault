@@ -44,6 +44,9 @@ const context = await esbuild.context({
   logLevel: "info",
   sourcemap: prod ? false : "inline",
   treeShaking: true,
+  loader: {
+    ".wasm": "binary",
+  },
   outfile: "main.js",
   minify: prod,
   plugins: [
@@ -68,12 +71,6 @@ const context = await esbuild.context({
             if (existsSync(file)) {
               copyFileSync(file, join(targetDir, file));
             }
-          }
-
-          const wasmSrc = join("node_modules", "wasm-git", "lg2.wasm");
-          if (existsSync(wasmSrc)) {
-            copyFileSync(wasmSrc, "lg2.wasm");
-            copyFileSync(wasmSrc, join(targetDir, "lg2.wasm"));
           }
         });
       },

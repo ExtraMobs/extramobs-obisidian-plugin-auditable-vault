@@ -29,17 +29,26 @@ Plugin de arquivamento e auditoria robusto para o Obsidian com versionamento int
 - `ARCHITECTURE_AUDIT.md`: análise de pendências, correções e investigações futuras.
 - `styles.css`: estilos customizados do plugin.
 - `manifest.json`: metadados do plugin (`id`, `name`, `version`, `minAppVersion`, `isDesktopOnly`).
-- `esbuild.config.mjs`: configuração de build (`main.js`), cópia do `.wasm` e sincronização automática com o `test-vault/`.
+- `esbuild.config.mjs`: configuração de build (`main.js` autocontido com `lg2.wasm` embutido) e sincronização automática com o `test-vault/`.
 - `test-vault/`: vault local de testes para validar o plugin no Obsidian.
 - `progress.md`: registro cronológico de cada passo concluído com timestamp progressivo.
 
 ## Comandos
-- `npm run dev`: inicia o modo watch do esbuild e sincroniza automaticamente `main.js`, `manifest.json`, `styles.css` e o `.wasm` em `test-vault/.obsidian/plugins/<id>`.
+- `npm run dev`: inicia o modo watch do esbuild e sincroniza automaticamente `main.js`, `manifest.json` e `styles.css` em `test-vault/.obsidian/plugins/<id>`.
 - `npm run build`: executa verificação de tipos (`tsc -noEmit -skipLibCheck`), gera o bundle de produção e sincroniza os arquivos no `test-vault/`.
 
 ## Vault de teste
 - Pasta local: `test-vault/` (ignorada no git via `.gitignore`).
 - Os arquivos compilados são copiados automaticamente ao final de cada build para `test-vault/.obsidian/plugins/<id>`.
+
+## Requisitos de publicação (`obsidian-releases`)
+- **Dependências autocontidas e cadeia auditável**: o instalador oficial do Obsidian e o BRAT baixam apenas `main.js`, `manifest.json` e `styles.css` da Release. Ativos binários como `lg2.wasm` devem ser embutidos no bundle em tempo de build a partir de dependências auditáveis em `package.json`/`package-lock.json` (ou submódulo Git quando aplicável), nunca baixados em runtime.
+- **Políticas de segurança e transparência**: código aberto sem ofuscação, sem telemetria client-side, sem anúncios e sem auto-update externo; chamadas de rede (se vierem a existir) devem ser declaradas no `README.md`.
+- **Metadados (`manifest.json`)**: `id` em `kebab-case`, `name` e `description` sem `"Obsidian"` ou `"Plugin"`, `description` com menos de 250 caracteres começando com verbo e terminando com ponto, `isDesktopOnly: true` enquanto usar APIs Node (`fs`, `path`, `zlib`).
+- **Higiene de código**: usar `this.app` (nunca `window.app`), helpers DOM seguros (`createEl`/`createDiv`/`setText`, nunca `innerHTML`), evitar `console.log` em produção e manter Sentence case na UI.
+- **Releases e Changelog**: tags no GitHub **sem** prefixo `v` (ex.: `0.0.1`), anexando `main.js`, `manifest.json` e `styles.css`; manter `versions.json` sincronizado; as notas da GitHub Release alimentam o changelog exibido no Obsidian.
+- **Arquivos obrigatórios na raiz**: `README.md`, `LICENSE` (MIT), `manifest.json` e `versions.json`.
+- **Fluxo de branches**: `main` (branch principal / releases) e `dev` (desenvolvimento contínuo).
 
 ## Regras para agentes
 1. Sempre atualizar `progress.md` ao concluir cada passo/marco, adicionando uma nova entrada ao final com timestamp progressivo no formato `[YYYY-MM-DD HH:mm:ss]` (horário local, obtido do relógio do sistema, sempre maior ou igual ao anterior, nunca reescrevendo entradas passadas).

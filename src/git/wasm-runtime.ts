@@ -1,11 +1,12 @@
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import initGit, { type WasmGitModule } from "wasm-git/lg2.js";
+import embeddedWasmBinary from "wasm-git/lg2.wasm";
 import type { MemfsDiskSync } from "./memfs-disk-sync";
 
 export interface WasmRuntimeOptions {
   repoDir: string;
-  pluginDir: string;
+  pluginDir?: string;
   repoMount: string;
   authorName: string;
   authorEmail: string;
@@ -26,7 +27,7 @@ function sanitizeGitConfigValue(value: string, fallback: string): string {
  */
 export class WasmGitRuntime {
   private lg: WasmGitModule | null = null;
-  private wasmBytes: Buffer | null = null;
+  private wasmBytes: Uint8Array | null = null;
   private callMainCount = 0;
   private memfsSyncMode = false;
   private authorName: string;
@@ -46,11 +47,17 @@ export class WasmGitRuntime {
 
   async init(): Promise<void> {
     mkdirSync(this.options.repoDir, { recursive: true });
-    const wasmPath = join(this.options.pluginDir, "lg2.wasm");
-    if (!existsSync(wasmPath)) {
-      throw new Error(`Arquivo lg2.wasm não encontrado em: ${wasmPath}`);
+    if (embeddedWasmBinary && embeddedWasmBinary.byteLength > 0) {
+      this.wasmBytes = embeddedWasmBinary;
+    } else if (this.options.pluginDir) {
+      const wasmPath = join(this.options.pluginDir, "lg2.wasm");
+      if (!existsSync(wasmPath)) {
+        throw new Error(`Arquivo lg2.wasm não encontrado em: ${wasmPath}`);
+      }
+      this.wasmBytes = readFileSync(wasmPath);
+    } else {
+      throw new Error("Binário lg2.wasm indisponível.");
     }
-    this.wasmBytes = readFileSync(wasmPath);
     await this.bootInstance(false);
   }
 

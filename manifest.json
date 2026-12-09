@@ -1,10 +1,10 @@
 {
   "id": "extramobs-auditable-vault",
   "name": "ExtraMobs - Auditable Vault",
-  "version": "1.0.0",
+  "version": "0.0.1",
   "minAppVersion": "1.5.0",
-  "description": "Robust Git-based archiving and auditing plugin for Obsidian with reactive versioning and branching history.",
+  "description": "Track note history in a hidden Git repository with reactive versioning, branching, and inline diffs.",
   "author": "ExtraMobs",
-  "authorUrl": "",
+  "authorUrl": "https://github.com/ExtraMobs",
   "isDesktopOnly": true
 }
