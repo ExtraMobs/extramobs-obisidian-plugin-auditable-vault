@@ -621,6 +621,20 @@ describe("text-diff", () => {
       { kind: "add", text: "Talvezs n" },
     ]);
   });
+
+  it("reuses single-char prefix on pure insertion or deletion without marking it deleted", () => {
+    const rows = computeLineDiff(
+      "Apenas testando o versionamento, muitas das vezes a",
+      "Apenas testando o versionamento, muitas das vezes acontecem bi"
+    );
+    assert.equal(rows.length, 1);
+    const row = rows[0];
+    assert.equal(row.type, "modified");
+    assert.deepEqual(row.unifiedSegments, [
+      { kind: "equal", text: "Apenas testando o versionamento, muitas das vezes a" },
+      { kind: "add", text: "contecem bi" },
+    ]);
+  });
 });
 
 describe("AsyncSerialQueue & DraftQueue", () => {

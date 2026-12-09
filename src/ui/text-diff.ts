@@ -176,8 +176,9 @@ function refineUnifiedSegments(segments: InlineSegment[]): InlineSegment[] {
         suffixLen++;
       }
 
-      const usePrefix = prefixLen >= 2 ? prefixLen : 0;
-      const useSuffix = suffixLen >= 2 ? suffixLen : 0;
+      const isPureInsertOrDelete = minLen > 0 && prefixLen + suffixLen === minLen;
+      const usePrefix = prefixLen >= 2 || (isPureInsertOrDelete && prefixLen > 0) ? prefixLen : 0;
+      const useSuffix = suffixLen >= 2 || (isPureInsertOrDelete && suffixLen > 0) ? suffixLen : 0;
 
       if (usePrefix > 0 || useSuffix > 0) {
         if (usePrefix > 0) {
