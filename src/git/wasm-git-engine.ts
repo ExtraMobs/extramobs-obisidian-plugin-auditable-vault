@@ -23,12 +23,21 @@ export interface WasmGitEngineOptions {
   forceMemfs?: boolean;
 }
 
+interface TreeEntry {
+  kind: "blob" | "tree";
+  sha: string;
+  name: string;
+}
+
 const REPO_MOUNT = "/repo";
+const MAX_CALLS_BEFORE_RECYCLE = 60;
 
 export class WasmGitEngine implements IGitAuditEngine {
   private lg: WasmGitModule | null = null;
+  private wasmBytes: Buffer | null = null;
   private initialized = false;
   private useMemfsSync = false;
+  private callMainCount = 0;
   private mutex: Promise<unknown> = Promise.resolve();
   private readonly options: Omit<Required<WasmGitEngineOptions>, "forceMemfs"> & { forceMemfs: boolean };
 
@@ -50,57 +59,9 @@ export class WasmGitEngine implements IGitAuditEngine {
       if (!existsSync(wasmPath)) {
         throw new Error(`Arquivo lg2.wasm não encontrado em: ${wasmPath}`);
       }
-      const wasmBytes = readFileSync(wasmPath);
+      this.wasmBytes = readFileSync(wasmPath);
 
-      // IMPORTANTE: não passar `print` ou `printErr` para que `lg2.js` anexe `callWithOutput`.
-      // Usamos `instantiateWasm` para carregar `lg2.wasm` direto do disco sem `fetch()`.
-      this.lg = await initGit({
-        instantiateWasm: (imports, receiveInstance) => {
-          void WebAssembly.instantiate(wasmBytes, imports).then((result) => {
-            receiveInstance(result.instance);
-          });
-          return {};
-        },
-      });
-
-      const FS = this.lg.FS;
-      try {
-        FS.mkdir("/home");
-      } catch {
-        // already exists
-      }
-      try {
-        FS.mkdir("/home/web_user");
-      } catch {
-        // already exists
-      }
-      FS.writeFile(
-        "/home/web_user/.gitconfig",
-        `[user]\nname = ${this.options.authorName}\nemail = ${this.options.authorEmail}\n`
-      );
-
-      try {
-        FS.mkdir(REPO_MOUNT);
-      } catch {
-        // already exists
-      }
-
-      if (!this.options.forceMemfs) {
-        try {
-          FS.mount(FS.filesystems.NODEFS, { root: this.options.repoDir }, REPO_MOUNT);
-          this.useMemfsSync = false;
-        } catch {
-          this.useMemfsSync = true;
-        }
-      } else {
-        this.useMemfsSync = true;
-      }
-
-      FS.chdir(REPO_MOUNT);
-
-      if (this.useMemfsSync && existsSync(join(this.options.repoDir, ".git"))) {
-        this.hydrateGitDirFromDisk();
-      }
+      await this.bootWasmInstance();
 
       if (!existsSync(join(this.options.repoDir, ".git"))) {
         this.exec(["init", "."]);
@@ -129,53 +90,55 @@ export class WasmGitEngine implements IGitAuditEngine {
     message: string,
     fromCommitSha?: string | null
   ): Promise<{ branchName: string; commitSha: string; bifurcated: boolean }> {
-    return this.enqueue(async () => {
-      const lg = this.requireModule();
-      const FS = lg.FS;
-      const normalizedPath = vaultPath.replace(/\\/g, "/").replace(/^\/+/, "");
-      const branches = this.listBranchesSync(vaultPath);
+    return this.enqueue(() =>
+      this.runWithRecycleRetry(() => {
+        const lg = this.requireModule();
+        const FS = lg.FS;
+        const normalizedPath = vaultPath.replace(/\\/g, "/").replace(/^\/+/, "");
+        const branches = this.listBranchesSync(vaultPath);
 
-      let branchName: string;
-      let bifurcated = false;
+        let branchName: string;
+        let bifurcated = false;
 
-      if (branches.length === 0) {
-        branchName = formatBranchName(vaultPath, 1);
-        this.setOrphanHead(branchName);
-      } else if (fromCommitSha) {
-        const matchingTip = branches.find((b) => b.tipSha === fromCommitSha);
-        if (matchingTip) {
-          branchName = matchingTip.name;
-          this.pointHeadToBranch(branchName);
+        if (branches.length === 0) {
+          branchName = formatBranchName(vaultPath, 1);
+          this.setOrphanHead(branchName);
+        } else if (fromCommitSha) {
+          const matchingTip = branches.find((b) => b.tipSha === fromCommitSha);
+          if (matchingTip) {
+            branchName = matchingTip.name;
+            this.pointHeadToBranch(branchName);
+          } else {
+            const nextSeq = Math.max(...branches.map((b) => b.sequence)) + 1;
+            branchName = formatBranchName(vaultPath, nextSeq);
+            this.createBranchAt(branchName, fromCommitSha);
+            this.pointHeadToBranch(branchName);
+            bifurcated = true;
+          }
         } else {
-          const nextSeq = Math.max(...branches.map((b) => b.sequence)) + 1;
-          branchName = formatBranchName(vaultPath, nextSeq);
-          this.createBranchAt(branchName, fromCommitSha);
+          const latest = branches[branches.length - 1];
+          branchName = latest.name;
           this.pointHeadToBranch(branchName);
-          bifurcated = true;
         }
-      } else {
-        const latest = branches[branches.length - 1];
-        branchName = latest.name;
-        this.pointHeadToBranch(branchName);
-      }
 
-      this.clearIndex();
-      const virtualFilePath = `${REPO_MOUNT}/${normalizedPath}`;
-      const parentDir = dirname(virtualFilePath).replace(/\\/g, "/");
-      if (parentDir && parentDir !== REPO_MOUNT) {
-        FS.mkdirTree(parentDir);
-      }
-      FS.writeFile(virtualFilePath, content);
+        this.clearIndex();
+        const virtualFilePath = `${REPO_MOUNT}/${normalizedPath}`;
+        const parentDir = dirname(virtualFilePath).replace(/\\/g, "/");
+        if (parentDir && parentDir !== REPO_MOUNT) {
+          FS.mkdirTree(parentDir);
+        }
+        FS.writeFile(virtualFilePath, content);
 
-      this.exec(["add", normalizedPath]);
-      this.exec(["commit", "-m", message]);
+        this.exec(["add", normalizedPath]);
+        this.exec(["commit", "-m", message]);
 
-      const commitSha = this.exec(["rev-parse", `refs/heads/${branchName}`]).trim();
-      if (this.useMemfsSync) {
-        this.flushGitDirToDisk();
-      }
-      return { branchName, commitSha, bifurcated };
-    });
+        const commitSha = this.resolveBranchTipSync(branchName);
+        if (this.useMemfsSync) {
+          this.flushGitDirToDisk();
+        }
+        return { branchName, commitSha, bifurcated };
+      })
+    );
   }
 
   async amendFile(
@@ -184,40 +147,42 @@ export class WasmGitEngine implements IGitAuditEngine {
     content: string,
     message: string
   ): Promise<{ branchName: string; commitSha: string }> {
-    return this.enqueue(() => {
-      const lg = this.requireModule();
-      const FS = lg.FS;
-      const normalizedPath = vaultPath.replace(/\\/g, "/").replace(/^\/+/, "");
+    return this.enqueue(() =>
+      this.runWithRecycleRetry(() => {
+        const lg = this.requireModule();
+        const FS = lg.FS;
+        const normalizedPath = vaultPath.replace(/\\/g, "/").replace(/^\/+/, "");
 
-      const currentTip = this.exec(["rev-parse", `refs/heads/${branchName}`]).trim();
-      const commitObj = this.exec(["cat-file", "-p", currentTip]);
-      const parentMatch = commitObj.match(/^parent\s+([0-9a-f]{40})/m);
+        const currentTip = this.resolveBranchTipSync(branchName);
+        const commitObj = this.readCommitText(currentTip);
+        const parentMatch = commitObj.match(/^parent\s+([0-9a-f]{40})/m);
 
-      if (parentMatch) {
-        this.createBranchAt(branchName, parentMatch[1]);
-        this.pointHeadToBranch(branchName);
-      } else {
-        this.deleteBranchRef(branchName);
-        this.setOrphanHead(branchName);
-      }
+        if (parentMatch) {
+          this.createBranchAt(branchName, parentMatch[1]);
+          this.pointHeadToBranch(branchName);
+        } else {
+          this.deleteBranchRef(branchName);
+          this.setOrphanHead(branchName);
+        }
 
-      this.clearIndex();
-      const virtualFilePath = `${REPO_MOUNT}/${normalizedPath}`;
-      const parentDir = dirname(virtualFilePath).replace(/\\/g, "/");
-      if (parentDir && parentDir !== REPO_MOUNT) {
-        FS.mkdirTree(parentDir);
-      }
-      FS.writeFile(virtualFilePath, content);
+        this.clearIndex();
+        const virtualFilePath = `${REPO_MOUNT}/${normalizedPath}`;
+        const parentDir = dirname(virtualFilePath).replace(/\\/g, "/");
+        if (parentDir && parentDir !== REPO_MOUNT) {
+          FS.mkdirTree(parentDir);
+        }
+        FS.writeFile(virtualFilePath, content);
 
-      this.exec(["add", normalizedPath]);
-      this.exec(["commit", "-m", message]);
+        this.exec(["add", normalizedPath]);
+        this.exec(["commit", "-m", message]);
 
-      const commitSha = this.exec(["rev-parse", `refs/heads/${branchName}`]).trim();
-      if (this.useMemfsSync) {
-        this.flushGitDirToDisk();
-      }
-      return { branchName, commitSha };
-    });
+        const commitSha = this.resolveBranchTipSync(branchName);
+        if (this.useMemfsSync) {
+          this.flushGitDirToDisk();
+        }
+        return { branchName, commitSha };
+      })
+    );
   }
 
   async renameFile(
@@ -225,80 +190,84 @@ export class WasmGitEngine implements IGitAuditEngine {
     newVaultPath: string,
     content: string
   ): Promise<{ branchName: string; commitSha: string }> {
-    return this.enqueue(() => {
-      const oldBranches = this.listBranchesSync(oldVaultPath);
-      const newBranches = this.listBranchesSync(newVaultPath);
-      const nextSeq = newBranches.length === 0 ? 1 : Math.max(...newBranches.map((b) => b.sequence)) + 1;
-      const branchName = formatBranchName(newVaultPath, nextSeq);
+    return this.enqueue(() =>
+      this.runWithRecycleRetry(() => {
+        const oldBranches = this.listBranchesSync(oldVaultPath);
+        const newBranches = this.listBranchesSync(newVaultPath);
+        const nextSeq = newBranches.length === 0 ? 1 : Math.max(...newBranches.map((b) => b.sequence)) + 1;
+        const branchName = formatBranchName(newVaultPath, nextSeq);
 
-      if (oldBranches.length > 0) {
-        const parentSha = oldBranches[oldBranches.length - 1].tipSha;
-        this.createBranchAt(branchName, parentSha);
-        this.pointHeadToBranch(branchName);
-      } else {
-        this.setOrphanHead(branchName);
-      }
+        if (oldBranches.length > 0) {
+          const parentSha = oldBranches[oldBranches.length - 1].tipSha;
+          this.createBranchAt(branchName, parentSha);
+          this.pointHeadToBranch(branchName);
+        } else {
+          this.setOrphanHead(branchName);
+        }
 
-      const lg = this.requireModule();
-      const FS = lg.FS;
-      const normalizedNew = newVaultPath.replace(/\\/g, "/").replace(/^\/+/, "");
-      this.clearIndex();
+        const lg = this.requireModule();
+        const FS = lg.FS;
+        const normalizedNew = newVaultPath.replace(/\\/g, "/").replace(/^\/+/, "");
+        this.clearIndex();
 
-      const virtualFilePath = `${REPO_MOUNT}/${normalizedNew}`;
-      const parentDir = dirname(virtualFilePath).replace(/\\/g, "/");
-      if (parentDir && parentDir !== REPO_MOUNT) {
-        FS.mkdirTree(parentDir);
-      }
-      FS.writeFile(virtualFilePath, content);
+        const virtualFilePath = `${REPO_MOUNT}/${normalizedNew}`;
+        const parentDir = dirname(virtualFilePath).replace(/\\/g, "/");
+        if (parentDir && parentDir !== REPO_MOUNT) {
+          FS.mkdirTree(parentDir);
+        }
+        FS.writeFile(virtualFilePath, content);
 
-      this.exec(["add", normalizedNew]);
-      this.exec(["commit", "-m", `rename: ${oldVaultPath} -> ${newVaultPath}`]);
+        this.exec(["add", normalizedNew]);
+        this.exec(["commit", "-m", `rename: ${oldVaultPath} -> ${newVaultPath}`]);
 
-      const commitSha = this.exec(["rev-parse", `refs/heads/${branchName}`]).trim();
-      this.clearEditPointerSync(oldVaultPath);
-      this.setEditPointerSync(newVaultPath, branchName, commitSha);
-      if (this.useMemfsSync) {
-        this.flushGitDirToDisk();
-      }
-      return { branchName, commitSha };
-    });
+        const commitSha = this.resolveBranchTipSync(branchName);
+        this.clearEditPointerSync(oldVaultPath);
+        this.setEditPointerSync(newVaultPath, branchName, commitSha);
+        if (this.useMemfsSync) {
+          this.flushGitDirToDisk();
+        }
+        return { branchName, commitSha };
+      })
+    );
   }
 
   async deleteFile(vaultPath: string): Promise<{ branchName: string; commitSha: string } | null> {
-    return this.enqueue(() => {
-      const branches = this.listBranchesSync(vaultPath);
-      if (branches.length === 0) return null;
+    return this.enqueue(() =>
+      this.runWithRecycleRetry(() => {
+        const branches = this.listBranchesSync(vaultPath);
+        if (branches.length === 0) return null;
 
-      const latest = branches[branches.length - 1];
-      this.pointHeadToBranch(latest.name);
-      this.clearIndex();
+        const latest = branches[branches.length - 1];
+        this.pointHeadToBranch(latest.name);
+        this.clearIndex();
 
-      const lg = this.requireModule();
-      const normalizedPath = vaultPath.replace(/\\/g, "/").replace(/^\/+/, "");
-      const tombstonePath = `${REPO_MOUNT}/.deleted`;
-      lg.FS.writeFile(tombstonePath, `deleted: ${normalizedPath}\n`);
-      this.exec(["add", ".deleted"]);
-      this.exec(["commit", "-m", `delete: ${normalizedPath}`]);
+        const lg = this.requireModule();
+        const normalizedPath = vaultPath.replace(/\\/g, "/").replace(/^\/+/, "");
+        const tombstonePath = `${REPO_MOUNT}/.deleted`;
+        lg.FS.writeFile(tombstonePath, `deleted: ${normalizedPath}\n`);
+        this.exec(["add", ".deleted"]);
+        this.exec(["commit", "-m", `delete: ${normalizedPath}`]);
 
-      const commitSha = this.exec(["rev-parse", `refs/heads/${latest.name}`]).trim();
-      const ts = this.formatDeleteTimestamp();
+        const commitSha = this.resolveBranchTipSync(latest.name);
+        const ts = this.formatDeleteTimestamp();
 
-      for (const branch of branches) {
-        const tipSha = branch.name === latest.name ? commitSha : branch.tipSha;
-        const archivedName = `deleted-${ts}-${branch.name}`;
-        this.createBranchAt(archivedName, tipSha);
-        this.deleteBranchRef(branch.name);
-      }
+        for (const branch of branches) {
+          const tipSha = branch.name === latest.name ? commitSha : branch.tipSha;
+          const archivedName = `deleted-${ts}-${branch.name}`;
+          this.createBranchAt(archivedName, tipSha);
+          this.deleteBranchRef(branch.name);
+        }
 
-      const archivedLatestName = `deleted-${ts}-${latest.name}`;
-      this.pointHeadToBranch(archivedLatestName);
-      this.clearEditPointerSync(vaultPath);
+        const archivedLatestName = `deleted-${ts}-${latest.name}`;
+        this.pointHeadToBranch(archivedLatestName);
+        this.clearEditPointerSync(vaultPath);
 
-      if (this.useMemfsSync) {
-        this.flushGitDirToDisk();
-      }
-      return { branchName: archivedLatestName, commitSha };
-    });
+        if (this.useMemfsSync) {
+          this.flushGitDirToDisk();
+        }
+        return { branchName: archivedLatestName, commitSha };
+      })
+    );
   }
 
   async listBranches(vaultPath: string): Promise<AuditBranch[]> {
@@ -312,7 +281,7 @@ export class WasmGitEngine implements IGitAuditEngine {
   async readFileAtCommit(vaultPath: string, commitSha: string): Promise<string | null> {
     return this.enqueue(() => {
       try {
-        const commitObj = this.exec(["cat-file", "-p", commitSha]);
+        const commitObj = this.readCommitText(commitSha);
         const treeMatch = commitObj.match(/^tree\s+([0-9a-f]{40})/m);
         if (!treeMatch) return null;
 
@@ -320,7 +289,6 @@ export class WasmGitEngine implements IGitAuditEngine {
         const exact = this.readPathFromTree(rootTreeSha, vaultPath);
         if (exact !== null) return exact;
 
-        // Fallback para commits anteriores a um rename (cada branch órfã rastreia apenas uma nota)
         return this.findFirstMarkdownBlobInTree(rootTreeSha);
       } catch {
         return null;
@@ -331,7 +299,7 @@ export class WasmGitEngine implements IGitAuditEngine {
   async getParentCommit(commitSha: string): Promise<string | null> {
     return this.enqueue(() => {
       try {
-        const commitObj = this.exec(["cat-file", "-p", commitSha]);
+        const commitObj = this.readCommitText(commitSha);
         const parentMatch = commitObj.match(/^parent\s+([0-9a-f]{40})/m);
         return parentMatch ? parentMatch[1] : null;
       } catch {
@@ -379,39 +347,151 @@ export class WasmGitEngine implements IGitAuditEngine {
     });
   }
 
+  private async bootWasmInstance(): Promise<void> {
+    const wasmBytes = this.wasmBytes!;
+    // IMPORTANTE: não passar `print` ou `printErr` para que `lg2.js` anexe `callWithOutput`.
+    this.lg = await initGit({
+      instantiateWasm: (imports, receiveInstance) => {
+        void WebAssembly.instantiate(new Uint8Array(wasmBytes), imports).then((result) => {
+          receiveInstance(result.instance);
+        });
+        return {};
+      },
+    });
+
+    const FS = this.lg.FS;
+    try {
+      FS.mkdir("/home");
+    } catch {
+      // already exists
+    }
+    try {
+      FS.mkdir("/home/web_user");
+    } catch {
+      // already exists
+    }
+    FS.writeFile(
+      "/home/web_user/.gitconfig",
+      `[user]\nname = ${this.options.authorName}\nemail = ${this.options.authorEmail}\n`
+    );
+
+    try {
+      FS.mkdir(REPO_MOUNT);
+    } catch {
+      // already exists
+    }
+
+    if (!this.options.forceMemfs) {
+      try {
+        FS.mount(FS.filesystems.NODEFS, { root: this.options.repoDir }, REPO_MOUNT);
+        this.useMemfsSync = false;
+      } catch {
+        this.useMemfsSync = true;
+      }
+    } else {
+      this.useMemfsSync = true;
+    }
+
+    FS.chdir(REPO_MOUNT);
+    this.callMainCount = 0;
+
+    if (this.useMemfsSync && existsSync(join(this.options.repoDir, ".git"))) {
+      this.hydrateGitDirFromDisk();
+    }
+  }
+
+  private async runWithRecycleRetry<T>(op: () => T): Promise<T> {
+    if (this.callMainCount >= MAX_CALLS_BEFORE_RECYCLE) {
+      if (this.useMemfsSync) {
+        this.flushGitDirToDisk();
+      }
+      await this.bootWasmInstance();
+    }
+
+    try {
+      return op();
+    } catch (err) {
+      if (err instanceof WebAssembly.RuntimeError) {
+        await this.bootWasmInstance();
+        return op();
+      }
+      throw err;
+    }
+  }
+
   private enqueue<T>(fn: () => Promise<T> | T): Promise<T> {
     const next = this.mutex.then(fn, fn);
     this.mutex = next.catch(() => {});
     return next;
   }
 
+  private readAllHeadRefsSync(): Array<{ name: string; sha: string }> {
+    const FS = this.requireModule().FS;
+    const headsDir = `${REPO_MOUNT}/.git/refs/heads`;
+    const refs: Array<{ name: string; sha: string }> = [];
+
+    const walk = (vfsDir: string, prefix: string) => {
+      let entries: string[] = [];
+      try {
+        entries = FS.readdir(vfsDir);
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        if (entry === "." || entry === "..") continue;
+        const vfsPath = `${vfsDir}/${entry}`;
+        const refName = prefix ? `${prefix}/${entry}` : entry;
+        let st;
+        try {
+          st = FS.stat(vfsPath);
+        } catch {
+          continue;
+        }
+        if (FS.isDir(st.mode)) {
+          walk(vfsPath, refName);
+        } else {
+          try {
+            const sha = FS.readFile(vfsPath, { encoding: "utf8" }).trim();
+            if (/^[0-9a-f]{40}$/i.test(sha)) {
+              refs.push({ name: refName, sha });
+            }
+          } catch {
+            // ignore unreadable ref
+          }
+        }
+      }
+    };
+
+    walk(headsDir, "");
+    return refs;
+  }
+
+  private resolveBranchTipSync(branchName: string): string {
+    const FS = this.requireModule().FS;
+    const refPath = `${REPO_MOUNT}/.git/refs/heads/${branchName}`;
+    try {
+      const sha = FS.readFile(refPath, { encoding: "utf8" }).trim();
+      if (/^[0-9a-f]{40}$/i.test(sha)) return sha;
+    } catch {
+      // fallback to rev-parse
+    }
+    return this.exec(["rev-parse", `refs/heads/${branchName}`]).trim();
+  }
+
   private listBranchesSync(vaultPath: string): AuditBranch[] {
     const pathKey = sanitizePathForRef(vaultPath);
-    let raw = "";
-    try {
-      raw = this.exec(["for-each-ref"]);
-    } catch {
-      return [];
-    }
-
     const branches: AuditBranch[] = [];
-    const seen = new Set<string>();
 
-    for (const line of raw.split(/\r?\n/)) {
-      const match = line.match(/^([0-9a-f]{40})\s+commit\s+refs\/heads\/(.+)$/i);
-      if (!match) continue;
-      const [, tipSha, branchName] = match;
-      if (seen.has(branchName) || isEditBranchName(branchName)) continue;
-
-      const parsed = parseBranchName(branchName);
+    for (const ref of this.readAllHeadRefsSync()) {
+      if (isEditBranchName(ref.name)) continue;
+      const parsed = parseBranchName(ref.name);
       if (!parsed || parsed.pathKey !== pathKey) continue;
 
-      seen.add(branchName);
       branches.push({
-        name: branchName,
+        name: ref.name,
         pathKey: parsed.pathKey,
         sequence: parsed.seq,
-        tipSha,
+        tipSha: ref.sha,
       });
     }
 
@@ -421,7 +501,7 @@ export class WasmGitEngine implements IGitAuditEngine {
   private getLogSync(branchName: string, limit = 50): AuditCommit[] {
     let currentSha: string;
     try {
-      currentSha = this.exec(["rev-parse", `refs/heads/${branchName}`]).trim();
+      currentSha = this.resolveBranchTipSync(branchName);
     } catch {
       return [];
     }
@@ -433,7 +513,7 @@ export class WasmGitEngine implements IGitAuditEngine {
       seen.add(currentSha);
       let raw = "";
       try {
-        raw = this.exec(["cat-file", "-p", currentSha]);
+        raw = this.readCommitText(currentSha);
       } catch {
         break;
       }
@@ -465,45 +545,92 @@ export class WasmGitEngine implements IGitAuditEngine {
     return commits;
   }
 
+  private readLooseObject(sha: string): { type: string; body: Buffer } | null {
+    const FS = this.requireModule().FS;
+    const objPath = `${REPO_MOUNT}/.git/objects/${sha.slice(0, 2)}/${sha.slice(2)}`;
+    try {
+      const compressed = FS.readFile(objPath);
+      const raw = Buffer.from(inflateSync(compressed));
+      const nullIdx = raw.indexOf(0);
+      if (nullIdx === -1) return null;
+      const header = raw.subarray(0, nullIdx).toString("utf8");
+      const spaceIdx = header.indexOf(" ");
+      const type = spaceIdx !== -1 ? header.slice(0, spaceIdx) : header;
+      return { type, body: raw.subarray(nullIdx + 1) };
+    } catch {
+      return null;
+    }
+  }
+
+  private readCommitText(commitSha: string): string {
+    const obj = this.readLooseObject(commitSha);
+    if (obj && obj.type === "commit") {
+      return obj.body.toString("utf8");
+    }
+    return this.exec(["cat-file", "-p", commitSha]);
+  }
+
+  private readTreeEntries(treeSha: string): TreeEntry[] {
+    const obj = this.readLooseObject(treeSha);
+    if (obj && obj.type === "tree") {
+      const entries: TreeEntry[] = [];
+      let offset = 0;
+      const buf = obj.body;
+      while (offset < buf.length) {
+        const spaceIdx = buf.indexOf(0x20, offset);
+        const nullIdx = buf.indexOf(0x00, spaceIdx + 1);
+        if (spaceIdx === -1 || nullIdx === -1 || nullIdx + 21 > buf.length) break;
+
+        const mode = buf.subarray(offset, spaceIdx).toString("utf8");
+        const name = buf.subarray(spaceIdx + 1, nullIdx).toString("utf8");
+        const sha = buf.subarray(nullIdx + 1, nullIdx + 21).toString("hex");
+        const kind: "blob" | "tree" = mode === "40000" || mode === "040000" ? "tree" : "blob";
+
+        entries.push({ kind, sha, name });
+        offset = nullIdx + 21;
+      }
+      return entries;
+    }
+
+    const raw = this.exec(["cat-file", "-p", treeSha]);
+    const entries: TreeEntry[] = [];
+    for (const line of raw.split(/\r?\n/)) {
+      const match = line.match(/^\d+\s+(blob|tree)\s+([0-9a-f]{40})\t(.+)$/);
+      if (match) {
+        entries.push({ kind: match[1] as "blob" | "tree", sha: match[2], name: match[3] });
+      }
+    }
+    return entries;
+  }
+
   private readPathFromTree(rootTreeSha: string, vaultPath: string): string | null {
     let currentTreeSha = rootTreeSha;
     const segments = vaultPath.replace(/\\/g, "/").replace(/^\/+/, "").split("/").filter(Boolean);
 
     for (let i = 0; i < segments.length; i++) {
       const seg = segments[i];
-      const treeContent = this.exec(["cat-file", "-p", currentTreeSha]);
-      const entryLine = treeContent
-        .split(/\r?\n/)
-        .find((line) => line.endsWith(`\t${seg}`));
+      const entry = this.readTreeEntries(currentTreeSha).find((e) => e.name === seg);
+      if (!entry) return null;
 
-      if (!entryLine) return null;
-      const entryMatch = entryLine.match(/^\d+\s+(blob|tree)\s+([0-9a-f]{40})\t/);
-      if (!entryMatch) return null;
-
-      const [, kind, sha] = entryMatch;
       if (i === segments.length - 1) {
-        if (kind !== "blob") return null;
-        return this.readBlob(sha);
+        if (entry.kind !== "blob") return null;
+        return this.readBlob(entry.sha);
       }
 
-      if (kind !== "tree") return null;
-      currentTreeSha = sha;
+      if (entry.kind !== "tree") return null;
+      currentTreeSha = entry.sha;
     }
 
     return null;
   }
 
   private findFirstMarkdownBlobInTree(treeSha: string): string | null {
-    const treeContent = this.exec(["cat-file", "-p", treeSha]);
-    for (const line of treeContent.split(/\r?\n/)) {
-      const match = line.match(/^\d+\s+(blob|tree)\s+([0-9a-f]{40})\t(.+)$/);
-      if (!match) continue;
-      const [, kind, sha, name] = match;
-      if (kind === "blob" && name.toLowerCase().endsWith(".md")) {
-        return this.readBlob(sha);
+    for (const entry of this.readTreeEntries(treeSha)) {
+      if (entry.kind === "blob" && entry.name.toLowerCase().endsWith(".md")) {
+        return this.readBlob(entry.sha);
       }
-      if (kind === "tree") {
-        const nested = this.findFirstMarkdownBlobInTree(sha);
+      if (entry.kind === "tree") {
+        const nested = this.findFirstMarkdownBlobInTree(entry.sha);
         if (nested !== null) return nested;
       }
     }
@@ -511,17 +638,9 @@ export class WasmGitEngine implements IGitAuditEngine {
   }
 
   private readBlob(blobSha: string): string {
-    const FS = this.requireModule().FS;
-    const objPath = `${REPO_MOUNT}/.git/objects/${blobSha.slice(0, 2)}/${blobSha.slice(2)}`;
-    try {
-      const compressed = FS.readFile(objPath);
-      const raw = inflateSync(compressed);
-      const nullIdx = raw.indexOf(0);
-      if (nullIdx !== -1) {
-        return raw.subarray(nullIdx + 1).toString("utf8");
-      }
-    } catch {
-      // Fallback caso o objeto esteja em packfile
+    const obj = this.readLooseObject(blobSha);
+    if (obj) {
+      return obj.body.toString("utf8");
     }
     return this.exec(["cat-file", "-p", blobSha]);
   }
@@ -536,6 +655,7 @@ export class WasmGitEngine implements IGitAuditEngine {
 
   private exec(args: string[]): string {
     const lg = this.requireModule();
+    this.callMainCount++;
     return lg.callWithOutput(args);
   }
 
@@ -585,29 +705,15 @@ export class WasmGitEngine implements IGitAuditEngine {
     vaultPath: string
   ): Array<{ editBranch: string; targetBranch: string; seq: number; tipSha: string }> {
     const pathKey = sanitizePathForRef(vaultPath);
-    let raw = "";
-    try {
-      raw = this.exec(["for-each-ref"]);
-    } catch {
-      return [];
-    }
-
     const result: Array<{ editBranch: string; targetBranch: string; seq: number; tipSha: string }> = [];
-    const seen = new Set<string>();
 
-    for (const line of raw.split(/\r?\n/)) {
-      const match = line.match(/^([0-9a-f]{40})\s+commit\s+refs\/heads\/(.+)$/i);
-      if (!match) continue;
-      const [, tipSha, editBranch] = match;
-      if (seen.has(editBranch)) continue;
-
-      const targetBranch = parseEditBranchName(editBranch);
+    for (const ref of this.readAllHeadRefsSync()) {
+      const targetBranch = parseEditBranchName(ref.name);
       if (!targetBranch) continue;
       const parsed = parseBranchName(targetBranch);
       if (!parsed || parsed.pathKey !== pathKey) continue;
 
-      seen.add(editBranch);
-      result.push({ editBranch, targetBranch, seq: parsed.seq, tipSha });
+      result.push({ editBranch: ref.name, targetBranch, seq: parsed.seq, tipSha: ref.sha });
     }
 
     return result.sort((a, b) => a.seq - b.seq);

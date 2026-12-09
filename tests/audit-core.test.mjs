@@ -171,6 +171,33 @@ for (const forceMemfs of [false, true]) {
         rmSync(repoDir, { recursive: true, force: true });
       }
     });
+
+    it("handles 100 consecutive amends without WASM memory out-of-bounds", async () => {
+      const repoDir = mkdtempSync(join(tmpdir(), "audit-stress-"));
+      try {
+        const engine = new WasmGitEngine({
+          repoDir,
+          pluginDir: join(projectRoot, "node_modules", "wasm-git"),
+          forceMemfs,
+        });
+        await engine.init();
+
+        const initRes = await engine.commitFile("Stress.md", "0", "init");
+        let lastSha = initRes.commitSha;
+        for (let i = 1; i <= 100; i++) {
+          const res = await engine.amendFile("Stress.md", initRes.branchName, `conteudo ${i}`, "edit: live");
+          lastSha = res.commitSha;
+        }
+
+        const log = await engine.getLog(initRes.branchName);
+        assert.equal(log.length, 1);
+        assert.equal(log[0].sha, lastSha);
+        assert.equal(await engine.readFileAtCommit("Stress.md", lastSha), "conteudo 100");
+        await engine.dispose();
+      } finally {
+        rmSync(repoDir, { recursive: true, force: true });
+      }
+    });
   });
 }
 
