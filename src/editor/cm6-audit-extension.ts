@@ -1,6 +1,7 @@
 import { undoDepth } from "@codemirror/commands";
 import { type Extension, Transaction } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
+import { editorInfoField } from "obsidian";
 
 export interface AuditEditorHooks {
   getActiveMarkdownPath(): string | null;
@@ -25,7 +26,11 @@ export function createAuditEditorExtension(hooks: AuditEditorHooks): Extension[]
   const updateListener = EditorView.updateListener.of((update) => {
     if (!update.docChanged) return;
 
-    const path = hooks.getActiveMarkdownPath();
+    const infoFile = update.state.field(editorInfoField, false)?.file;
+    const path =
+      infoFile && infoFile.extension.toLowerCase() === "md"
+        ? infoFile.path
+        : hooks.getActiveMarkdownPath();
     if (!path || hooks.isSuppressed(path)) return;
 
     const isUndo = update.transactions.some((tr) => tr.isUserEvent("undo"));

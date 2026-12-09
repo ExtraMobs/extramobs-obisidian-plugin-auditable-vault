@@ -108,6 +108,34 @@ export class AuditController {
     });
   }
 
+  /**
+   * Fecha o grupo anterior com `closedContent` e abre o novo grupo com `nextContent`
+   * de forma atômica na mesma fila sequencial.
+   */
+  async recordGroupBoundary(
+    vaultPath: string,
+    closedContent: string,
+    nextContent: string,
+    onBifurcation?: (branchName: string) => void
+  ): Promise<void> {
+    return this.enqueue(async () => {
+      const pending = this.pendingDrafts.get(vaultPath);
+      this.pendingDrafts.delete(vaultPath);
+
+      const sealedRes = await this.commitOrAmendInternal(vaultPath, closedContent, "edit: undo-group");
+      if (sealedRes?.bifurcated) {
+        onBifurcation?.(sealedRes.branchName);
+      }
+      this.openGroups.delete(vaultPath);
+
+      const liveContent = pending?.content ?? nextContent;
+      const liveRes = await this.commitOrAmendInternal(vaultPath, liveContent, "edit: live");
+      if (liveRes?.bifurcated) {
+        onBifurcation?.(liveRes.branchName);
+      }
+    });
+  }
+
   async commitSnapshot(
     vaultPath: string,
     content: string,
@@ -374,9 +402,13 @@ export class AuditController {
           if (!draft) return;
           this.pendingDrafts.delete(vaultPath);
 
-          const res = await this.commitOrAmendInternal(vaultPath, draft.content, draft.message);
-          if (res?.bifurcated) {
-            draft.onBifurcation?.(res.branchName);
+          try {
+            const res = await this.commitOrAmendInternal(vaultPath, draft.content, draft.message);
+            if (res?.bifurcated) {
+              draft.onBifurcation?.(res.branchName);
+            }
+          } catch (err) {
+            console.error("AuditController drain error:", err);
           }
         });
       }

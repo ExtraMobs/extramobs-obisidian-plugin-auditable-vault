@@ -107,6 +107,12 @@ export default class ObsidianAuditPlugin extends Plugin {
     );
 
     this.registerEvent(
+      this.app.workspace.on("file-open", () => {
+        void this.handleActiveLeafChange();
+      })
+    );
+
+    this.registerEvent(
       this.app.vault.on("rename", (file, oldPath) => {
         if (!isMarkdownFile(file) || !oldPath.toLowerCase().endsWith(".md")) return;
         void this.handleFileRename(oldPath, file);
@@ -212,10 +218,7 @@ export default class ObsidianAuditPlugin extends Plugin {
 
   private async handleGroupBoundary(vaultPath: string, closedContent: string, nextContent: string): Promise<void> {
     if (!this.controller) return;
-    await this.controller.closeEditGroup(vaultPath, closedContent, "edit: undo-group", (branchName) => {
-      this.notifyBifurcation(branchName);
-    });
-    this.controller.recordLiveEdit(vaultPath, nextContent, "edit: live", (branchName) => {
+    await this.controller.recordGroupBoundary(vaultPath, closedContent, nextContent, (branchName) => {
       this.notifyBifurcation(branchName);
     });
   }
@@ -301,26 +304,30 @@ export default class ObsidianAuditPlugin extends Plugin {
 
   private async openAuditModal(): Promise<void> {
     const mdView = this.app.workspace.getActiveViewOfType(MarkdownView);
-    const file = mdView?.file;
-    if (!mdView || !isMarkdownFile(file) || !this.engine || !this.controller) {
+    const activeFile = mdView?.file ?? this.app.workspace.getActiveFile();
+    if (!isMarkdownFile(activeFile) || !this.engine || !this.controller) {
       new Notice("Abra uma nota Markdown para inspecionar o histórico de auditoria.");
       return;
     }
 
-    await this.flushActiveEditor("edit: open-modal");
+    try {
+      await this.flushActiveEditor("edit: open-modal");
+    } catch (err) {
+      console.error("Audit flush before modal failed:", err);
+    }
 
     const modal = new AuditHistoryModal(
       this.app,
-      file.path,
+      activeFile.path,
       this.engine,
       this.controller,
       async (_branchName, _commitSha, content) => {
-        const cmView = this.getCmView(mdView);
-        await this.controller!.withSuppressed(file.path, async () => {
+        const cmView = mdView && mdView.file?.path === activeFile.path ? this.getCmView(mdView) : null;
+        await this.controller!.withSuppressed(activeFile.path, async () => {
           if (cmView) {
             replaceEditorContent(cmView, content);
           } else {
-            await this.app.vault.modify(file, content);
+            await this.app.vault.modify(activeFile, content);
           }
         });
       }
