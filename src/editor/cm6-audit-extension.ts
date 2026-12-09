@@ -1,4 +1,4 @@
-import { undoDepth } from "@codemirror/commands";
+import { redoDepth, undoDepth } from "@codemirror/commands";
 import { type Extension, Transaction } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { editorInfoField } from "obsidian";
@@ -33,8 +33,17 @@ export function createAuditEditorExtension(hooks: AuditEditorHooks): Extension[]
         : hooks.getActiveMarkdownPath();
     if (!path || hooks.isSuppressed(path)) return;
 
-    const isUndo = update.transactions.some((tr) => tr.isUserEvent("undo"));
-    const isRedo = update.transactions.some((tr) => tr.isUserEvent("redo"));
+    const prevUndoDepth = undoDepth(update.startState);
+    const nextUndoDepth = undoDepth(update.state);
+    const prevRedoDepth = redoDepth(update.startState);
+    const nextRedoDepth = redoDepth(update.state);
+
+    const isUndo =
+      update.transactions.some((tr) => tr.isUserEvent("undo")) ||
+      (nextUndoDepth < prevUndoDepth && nextRedoDepth > prevRedoDepth);
+    const isRedo =
+      update.transactions.some((tr) => tr.isUserEvent("redo")) ||
+      (nextRedoDepth < prevRedoDepth && nextUndoDepth > prevUndoDepth);
     const nextContent = update.state.doc.toString();
 
     if (isUndo) {
@@ -47,10 +56,7 @@ export function createAuditEditorExtension(hooks: AuditEditorHooks): Extension[]
       return;
     }
 
-    const prevDepth = undoDepth(update.startState);
-    const nextDepth = undoDepth(update.state);
-
-    if (nextDepth > prevDepth) {
+    if (nextUndoDepth > prevUndoDepth) {
       // O CodeMirror fechou o grupo anterior de Ctrl+Z e iniciou um novo
       hooks.onGroupBoundary(path, update.startState.doc.toString(), nextContent);
     } else {

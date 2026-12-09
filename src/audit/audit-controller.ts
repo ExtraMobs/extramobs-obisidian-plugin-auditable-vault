@@ -16,6 +16,7 @@ export interface NavigationResult {
 }
 
 interface PendingDraft {
+  seq: number;
   content: string;
   message: string;
   onBifurcation?: (branchName: string) => void;
@@ -29,6 +30,7 @@ export class AuditController {
   private readonly pendingDrafts = new Map<string, PendingDraft>();
   private readonly draftDraining = new Set<string>();
   private readonly idleWaiters: Array<() => void> = [];
+  private draftSeq = 0;
   private queue: Promise<unknown> = Promise.resolve();
 
   constructor(
@@ -74,7 +76,12 @@ export class AuditController {
     message = "edit: live",
     onBifurcation?: (branchName: string) => void
   ): void {
-    this.pendingDrafts.set(vaultPath, { content, message, onBifurcation });
+    this.pendingDrafts.set(vaultPath, {
+      seq: ++this.draftSeq,
+      content,
+      message,
+      onBifurcation,
+    });
     if (this.draftDraining.has(vaultPath)) return;
 
     this.draftDraining.add(vaultPath);
@@ -91,13 +98,22 @@ export class AuditController {
     message = "edit: group-closed",
     onBifurcation?: (branchName: string) => void
   ): Promise<void> {
-    return this.enqueue(async () => {
-      const pending = this.pendingDrafts.get(vaultPath);
+    const cutoffSeq = ++this.draftSeq;
+    const pending = this.pendingDrafts.get(vaultPath);
+    const stalePending = pending && pending.seq < cutoffSeq ? pending : undefined;
+    if (stalePending) {
       this.pendingDrafts.delete(vaultPath);
+    }
 
-      const content = finalContent ?? pending?.content;
-      const msg = finalContent !== undefined ? message : (pending?.message ?? message);
-      const notify = onBifurcation ?? pending?.onBifurcation;
+    return this.enqueue(async () => {
+      const queuedPending = this.pendingDrafts.get(vaultPath);
+      const pendingToUse =
+        queuedPending && queuedPending.seq < cutoffSeq ? queuedPending : stalePending;
+      this.clearStalePendingDraft(vaultPath, cutoffSeq);
+
+      const content = finalContent ?? pendingToUse?.content;
+      const msg = finalContent !== undefined ? message : (pendingToUse?.message ?? message);
+      const notify = onBifurcation ?? pendingToUse?.onBifurcation;
 
       if (content !== undefined) {
         const res = await this.commitOrAmendInternal(vaultPath, content, msg);
@@ -120,9 +136,11 @@ export class AuditController {
     nextContent: string,
     onBifurcation?: (branchName: string) => void
   ): Promise<void> {
+    const boundarySeq = ++this.draftSeq;
+    this.clearStalePendingDraft(vaultPath, boundarySeq);
+
     return this.enqueue(async () => {
-      const pending = this.pendingDrafts.get(vaultPath);
-      this.pendingDrafts.delete(vaultPath);
+      this.clearStalePendingDraft(vaultPath, boundarySeq);
 
       const sealedRes = await this.commitOrAmendInternal(vaultPath, closedContent, "edit: undo-group");
       if (sealedRes?.bifurcated) {
@@ -130,10 +148,18 @@ export class AuditController {
       }
       this.openGroups.delete(vaultPath);
 
-      const liveContent = pending?.content ?? nextContent;
+      const newerPending = this.pendingDrafts.get(vaultPath);
+      const hasNewerPending = Boolean(newerPending && newerPending.seq > boundarySeq);
+      if (hasNewerPending) {
+        this.pendingDrafts.delete(vaultPath);
+      }
+
+      const liveContent = hasNewerPending ? newerPending!.content : nextContent;
       const liveRes = await this.commitOrAmendInternal(vaultPath, liveContent, "edit: live");
       if (liveRes?.bifurcated) {
-        onBifurcation?.(liveRes.branchName);
+        (hasNewerPending ? newerPending!.onBifurcation ?? onBifurcation : onBifurcation)?.(
+          liveRes.branchName
+        );
       }
     });
   }
@@ -143,8 +169,11 @@ export class AuditController {
     content: string,
     message: string
   ): Promise<{ branchName: string; commitSha: string; bifurcated: boolean } | null> {
+    const cutoffSeq = ++this.draftSeq;
+    this.clearStalePendingDraft(vaultPath, cutoffSeq);
+
     return this.enqueue(async () => {
-      this.pendingDrafts.delete(vaultPath);
+      this.clearStalePendingDraft(vaultPath, cutoffSeq);
       const res = await this.commitOrAmendInternal(vaultPath, content, message);
       this.openGroups.delete(vaultPath);
       return res;
@@ -152,10 +181,13 @@ export class AuditController {
   }
 
   async undo(vaultPath: string, currentContent: string): Promise<NavigationResult | null> {
+    const cutoffSeq = ++this.draftSeq;
+    this.clearStalePendingDraft(vaultPath, cutoffSeq);
+
     return this.enqueue(async () => {
       await this.ensureFileTrackedInternal(vaultPath, currentContent);
 
-      this.pendingDrafts.delete(vaultPath);
+      this.clearStalePendingDraft(vaultPath, cutoffSeq);
       if (this.lastCommittedContent.get(vaultPath) !== currentContent) {
         await this.commitOrAmendInternal(vaultPath, currentContent, "flush: before undo");
       }
@@ -188,8 +220,11 @@ export class AuditController {
   }
 
   async redo(vaultPath: string): Promise<NavigationResult | null> {
+    const cutoffSeq = ++this.draftSeq;
+    this.clearStalePendingDraft(vaultPath, cutoffSeq);
+
     return this.enqueue(async () => {
-      this.pendingDrafts.delete(vaultPath);
+      this.clearStalePendingDraft(vaultPath, cutoffSeq);
       this.openGroups.delete(vaultPath);
 
       const cursor = this.cursors.get(vaultPath);
@@ -221,10 +256,13 @@ export class AuditController {
    * Sincroniza o ponteiro Git após um Ctrl+Z nativo do CodeMirror 6 sem interferir no cursor do editor.
    */
   async syncAfterNativeUndo(vaultPath: string, beforeContent: string, afterContent: string): Promise<void> {
+    const undoSeq = ++this.draftSeq;
+    this.clearStalePendingDraft(vaultPath, undoSeq);
+
     return this.enqueue(async () => {
       await this.ensureFileTrackedInternal(vaultPath, beforeContent);
 
-      this.pendingDrafts.delete(vaultPath);
+      this.clearStalePendingDraft(vaultPath, undoSeq);
       if (this.lastCommittedContent.get(vaultPath) !== beforeContent) {
         await this.commitOrAmendInternal(vaultPath, beforeContent, "flush: before undo");
       }
@@ -236,7 +274,8 @@ export class AuditController {
         return;
       }
 
-      let probeSha: string | null = await this.engine.getParentCommit(cursor.activeCommitSha);
+      const immediateParent = await this.engine.getParentCommit(cursor.activeCommitSha);
+      let probeSha: string | null = immediateParent;
       let matchedSha: string | null = null;
       for (let step = 0; step < 20 && probeSha; step++) {
         const probeContent = await this.engine.readFileAtCommit(vaultPath, probeSha);
@@ -247,13 +286,14 @@ export class AuditController {
         probeSha = await this.engine.getParentCommit(probeSha);
       }
 
-      if (matchedSha) {
+      const targetSha = matchedSha ?? immediateParent;
+      if (targetSha) {
         this.cursors.set(vaultPath, {
           activeBranch: cursor.activeBranch,
-          activeCommitSha: matchedSha,
+          activeCommitSha: targetSha,
         });
         this.lastCommittedContent.set(vaultPath, afterContent);
-        await this.engine.setEditPointer(vaultPath, cursor.activeBranch, matchedSha);
+        await this.engine.setEditPointer(vaultPath, cursor.activeBranch, targetSha);
         await this.flushPersistedState();
       } else {
         this.lastCommittedContent.set(vaultPath, afterContent);
@@ -265,8 +305,11 @@ export class AuditController {
    * Sincroniza o ponteiro Git após um Ctrl+Y / Ctrl+Shift+Z nativo do CodeMirror 6.
    */
   async syncAfterNativeRedo(vaultPath: string, afterContent: string): Promise<void> {
+    const cutoffSeq = ++this.draftSeq;
+    this.clearStalePendingDraft(vaultPath, cutoffSeq);
+
     return this.enqueue(async () => {
-      this.pendingDrafts.delete(vaultPath);
+      this.clearStalePendingDraft(vaultPath, cutoffSeq);
       this.openGroups.delete(vaultPath);
 
       const cursor = this.cursors.get(vaultPath);
@@ -308,8 +351,11 @@ export class AuditController {
     branchName: string,
     commitSha: string
   ): Promise<NavigationResult | null> {
+    const cutoffSeq = ++this.draftSeq;
+    this.clearStalePendingDraft(vaultPath, cutoffSeq);
+
     return this.enqueue(async () => {
-      this.pendingDrafts.delete(vaultPath);
+      this.clearStalePendingDraft(vaultPath, cutoffSeq);
       this.openGroups.delete(vaultPath);
 
       const content = await this.engine.readFileAtCommit(vaultPath, commitSha);
@@ -332,8 +378,11 @@ export class AuditController {
   }
 
   async handleRename(oldPath: string, newPath: string, content: string): Promise<void> {
+    const cutoffSeq = ++this.draftSeq;
+    this.clearStalePendingDraft(oldPath, cutoffSeq);
+
     return this.enqueue(async () => {
-      this.pendingDrafts.delete(oldPath);
+      this.clearStalePendingDraft(oldPath, cutoffSeq);
       this.openGroups.delete(oldPath);
 
       const res = await this.engine.renameFile(oldPath, newPath, content);
@@ -350,8 +399,11 @@ export class AuditController {
   }
 
   async handleDelete(vaultPath: string): Promise<void> {
+    const cutoffSeq = ++this.draftSeq;
+    this.clearStalePendingDraft(vaultPath, cutoffSeq);
+
     return this.enqueue(async () => {
-      this.pendingDrafts.delete(vaultPath);
+      this.clearStalePendingDraft(vaultPath, cutoffSeq);
       this.openGroups.delete(vaultPath);
 
       await this.engine.deleteFile(vaultPath);
@@ -389,6 +441,13 @@ export class AuditController {
       cursors[path] = { ...cursor };
     }
     return { cursors };
+  }
+
+  private clearStalePendingDraft(vaultPath: string, cutoffSeq: number): void {
+    const pending = this.pendingDrafts.get(vaultPath);
+    if (pending && pending.seq < cutoffSeq) {
+      this.pendingDrafts.delete(vaultPath);
+    }
   }
 
   private enqueue<T>(fn: () => Promise<T> | T): Promise<T> {
