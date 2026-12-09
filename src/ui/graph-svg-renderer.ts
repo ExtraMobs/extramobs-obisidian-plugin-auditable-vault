@@ -47,26 +47,28 @@ export function renderCommitGraphSvg(
     svg.appendChild(path);
   }
 
-  // Desenha nós sobre as arestas
+  // Desenha anéis e nós sobre as arestas
   for (const node of layout.nodes) {
     const cx = PAD_X + node.lane * LANE_WIDTH;
     const cy = node.row * GRAPH_ROW_HEIGHT + GRAPH_ROW_HEIGHT / 2;
     const isSelected = node.commit.sha === options.selectedCommitSha;
     const isCurrent = node.commit.sha === options.activeCommitSha;
 
-    if (isCurrent || isSelected) {
-      const ring = document.createElementNS(SVG_NS, "circle");
-      ring.setAttribute("cx", String(cx));
-      ring.setAttribute("cy", String(cy));
-      ring.setAttribute("r", isSelected ? "8" : "7");
-      ring.setAttribute("fill", "none");
-      ring.setAttribute("stroke", node.color);
-      ring.setAttribute("stroke-width", "1.5");
-      ring.setAttribute("opacity", isSelected ? "0.95" : "0.6");
-      svg.appendChild(ring);
-    }
+    const ring = document.createElementNS(SVG_NS, "circle");
+    ring.setAttribute("data-role", "ring");
+    ring.setAttribute("data-sha", node.commit.sha);
+    ring.setAttribute("cx", String(cx));
+    ring.setAttribute("cy", String(cy));
+    ring.setAttribute("r", isSelected ? "8" : "7");
+    ring.setAttribute("fill", "none");
+    ring.setAttribute("stroke", node.color);
+    ring.setAttribute("stroke-width", "1.5");
+    ring.setAttribute("opacity", isSelected ? "0.95" : isCurrent ? "0.6" : "0");
+    svg.appendChild(ring);
 
     const circle = document.createElementNS(SVG_NS, "circle");
+    circle.setAttribute("data-role", "node");
+    circle.setAttribute("data-sha", node.commit.sha);
     circle.setAttribute("cx", String(cx));
     circle.setAttribute("cy", String(cy));
     circle.setAttribute("r", isSelected ? "5" : "4.2");
@@ -79,4 +81,27 @@ export function renderCommitGraphSvg(
   }
 
   return svg;
+}
+
+/**
+ * Atualiza apenas os anéis e raios dos nós no SVG existente ao trocar o commit selecionado,
+ * evitando reconstruir todo o DOM e o SVG.
+ */
+export function updateGraphSvgSelection(
+  svg: SVGSVGElement,
+  selectedCommitSha: string | null,
+  activeCommitSha: string | null
+): void {
+  svg.querySelectorAll<SVGCircleElement>('circle[data-role="ring"]').forEach((ring) => {
+    const sha = ring.getAttribute("data-sha");
+    const isSelected = sha === selectedCommitSha;
+    const isCurrent = sha === activeCommitSha;
+    ring.setAttribute("r", isSelected ? "8" : "7");
+    ring.setAttribute("opacity", isSelected ? "0.95" : isCurrent ? "0.6" : "0");
+  });
+
+  svg.querySelectorAll<SVGCircleElement>('circle[data-role="node"]').forEach((node) => {
+    const isSelected = node.getAttribute("data-sha") === selectedCommitSha;
+    node.setAttribute("r", isSelected ? "5" : "4.2");
+  });
 }

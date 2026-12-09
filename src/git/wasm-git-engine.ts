@@ -75,6 +75,8 @@ export class WasmGitEngine implements IGitAuditEngine {
       if (!existsSync(join(this.repoDir, ".git"))) {
         this.runtime.exec(["init", "."]);
         await this.runtime.flushToDiskIfNeeded();
+      } else {
+        await this.pruneUnreachableInternal();
       }
 
       this.initialized = true;
@@ -84,7 +86,9 @@ export class WasmGitEngine implements IGitAuditEngine {
   async dispose(): Promise<void> {
     return this.queue.enqueue(async () => {
       if (this.initialized) {
+        await this.pruneUnreachableInternal();
         await this.runtime.flushToDiskIfNeeded();
+        this.refs.commitDiskDeletions();
       }
       this.runtime.dispose();
       this.initialized = false;
@@ -97,6 +101,10 @@ export class WasmGitEngine implements IGitAuditEngine {
     });
   }
 
+  async pruneUnreachableObjects(): Promise<number> {
+    return this.queue.enqueue(() => this.pruneUnreachableInternal());
+  }
+
   async commitFile(
     vaultPath: string,
     content: string,
@@ -104,38 +112,42 @@ export class WasmGitEngine implements IGitAuditEngine {
     fromCommitSha?: string | null
   ): Promise<CommitResult> {
     return this.queue.enqueue(() =>
-      this.runtime.runWithRecycleRetry(async () => {
-        const normalizedPath = normalizeVaultPath(vaultPath);
-        const branches = this.refs.listBranches(vaultPath);
+      this.runtime.runWithRecycleRetry(
+        async () => {
+          const normalizedPath = normalizeVaultPath(vaultPath);
+          const branches = this.refs.listBranches(vaultPath);
 
-        let branchName: string;
-        let bifurcated = false;
+          let branchName: string;
+          let bifurcated = false;
 
-        if (branches.length === 0) {
-          branchName = formatBranchName(vaultPath, 1);
-          this.refs.setOrphanHead(branchName);
-        } else if (fromCommitSha) {
-          const matchingTip = branches.find((b) => b.tipSha === fromCommitSha);
-          if (matchingTip) {
-            branchName = matchingTip.name;
-            this.refs.pointHeadToBranch(branchName);
+          if (branches.length === 0) {
+            branchName = formatBranchName(vaultPath, 1);
+            this.refs.setOrphanHead(branchName);
+          } else if (fromCommitSha) {
+            const matchingTip = branches.find((b) => b.tipSha === fromCommitSha);
+            if (matchingTip) {
+              branchName = matchingTip.name;
+              this.refs.pointHeadToBranch(branchName);
+            } else {
+              const nextSeq = Math.max(...branches.map((b) => b.sequence)) + 1;
+              branchName = formatBranchName(vaultPath, nextSeq);
+              this.refs.createBranchAt(branchName, fromCommitSha);
+              this.refs.pointHeadToBranch(branchName);
+              bifurcated = true;
+            }
           } else {
-            const nextSeq = Math.max(...branches.map((b) => b.sequence)) + 1;
-            branchName = formatBranchName(vaultPath, nextSeq);
-            this.refs.createBranchAt(branchName, fromCommitSha);
+            const latest = branches[branches.length - 1];
+            branchName = latest.name;
             this.refs.pointHeadToBranch(branchName);
-            bifurcated = true;
           }
-        } else {
-          const latest = branches[branches.length - 1];
-          branchName = latest.name;
-          this.refs.pointHeadToBranch(branchName);
-        }
 
-        const commitSha = this.stageAndCommit(normalizedPath, content, message, branchName);
-        await this.runtime.flushToDiskIfNeeded();
-        return { branchName, commitSha, bifurcated };
-      })
+          const commitSha = this.stageAndCommit(normalizedPath, content, message, branchName);
+          await this.runtime.flushToDiskIfNeeded();
+          this.refs.commitDiskDeletions();
+          return { branchName, commitSha, bifurcated };
+        },
+        () => this.refs.discardPendingDiskDeletions()
+      )
     );
   }
 
@@ -146,23 +158,27 @@ export class WasmGitEngine implements IGitAuditEngine {
     message: string
   ): Promise<BranchCommitResult> {
     return this.queue.enqueue(() =>
-      this.runtime.runWithRecycleRetry(async () => {
-        const normalizedPath = normalizeVaultPath(vaultPath);
-        const currentTip = this.refs.resolveBranchTip(branchName);
-        const parentSha = this.objects.getParentCommit(currentTip);
+      this.runtime.runWithRecycleRetry(
+        async () => {
+          const normalizedPath = normalizeVaultPath(vaultPath);
+          const currentTip = this.refs.resolveBranchTip(branchName);
+          const parentSha = this.objects.getParentCommit(currentTip);
 
-        if (parentSha) {
-          this.refs.createBranchAt(branchName, parentSha);
-          this.refs.pointHeadToBranch(branchName);
-        } else {
-          this.refs.deleteBranchRef(branchName);
-          this.refs.setOrphanHead(branchName);
-        }
+          if (parentSha) {
+            this.refs.createBranchAt(branchName, parentSha);
+            this.refs.pointHeadToBranch(branchName);
+          } else {
+            this.refs.deleteBranchRef(branchName);
+            this.refs.setOrphanHead(branchName);
+          }
 
-        const commitSha = this.stageAndCommit(normalizedPath, content, message, branchName);
-        await this.runtime.flushToDiskIfNeeded();
-        return { branchName, commitSha };
-      })
+          const commitSha = this.stageAndCommit(normalizedPath, content, message, branchName);
+          await this.runtime.flushToDiskIfNeeded();
+          this.refs.commitDiskDeletions();
+          return { branchName, commitSha };
+        },
+        () => this.refs.discardPendingDiskDeletions()
+      )
     );
   }
 
@@ -172,68 +188,76 @@ export class WasmGitEngine implements IGitAuditEngine {
     content: string
   ): Promise<BranchCommitResult> {
     return this.queue.enqueue(() =>
-      this.runtime.runWithRecycleRetry(async () => {
-        const oldBranches = this.refs.listBranches(oldVaultPath);
-        const newBranches = this.refs.listBranches(newVaultPath);
-        const nextSeq =
-          newBranches.length === 0 ? 1 : Math.max(...newBranches.map((b) => b.sequence)) + 1;
-        const branchName = formatBranchName(newVaultPath, nextSeq);
+      this.runtime.runWithRecycleRetry(
+        async () => {
+          const oldBranches = this.refs.listBranches(oldVaultPath);
+          const newBranches = this.refs.listBranches(newVaultPath);
+          const nextSeq =
+            newBranches.length === 0 ? 1 : Math.max(...newBranches.map((b) => b.sequence)) + 1;
+          const branchName = formatBranchName(newVaultPath, nextSeq);
 
-        if (oldBranches.length > 0) {
-          const parentSha = oldBranches[oldBranches.length - 1].tipSha;
-          this.refs.createBranchAt(branchName, parentSha);
-          this.refs.pointHeadToBranch(branchName);
-        } else {
-          this.refs.setOrphanHead(branchName);
-        }
+          if (oldBranches.length > 0) {
+            const parentSha = oldBranches[oldBranches.length - 1].tipSha;
+            this.refs.createBranchAt(branchName, parentSha);
+            this.refs.pointHeadToBranch(branchName);
+          } else {
+            this.refs.setOrphanHead(branchName);
+          }
 
-        const normalizedNew = normalizeVaultPath(newVaultPath);
-        const commitSha = this.stageAndCommit(
-          normalizedNew,
-          content,
-          `rename: ${oldVaultPath} -> ${newVaultPath}`,
-          branchName
-        );
+          const normalizedNew = normalizeVaultPath(newVaultPath);
+          const commitSha = this.stageAndCommit(
+            normalizedNew,
+            content,
+            `rename: ${oldVaultPath} -> ${newVaultPath}`,
+            branchName
+          );
 
-        this.refs.clearEditPointer(oldVaultPath);
-        this.refs.setEditPointer(newVaultPath, branchName, commitSha);
-        await this.runtime.flushToDiskIfNeeded();
-        return { branchName, commitSha };
-      })
+          this.refs.clearEditPointer(oldVaultPath);
+          this.refs.setEditPointer(newVaultPath, branchName, commitSha);
+          await this.runtime.flushToDiskIfNeeded();
+          this.refs.commitDiskDeletions();
+          return { branchName, commitSha };
+        },
+        () => this.refs.discardPendingDiskDeletions()
+      )
     );
   }
 
   async deleteFile(vaultPath: string): Promise<BranchCommitResult | null> {
     return this.queue.enqueue(() =>
-      this.runtime.runWithRecycleRetry(async () => {
-        const branches = this.refs.listBranches(vaultPath);
-        if (branches.length === 0) return null;
+      this.runtime.runWithRecycleRetry(
+        async () => {
+          const branches = this.refs.listBranches(vaultPath);
+          if (branches.length === 0) return null;
 
-        const latest = branches[branches.length - 1];
-        this.refs.pointHeadToBranch(latest.name);
+          const latest = branches[branches.length - 1];
+          this.refs.pointHeadToBranch(latest.name);
 
-        const normalizedPath = normalizeVaultPath(vaultPath);
-        const commitSha = this.stageAndCommit(
-          ".deleted",
-          `deleted: ${normalizedPath}\n`,
-          `delete: ${normalizedPath}`,
-          latest.name
-        );
+          const normalizedPath = normalizeVaultPath(vaultPath);
+          const commitSha = this.stageAndCommit(
+            ".deleted",
+            `deleted: ${normalizedPath}\n`,
+            `delete: ${normalizedPath}`,
+            latest.name
+          );
 
-        const ts = formatDeleteTimestamp();
-        for (const branch of branches) {
-          const tipSha = branch.name === latest.name ? commitSha : branch.tipSha;
-          const archivedName = formatArchivedBranchName(branch.name, ts);
-          this.refs.createBranchAt(archivedName, tipSha);
-          this.refs.deleteBranchRef(branch.name);
-        }
+          const ts = formatDeleteTimestamp();
+          for (const branch of branches) {
+            const tipSha = branch.name === latest.name ? commitSha : branch.tipSha;
+            const archivedName = formatArchivedBranchName(branch.name, ts);
+            this.refs.createBranchAt(archivedName, tipSha);
+            this.refs.deleteBranchRef(branch.name);
+          }
 
-        const archivedLatestName = formatArchivedBranchName(latest.name, ts);
-        this.refs.pointHeadToBranch(archivedLatestName);
-        this.refs.clearEditPointer(vaultPath);
-        await this.runtime.flushToDiskIfNeeded();
-        return { branchName: archivedLatestName, commitSha };
-      })
+          const archivedLatestName = formatArchivedBranchName(latest.name, ts);
+          this.refs.pointHeadToBranch(archivedLatestName);
+          this.refs.clearEditPointer(vaultPath);
+          await this.runtime.flushToDiskIfNeeded();
+          this.refs.commitDiskDeletions();
+          return { branchName: archivedLatestName, commitSha };
+        },
+        () => this.refs.discardPendingDiskDeletions()
+      )
     );
   }
 
@@ -268,6 +292,7 @@ export class WasmGitEngine implements IGitAuditEngine {
       if (this.runtime.isMemfsSync) {
         await this.diskSync.flushRefToDiskAsync(formatEditBranchName(branchName), commitSha);
       }
+      this.refs.commitDiskDeletions();
     });
   }
 
@@ -283,10 +308,12 @@ export class WasmGitEngine implements IGitAuditEngine {
     });
   }
 
-  async clearEditPointer(vaultPath: string): Promise<void> {
-    return this.queue.enqueue(async () => {
-      this.refs.clearEditPointer(vaultPath);
-      await this.runtime.flushToDiskIfNeeded();
+  private async pruneUnreachableInternal(): Promise<number> {
+    const rootShas = this.refs.readAllHeadRefShas();
+    return this.objects.pruneUnreachableObjects(rootShas, async (vfsObjPath) => {
+      if (this.runtime.isMemfsSync) {
+        await this.diskSync.removeDiskObjectAsync(vfsObjPath);
+      }
     });
   }
 

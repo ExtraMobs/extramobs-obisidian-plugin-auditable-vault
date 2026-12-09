@@ -14,10 +14,15 @@ export interface WasmRuntimeOptions {
 
 const MAX_CALLS_BEFORE_RECYCLE = 60;
 
+function sanitizeGitConfigValue(value: string, fallback: string): string {
+  const cleaned = value.replace(/[\r\n]+/g, " ").trim();
+  return cleaned.length > 0 ? cleaned : fallback;
+}
+
 /**
  * Gerencia o ciclo de vida da instância WebAssembly do `wasm-git`,
  * incluindo boot com `instantiateWasm`, detecção NODEFS/MEMFS,
- * configuração de autor e reciclagem periódica para evitar vazamento de stack.
+ * configuração de autor e reciclagem periódica em RAM para evitar vazamento de stack.
  */
 export class WasmGitRuntime {
   private lg: WasmGitModule | null = null;
@@ -31,16 +36,12 @@ export class WasmGitRuntime {
     private readonly options: WasmRuntimeOptions,
     private readonly diskSync: MemfsDiskSync
   ) {
-    this.authorName = options.authorName;
-    this.authorEmail = options.authorEmail;
+    this.authorName = sanitizeGitConfigValue(options.authorName, "Obsidian Audit");
+    this.authorEmail = sanitizeGitConfigValue(options.authorEmail, "audit@obsidian.local");
   }
 
   get isMemfsSync(): boolean {
     return this.memfsSyncMode;
-  }
-
-  get isLoaded(): boolean {
-    return this.lg !== null;
   }
 
   async init(): Promise<void> {
@@ -50,13 +51,19 @@ export class WasmGitRuntime {
       throw new Error(`Arquivo lg2.wasm não encontrado em: ${wasmPath}`);
     }
     this.wasmBytes = readFileSync(wasmPath);
-    await this.bootInstance();
+    await this.bootInstance(false);
   }
 
-  async bootInstance(): Promise<void> {
+  async bootInstance(reuseMemorySnapshot = false): Promise<void> {
     if (!this.wasmBytes) {
       throw new Error("WasmGitRuntime não inicializado. Chame init() primeiro.");
     }
+
+    const memorySnapshot =
+      reuseMemorySnapshot && this.memfsSyncMode && this.lg
+        ? this.diskSync.snapshotVfsGitDir(this.lg.FS)
+        : null;
+
     const wasmBytes = this.wasmBytes;
 
     // IMPORTANTE: não passar `print` ou `printErr` para que `lg2.js` anexe `callWithOutput`.
@@ -89,14 +96,18 @@ export class WasmGitRuntime {
     FS.chdir(this.options.repoMount);
     this.callMainCount = 0;
 
-    if (this.memfsSyncMode && existsSync(join(this.options.repoDir, ".git"))) {
-      this.diskSync.hydrateFromDisk(FS);
+    if (this.memfsSyncMode) {
+      if (memorySnapshot) {
+        this.diskSync.restoreSnapshotToVfs(FS, memorySnapshot);
+      } else if (existsSync(join(this.options.repoDir, ".git"))) {
+        await this.diskSync.hydrateFromDiskAsync(FS);
+      }
     }
   }
 
   updateAuthor(authorName: string, authorEmail: string): void {
-    this.authorName = authorName;
-    this.authorEmail = authorEmail;
+    this.authorName = sanitizeGitConfigValue(authorName, "Obsidian Audit");
+    this.authorEmail = sanitizeGitConfigValue(authorEmail, "audit@obsidian.local");
     if (this.lg) {
       this.writeGitConfig(this.lg.FS);
     }
@@ -116,19 +127,23 @@ export class WasmGitRuntime {
     return lg.callWithOutput(args);
   }
 
-  async runWithRecycleRetry<T>(op: () => Promise<T> | T): Promise<T> {
+  async runWithRecycleRetry<T>(
+    op: () => Promise<T> | T,
+    onBeforeRetry?: () => void
+  ): Promise<T> {
     if (this.callMainCount >= MAX_CALLS_BEFORE_RECYCLE) {
       if (this.memfsSyncMode && this.lg) {
         await this.diskSync.flushGitDirToDiskAsync(this.lg.FS);
       }
-      await this.bootInstance();
+      await this.bootInstance(true);
     }
 
     try {
       return await op();
     } catch (err) {
       if (err instanceof WebAssembly.RuntimeError) {
-        await this.bootInstance();
+        onBeforeRetry?.();
+        await this.bootInstance(false);
         return await op();
       }
       throw err;

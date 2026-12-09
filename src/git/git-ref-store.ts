@@ -16,9 +16,11 @@ export interface EditBranchEntry {
 
 /**
  * Gerencia refs Git (`HEAD`, `refs/heads/<path>/<seq>` e `refs/heads/edit_<path>/<seq>`)
- * com leitura direta O(branches da nota) sobre o diretório de refs da nota.
+ * com leitura direta O(branches da nota) e exclusão atômica em disco após o commit.
  */
 export class GitRefStore {
+  private readonly pendingDiskDeletions = new Set<string>();
+
   constructor(
     private readonly runtime: WasmGitRuntime,
     private readonly diskSync: MemfsDiskSync,
@@ -72,6 +74,45 @@ export class GitRefStore {
     return result.sort((a, b) => a.seq - b.seq);
   }
 
+  /**
+   * Varre todas as refs em `.git/refs/heads/` para coleta de lixo segura
+   * (preservando branches ativas, `edit_*` e `deleted-*`).
+   */
+  readAllHeadRefShas(): string[] {
+    const FS = this.runtime.requireModule().FS;
+    const headsDir = `${this.repoMount}/.git/refs/heads`;
+    const shas = new Set<string>();
+
+    const walk = (vfsDir: string) => {
+      let entries: string[] = [];
+      try {
+        entries = FS.readdir(vfsDir);
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        if (entry === "." || entry === "..") continue;
+        const vfsPath = `${vfsDir}/${entry}`;
+        try {
+          const st = FS.stat(vfsPath);
+          if (FS.isDir(st.mode)) {
+            walk(vfsPath);
+          } else {
+            const sha = FS.readFile(vfsPath, { encoding: "utf8" }).trim();
+            if (/^[0-9a-f]{40}$/i.test(sha)) {
+              shas.add(sha);
+            }
+          }
+        } catch {
+          // ignore unreadable ref
+        }
+      }
+    };
+
+    walk(headsDir);
+    return Array.from(shas);
+  }
+
   clearIndex(): void {
     const FS = this.runtime.requireModule().FS;
     try {
@@ -92,6 +133,7 @@ export class GitRefStore {
   }
 
   createBranchAt(branchName: string, commitSha: string): void {
+    this.pendingDiskDeletions.delete(branchName);
     const FS = this.runtime.requireModule().FS;
     const refPath = `${this.repoMount}/.git/refs/heads/${branchName}`;
     const dir = refPath.slice(0, refPath.lastIndexOf("/"));
@@ -109,8 +151,23 @@ export class GitRefStore {
     }
 
     if (this.runtime.isMemfsSync) {
+      this.pendingDiskDeletions.add(branchName);
+    }
+  }
+
+  commitDiskDeletions(): void {
+    if (!this.runtime.isMemfsSync || this.pendingDiskDeletions.size === 0) {
+      this.pendingDiskDeletions.clear();
+      return;
+    }
+    for (const branchName of this.pendingDiskDeletions) {
       this.diskSync.removeDiskRef(branchName);
     }
+    this.pendingDiskDeletions.clear();
+  }
+
+  discardPendingDiskDeletions(): void {
+    this.pendingDiskDeletions.clear();
   }
 
   setEditPointer(vaultPath: string, branchName: string, commitSha: string): void {

@@ -36,29 +36,10 @@ export interface EditPointer {
   activeCommitSha: string;
 }
 
-export interface IGitLifecycle {
+export interface IGitAuditEngine {
   init(): Promise<void>;
   dispose(): Promise<void>;
-}
 
-export interface IGitHistoryReader {
-  /** Lista todas as branches associadas a um caminho do vault. */
-  listBranches(vaultPath: string): Promise<AuditBranch[]>;
-
-  /** Lista o histórico de commits de uma branch (do mais recente ao mais antigo). */
-  getLog(branchName: string, limit?: number): Promise<AuditCommit[]>;
-
-  /** Retorna o conteúdo do arquivo em um commit específico. */
-  readFileAtCommit(vaultPath: string, commitSha: string): Promise<string | null>;
-
-  /** Retorna o SHA do commit pai (ou null se for o commit raiz). */
-  getParentCommit(commitSha: string): Promise<string | null>;
-
-  /** Retorna o SHA do commit filho na branch especificada (para Ctrl+Y / Redo). */
-  getChildCommit(branchName: string, commitSha: string): Promise<string | null>;
-}
-
-export interface IGitAuditWriter {
   /** Registra um novo snapshot do arquivo na branch ativa ou cria uma nova bifurcação se estiver em um commit histórico. */
   commitFile(
     vaultPath: string,
@@ -83,21 +64,27 @@ export interface IGitAuditWriter {
 
   /** Atualiza o nome e o e-mail do autor usados nos próximos commits. */
   updateAuthor?(authorName: string, authorEmail: string): Promise<void>;
-}
 
-export interface IEditPointerStore {
+  /** Lista todas as branches associadas a um caminho do vault. */
+  listBranches(vaultPath: string): Promise<AuditBranch[]>;
+
+  /** Lista o histórico de commits de uma branch (do mais recente ao mais antigo). */
+  getLog(branchName: string, limit?: number): Promise<AuditCommit[]>;
+
+  /** Retorna o conteúdo do arquivo em um commit específico. */
+  readFileAtCommit(vaultPath: string, commitSha: string): Promise<string | null>;
+
+  /** Retorna o SHA do commit pai (ou null se for o commit raiz). */
+  getParentCommit(commitSha: string): Promise<string | null>;
+
+  /** Retorna o SHA do commit filho na branch especificada (para Ctrl+Y / Redo). */
+  getChildCommit(branchName: string, commitSha: string): Promise<string | null>;
+
   /** Atualiza a branch de ponteiro de edição `edit_<branchName>` para o commit ativo. */
   setEditPointer(vaultPath: string, branchName: string, commitSha: string): Promise<void>;
 
   /** Recupera o ponteiro de edição ativo a partir da branch `edit_<branchName>` no Git. */
   getEditPointer(vaultPath: string): Promise<EditPointer | null>;
-
-  /** Remove a branch de ponteiro de edição associada ao caminho. */
-  clearEditPointer(vaultPath: string): Promise<void>;
 }
 
-export interface IGitAuditEngine
-  extends IGitLifecycle,
-    IGitHistoryReader,
-    IGitAuditWriter,
-    IEditPointerStore {}
+export type GitHistoryReader = Pick<IGitAuditEngine, "getLog" | "readFileAtCommit">;

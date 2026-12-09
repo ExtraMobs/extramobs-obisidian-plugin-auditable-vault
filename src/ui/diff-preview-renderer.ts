@@ -1,4 +1,4 @@
-import type { IGitHistoryReader } from "../git/types";
+import type { GitHistoryReader } from "../git/types";
 import type { GraphNode } from "./commit-graph";
 import { computeDiffStats, computeLineDiff, type InlineSegment } from "./text-diff";
 
@@ -6,7 +6,7 @@ export type PreviewViewMode = "diff" | "full";
 
 export interface CommitPreviewOptions {
   vaultPath: string;
-  reader: IGitHistoryReader;
+  reader: GitHistoryReader;
   selectedNode: GraphNode | null;
   getViewMode: () => PreviewViewMode;
   setViewMode: (mode: PreviewViewMode) => void;

@@ -14,8 +14,6 @@ export type DiffRow =
       type: "modified";
       oldLine: number;
       newLine: number;
-      oldSegments: InlineSegment[];
-      newSegments: InlineSegment[];
       unifiedSegments: InlineSegment[];
     };
 
@@ -212,35 +210,25 @@ export function computeInlineDiff(
   oldLine: string,
   newLine: string
 ): {
-  oldSegments: InlineSegment[];
-  newSegments: InlineSegment[];
   unifiedSegments: InlineSegment[];
 } {
   const oldTokens = oldLine.split(/(\s+)/).filter((t) => t.length > 0);
   const newTokens = newLine.split(/(\s+)/).filter((t) => t.length > 0);
   const ops = lcsOps(oldTokens, newTokens, (a, b) => a === b);
 
-  const oldSegments: InlineSegment[] = [];
-  const newSegments: InlineSegment[] = [];
   const unifiedSegments: InlineSegment[] = [];
 
   for (const op of ops) {
     if (op.kind === "equal") {
-      oldSegments.push({ text: oldTokens[op.aIdx!], kind: "equal" });
-      newSegments.push({ text: newTokens[op.bIdx!], kind: "equal" });
       unifiedSegments.push({ text: newTokens[op.bIdx!], kind: "equal" });
     } else if (op.kind === "del") {
-      oldSegments.push({ text: oldTokens[op.aIdx!], kind: "del" });
       unifiedSegments.push({ text: oldTokens[op.aIdx!], kind: "del" });
     } else {
-      newSegments.push({ text: newTokens[op.bIdx!], kind: "add" });
       unifiedSegments.push({ text: newTokens[op.bIdx!], kind: "add" });
     }
   }
 
   return {
-    oldSegments: coalesceSegments(oldSegments),
-    newSegments: coalesceSegments(newSegments),
     unifiedSegments: refineUnifiedSegments(unifiedSegments),
   };
 }
@@ -328,8 +316,6 @@ export function computeLineDiff(before: string, after: string): DiffRow[] {
         type: "modified",
         oldLine: rem.oldLine,
         newLine: add.newLine,
-        oldSegments: inline.oldSegments,
-        newSegments: inline.newSegments,
         unifiedSegments: inline.unifiedSegments,
       });
     }

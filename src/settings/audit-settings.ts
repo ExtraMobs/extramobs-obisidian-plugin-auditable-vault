@@ -22,16 +22,16 @@ export const DEFAULT_SETTINGS: AuditPluginSettings = {
  * Normaliza as configurações persistidas, removendo campos legados (ex.: `idleFlushMs`)
  * e aplicando defaults seguros.
  */
+function sanitizeSingleLine(value: unknown, fallback: string): string {
+  if (typeof value !== "string") return fallback;
+  const cleaned = value.replace(/[\r\n]+/g, " ").trim();
+  return cleaned.length > 0 ? cleaned : fallback;
+}
+
 export function sanitizeSettings(raw?: Partial<AuditPluginSettings> | null): AuditPluginSettings {
   return {
-    authorName:
-      typeof raw?.authorName === "string" && raw.authorName.trim().length > 0
-        ? raw.authorName.trim()
-        : DEFAULT_SETTINGS.authorName,
-    authorEmail:
-      typeof raw?.authorEmail === "string" && raw.authorEmail.trim().length > 0
-        ? raw.authorEmail.trim()
-        : DEFAULT_SETTINGS.authorEmail,
+    authorName: sanitizeSingleLine(raw?.authorName, DEFAULT_SETTINGS.authorName),
+    authorEmail: sanitizeSingleLine(raw?.authorEmail, DEFAULT_SETTINGS.authorEmail),
     notifyOnBifurcation:
       typeof raw?.notifyOnBifurcation === "boolean"
         ? raw.notifyOnBifurcation

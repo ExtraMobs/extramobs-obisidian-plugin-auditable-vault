@@ -252,10 +252,10 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
     if (this.lastActiveMdPath) {
       const prevAbstract = this.app.vault.getAbstractFileByPath(this.lastActiveMdPath);
       if (isMarkdownFile(prevAbstract)) {
-        const prevContent = await this.readCurrentNoteContent(prevAbstract);
+        // Passa `undefined` para selar o rascunho em memória na DraftQueue sem sobrescrever com o disco atrasado
         await this.controller.closeEditGroup(
           prevAbstract.path,
-          prevContent,
+          undefined,
           "edit: switch-note",
           (branchName) => this.notifyBifurcation(branchName)
         );

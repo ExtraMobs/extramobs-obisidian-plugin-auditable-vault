@@ -25,23 +25,32 @@ Este documento registra a análise técnica do plugin de auditoria para Obsidian
    - `IGitAuditEngine` foi segregada em `IGitLifecycle`, `IGitHistoryReader`, `IGitAuditWriter` e `IEditPointerStore` (`AuditHistoryModal` e `diff-preview-renderer` dependem apenas de `IGitHistoryReader`).
    - Classes monolíticas foram decompostas em módulos de responsabilidade única (`AsyncSerialQueue`, `MemfsDiskSync`, `WasmGitRuntime`, `GitObjectReader`, `GitRefStore`, `DraftQueue`, `graph-svg-renderer`, `diff-preview-renderer`, `audit-settings`).
 
+6. **Reciclagem em RAM, hidratação assíncrona, deleção atômica e prune de objetos soltos**
+   - `MemfsDiskSync` agora hidrata de forma assíncrona (`hydrateFromDiskAsync`) e faz reciclagem preventiva da instância WASM em memória RAM (`snapshotVfsGitDir` / `restoreSnapshotToVfs`) sem reler o disco sincronamente.
+   - `GitRefStore` adia exclusões de refs no disco (`pendingDiskDeletions`) até o commit concluir com sucesso (`commitDiskDeletions()`).
+   - `GitObjectReader.pruneUnreachableObjects()` remove objetos soltos órfãos gerados por `--amend` no `init()` e `dispose()`, preservando todas as refs em `refs/heads/*` (ativas, `edit_*` e `deleted-*`).
+
+7. **Colisões de nomes, duplo undo, buffer na troca de nota, I/O de `data.json`, `.gitconfig` e modal**
+   - `sanitizePathForRef` anexa hash FNV-1a curto quando há substituição de caracteres (`Nota 1.md` vs `Nota_1.md`).
+   - `handleActiveLeafChange` em `main.ts` sela o rascunho em memória (`undefined`) em vez de sobrescrever com o disco atrasado.
+   - `syncAfterNativeUndo` verifica o commit ativo antes de caminhar nos pais, evitando pular um commit no duplo `Ctrl+Z` após fallback.
+   - `commitOrAmendInternal` omite a reescrita de `data.json` durante `--amend` ao vivo (mantendo `edit_<branch>` sincronizada).
+   - `sanitizeSettings` e `WasmGitRuntime` removem `[\r\n]+` de `authorName`/`authorEmail`.
+   - `AuditHistoryModal` pagina o log (`+200` com botão `"Carregar mais commits"`), atualiza seleção in-place via `updateGraphSvgSelection` sem reconstruir o DOM, e `text-diff.ts` calcula apenas `unifiedSegments`.
+
 ---
 
 ## 2. Pendências e investigações recomendadas antes de novos recursos
 
-1. **Coleta de lixo / compactação de objetos soltos (`.git/objects`)**
-   - **Contexto**: cada `--amend` durante a digitação cria novos objetos blob/tree/commit no `.git/objects` enquanto substitui a ponta da branch. Os objetos intermediários ficam órfãos (inalcançáveis).
-   - **Risco**: em uso intenso por meses, o diretório `.git/objects` pode acumular milhares de arquivos pequenos, aumentando o tempo de hidratação `MEMFS` no startup.
-   - **Investigação**: projetar uma rotina segura de `prune` em JS (sem `git gc` nativo do `wasm-git`) que faça reachability walk a partir de **todas** as refs em `refs/heads/*` (incluindo `deleted-*` e `edit_*`) e remova apenas loose objects inalcançáveis acima de uma idade mínima.
+1. **Coleta de lixo / compactação de objetos soltos (`.git/objects`)** — *Resolvido na versão atual* via `GitObjectReader.pruneUnreachableObjects()` no `init()` e `dispose()`. *(Fica como evolução futura opcional empacotar objetos em packfiles se o vault crescer para dezenas de milhares de commits alcançáveis.)*
 
 2. **Edições externas ao editor CM6 ativo**
    - **Contexto**: atualmente o versionamento observa transações do CodeMirror 6 ativo (`EditorView.updateListener`).
    - **Lacunas**: alterações feitas por sincronização externa (Syncthing, Obsidian Sync, Git externo), plugins que modificam arquivos em background (`vault.modify`) ou edições em modo Reading/Canvas não passam pelo `updateListener` do CM6.
    - **Investigação**: avaliar listener em `vault.on("modify")` com debounce curto e comparação contra `lastCommittedContent` (ignorando alterações durante `withSuppressed` ou enquanto a nota estiver aberta no editor ativo), além de tratamento explícito para renomeação de pastas inteiras.
 
-3. **Paginação / virtualização do grafo para históricos longos**
-   - **Contexto**: `AuditHistoryModal` carrega `limit = 100` commits por branch e renderiza todas as linhas DOM + SVG de uma só vez.
-   - **Investigação**: implementar carregamento incremental ("Carregar mais commits") ou virtualização de linhas no `.audit-graph-pane` para notas com centenas/milhares de commits sem degradar a abertura do modal.
+3. **Virtualização do grafo para históricos com milhares de commits**
+   - **Contexto**: a paginação incremental (`+200` por clique em `"Carregar mais commits"`) já evita truncamento silencioso e `selectCommit` já atualiza o destaque sem reconstruir o DOM. Se uma nota ultrapassar milhares de commits visíveis simultaneamente, avaliar virtualização de linhas no `.audit-graph-pane`.
 
 4. **Fonte única de verdade para ponteiros (`data.json` vs `edit_<branch>`)**
    - **Contexto**: hoje `AuditController` persiste cursors tanto em `refs/heads/edit_<branch>` quanto em `data.json` (`flushPersistedState()`), gerando escrita adicional no disco a cada commit/amend.

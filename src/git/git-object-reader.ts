@@ -11,7 +11,7 @@ interface TreeEntry {
 
 /**
  * Lê objetos Git (commits, trees e blobs) diretamente do `.git/objects` via zlib
- * (com fallback para `cat-file -p`), evitando `callMain` em leituras frequentes.
+ * e executa coleta de lixo segura (prune) de objetos soltos não alcançáveis.
  */
 export class GitObjectReader {
   constructor(
@@ -86,6 +86,100 @@ export class GitObjectReader {
     return commits;
   }
 
+  /**
+   * Remove objetos soltos (`.git/objects/XX/YYYY...`) que não são alcançáveis
+   * a partir de nenhuma ref em `rootShas` (ex.: objetos órfãos de `--amend`).
+   */
+  async pruneUnreachableObjects(
+    rootShas: string[],
+    onDeleteVfsObject?: (vfsPath: string) => Promise<void> | void
+  ): Promise<number> {
+    if (rootShas.length === 0) return 0;
+
+    const FS = this.runtime.requireModule().FS;
+    const reachable = new Set<string>();
+    const commitQueue = [...rootShas];
+    const treeQueue: string[] = [];
+
+    while (commitQueue.length > 0) {
+      const sha = commitQueue.pop()!;
+      if (reachable.has(sha)) continue;
+
+      const obj = this.readLooseObject(sha);
+      if (!obj || obj.type !== "commit") continue;
+      reachable.add(sha);
+
+      const text = obj.body.toString("utf8");
+      const treeMatch = text.match(/^tree\s+([0-9a-f]{40})/m);
+      if (treeMatch && !reachable.has(treeMatch[1])) {
+        treeQueue.push(treeMatch[1]);
+      }
+      for (const match of text.matchAll(/^parent\s+([0-9a-f]{40})/gm)) {
+        if (!reachable.has(match[1])) {
+          commitQueue.push(match[1]);
+        }
+      }
+    }
+
+    while (treeQueue.length > 0) {
+      const treeSha = treeQueue.pop()!;
+      if (reachable.has(treeSha)) continue;
+
+      const obj = this.readLooseObject(treeSha);
+      if (!obj || obj.type !== "tree") continue;
+      reachable.add(treeSha);
+
+      for (const entry of this.parseTreeBuffer(obj.body)) {
+        if (entry.kind === "tree") {
+          if (!reachable.has(entry.sha)) {
+            treeQueue.push(entry.sha);
+          }
+        } else {
+          reachable.add(entry.sha);
+        }
+      }
+    }
+
+    if (reachable.size === 0) return 0;
+
+    const objectsDir = `${this.repoMount}/.git/objects`;
+    let buckets: string[] = [];
+    try {
+      buckets = FS.readdir(objectsDir);
+    } catch {
+      return 0;
+    }
+
+    let pruned = 0;
+    for (const bucket of buckets) {
+      if (!/^[0-9a-f]{2}$/i.test(bucket)) continue;
+      const bucketDir = `${objectsDir}/${bucket}`;
+      let files: string[] = [];
+      try {
+        files = FS.readdir(bucketDir);
+      } catch {
+        continue;
+      }
+
+      for (const file of files) {
+        if (!/^[0-9a-f]{38}$/i.test(file)) continue;
+        const sha = `${bucket}${file}`.toLowerCase();
+        if (reachable.has(sha)) continue;
+
+        const vfsPath = `${bucketDir}/${file}`;
+        try {
+          FS.unlink(vfsPath);
+          await onDeleteVfsObject?.(vfsPath);
+          pruned++;
+        } catch {
+          // ignore locked/missing object
+        }
+      }
+    }
+
+    return pruned;
+  }
+
   private readLooseObject(sha: string): { type: string; body: Buffer } | null {
     const FS = this.runtime.requireModule().FS;
     const objPath = `${this.repoMount}/.git/objects/${sha.slice(0, 2)}/${sha.slice(2)}`;
@@ -111,26 +205,29 @@ export class GitObjectReader {
     return this.runtime.exec(["cat-file", "-p", commitSha]);
   }
 
+  private parseTreeBuffer(buf: Buffer): TreeEntry[] {
+    const entries: TreeEntry[] = [];
+    let offset = 0;
+    while (offset < buf.length) {
+      const spaceIdx = buf.indexOf(0x20, offset);
+      const nullIdx = buf.indexOf(0x00, spaceIdx + 1);
+      if (spaceIdx === -1 || nullIdx === -1 || nullIdx + 21 > buf.length) break;
+
+      const mode = buf.subarray(offset, spaceIdx).toString("utf8");
+      const name = buf.subarray(spaceIdx + 1, nullIdx).toString("utf8");
+      const sha = buf.subarray(nullIdx + 1, nullIdx + 21).toString("hex");
+      const kind: "blob" | "tree" = mode === "40000" || mode === "040000" ? "tree" : "blob";
+
+      entries.push({ kind, sha, name });
+      offset = nullIdx + 21;
+    }
+    return entries;
+  }
+
   private readTreeEntries(treeSha: string): TreeEntry[] {
     const obj = this.readLooseObject(treeSha);
     if (obj && obj.type === "tree") {
-      const entries: TreeEntry[] = [];
-      let offset = 0;
-      const buf = obj.body;
-      while (offset < buf.length) {
-        const spaceIdx = buf.indexOf(0x20, offset);
-        const nullIdx = buf.indexOf(0x00, spaceIdx + 1);
-        if (spaceIdx === -1 || nullIdx === -1 || nullIdx + 21 > buf.length) break;
-
-        const mode = buf.subarray(offset, spaceIdx).toString("utf8");
-        const name = buf.subarray(spaceIdx + 1, nullIdx).toString("utf8");
-        const sha = buf.subarray(nullIdx + 1, nullIdx + 21).toString("hex");
-        const kind: "blob" | "tree" = mode === "40000" || mode === "040000" ? "tree" : "blob";
-
-        entries.push({ kind, sha, name });
-        offset = nullIdx + 21;
-      }
-      return entries;
+      return this.parseTreeBuffer(obj.body);
     }
 
     const raw = this.runtime.exec(["cat-file", "-p", treeSha]);

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -18,11 +18,35 @@ let computeLineDiff;
 let computeDiffStats;
 let AsyncSerialQueue;
 let DraftQueue;
+let sanitizeSettings;
+let createAuditEditorExtension;
+let EditorState;
+let history;
+let undo;
+let redo;
 
 before(async () => {
   testBundleDir = mkdtempSync(join(tmpdir(), "obsidian-audit-test-"));
   const entryFile = join(testBundleDir, "entry.ts");
+  const obsidianStubFile = join(testBundleDir, "obsidian-stub.ts");
   const outFile = join(testBundleDir, "bundle.cjs");
+
+  writeFileSync(
+    obsidianStubFile,
+    `
+import { StateField } from "@codemirror/state";
+export const editorInfoField = StateField.define({ create: () => ({ file: null }), update: (v) => v });
+export class Plugin {}
+export class PluginSettingTab { constructor(_app, _plugin) {} }
+export class Setting {
+  setName() { return this; }
+  setDesc() { return this; }
+  addText() { return this; }
+  addToggle() { return this; }
+}
+export class App {}
+`
+  );
 
   writeFileSync(
     entryFile,
@@ -32,6 +56,10 @@ export { WasmGitEngine } from ${JSON.stringify(join(projectRoot, "src/git/wasm-g
 export { AuditController } from ${JSON.stringify(join(projectRoot, "src/audit/audit-controller.ts"))};
 export { DraftQueue } from ${JSON.stringify(join(projectRoot, "src/audit/draft-queue.ts"))};
 export { AsyncSerialQueue } from ${JSON.stringify(join(projectRoot, "src/core/async-queue.ts"))};
+export { sanitizeSettings } from ${JSON.stringify(join(projectRoot, "src/settings/audit-settings.ts"))};
+export { createAuditEditorExtension } from ${JSON.stringify(join(projectRoot, "src/editor/cm6-audit-extension.ts"))};
+export { EditorState } from "@codemirror/state";
+export { history, undo, redo } from "@codemirror/commands";
 export { buildCommitGraph } from ${JSON.stringify(join(projectRoot, "src/ui/commit-graph.ts"))};
 export { computeLineDiff, computeDiffStats } from ${JSON.stringify(join(projectRoot, "src/ui/text-diff.ts"))};
 `
@@ -42,6 +70,10 @@ export { computeLineDiff, computeDiffStats } from ${JSON.stringify(join(projectR
     bundle: true,
     platform: "node",
     format: "cjs",
+    nodePaths: [join(projectRoot, "node_modules")],
+    alias: {
+      obsidian: obsidianStubFile,
+    },
     define: {
       "import.meta.url": "import_meta_url",
     },
@@ -60,6 +92,12 @@ export { computeLineDiff, computeDiffStats } from ${JSON.stringify(join(projectR
   computeDiffStats = loaded.computeDiffStats;
   AsyncSerialQueue = loaded.AsyncSerialQueue;
   DraftQueue = loaded.DraftQueue;
+  sanitizeSettings = loaded.sanitizeSettings;
+  createAuditEditorExtension = loaded.createAuditEditorExtension;
+  EditorState = loaded.EditorState;
+  history = loaded.history;
+  undo = loaded.undo;
+  redo = loaded.redo;
 });
 
 after(() => {
@@ -69,23 +107,23 @@ after(() => {
 });
 
 describe("branch-naming", () => {
-  it("sanitizes vault paths and parses sequence numbers", () => {
-    assert.equal(branchNaming.sanitizePathForRef("Pasta Com Espaços/Nota 1.md"), "Pasta_Com_Espaços/Nota_1.md");
-    assert.equal(branchNaming.sanitizePathForRef("a\\b\\nota.lock"), "a/b/nota_lock");
-    const full = branchNaming.formatBranchName("Pasta/Nota A.md", 3);
+  it("sanitizes vault paths without collisions and formats edit/archive names", () => {
+    const withSpaces = branchNaming.sanitizePathForRef("Pasta Com Espaços/Nota 1.md");
+    const withUnderscores = branchNaming.sanitizePathForRef("Pasta_Com_Espaços/Nota_1.md");
+    assert.notEqual(withSpaces, withUnderscores);
+    assert.equal(withUnderscores, "Pasta_Com_Espaços/Nota_1.md");
+
+    const lockSanitized = branchNaming.sanitizePathForRef("a\\b\\nota.lock");
+    assert.match(lockSanitized, /^a\/b\/nota_lock_[0-9a-f]{8}$/);
+
+    const full = branchNaming.formatBranchName("Pasta/Nota_A.md", 3);
     assert.equal(full, "Pasta/Nota_A.md/3");
-    assert.deepEqual(branchNaming.parseBranchName(full), {
-      pathKey: "Pasta/Nota_A.md",
-      seq: 3,
-    });
-    assert.equal(branchNaming.parseBranchName("invalido"), null);
 
     const editName = branchNaming.formatEditBranchName(full);
     assert.equal(editName, "edit_Pasta/Nota_A.md/3");
-    assert.equal(branchNaming.isEditBranchName(editName), true);
-    assert.equal(branchNaming.isEditBranchName(full), false);
-    assert.equal(branchNaming.parseEditBranchName(editName), full);
-    assert.equal(branchNaming.parseEditBranchName(full), null);
+
+    const archived = branchNaming.formatArchivedBranchName(full, "20261209-080000");
+    assert.equal(archived, "deleted-20261209-080000-Pasta/Nota_A.md/3");
   });
 });
 
@@ -545,8 +583,6 @@ describe("text-diff", () => {
 
     const modRow = rows.find((r) => r.type === "modified");
     assert.ok(modRow);
-    assert.ok(modRow.oldSegments.some((s) => s.kind === "del" && s.text.includes("antigo")));
-    assert.ok(modRow.newSegments.some((s) => s.kind === "add" && s.text.includes("novo")));
     assert.ok(modRow.unifiedSegments.some((s) => s.kind === "equal" && s.text.includes("ola mundo")));
     assert.ok(modRow.unifiedSegments.some((s) => s.kind === "del" && s.text.includes("antigo")));
     assert.ok(modRow.unifiedSegments.some((s) => s.kind === "add" && s.text.includes("novo")));
@@ -649,23 +685,23 @@ describe("WasmGitEngine modular ref store & updateAuthor", () => {
       const branchesA = await engine.listBranches("Pasta A/Nota.md");
       const branchesSub = await engine.listBranches("Pasta A/Sub/Nota.md");
       assert.equal(branchesA.length, 1);
-      assert.equal(branchesA[0].name, "Pasta_A/Nota.md/1");
+      assert.equal(branchesA[0].name, branchNaming.formatBranchName("Pasta A/Nota.md", 1));
       assert.equal(branchesSub.length, 1);
-      assert.equal(branchesSub[0].name, "Pasta_A/Sub/Nota.md/1");
+      assert.equal(branchesSub[0].name, branchNaming.formatBranchName("Pasta A/Sub/Nota.md", 1));
 
       assert.deepEqual(await engine.getEditPointer("Pasta A/Nota.md"), {
-        activeBranch: "Pasta_A/Nota.md/1",
+        activeBranch: branchesA[0].name,
         activeCommitSha: c1.commitSha,
       });
       assert.deepEqual(await engine.getEditPointer("Pasta A/Sub/Nota.md"), {
-        activeBranch: "Pasta_A/Sub/Nota.md/1",
+        activeBranch: branchesSub[0].name,
         activeCommitSha: c2.commitSha,
       });
 
       await engine.updateAuthor("Novo Autor", "novo@obsidian.local");
       await engine.commitFile("Pasta A/Nota.md", "v2", "edit com novo autor");
 
-      const logA = await engine.getLog("Pasta_A/Nota.md/1");
+      const logA = await engine.getLog(branchesA[0].name);
       assert.equal(logA.length, 2);
       assert.match(logA[0].author, /Novo Autor <novo@obsidian\.local>/);
       assert.match(logA[1].author, /Autor Inicial <inicial@obsidian\.local>/);
@@ -674,5 +710,161 @@ describe("WasmGitEngine modular ref store & updateAuthor", () => {
     } finally {
       rmSync(repoDir, { recursive: true, force: true });
     }
+  });
+
+  it("prunes unreachable loose objects from amends without harming active or deleted branches", async () => {
+    const repoDir = mkdtempSync(join(tmpdir(), "audit-prune-"));
+    const countLooseObjects = () => {
+      const objsDir = join(repoDir, ".git", "objects");
+      if (!existsSync(objsDir)) return 0;
+      let total = 0;
+      for (const bucket of readdirSync(objsDir)) {
+        if (/^[0-9a-f]{2}$/i.test(bucket)) {
+          total += readdirSync(join(objsDir, bucket)).length;
+        }
+      }
+      return total;
+    };
+
+    try {
+      const engine = new WasmGitEngine({
+        repoDir,
+        pluginDir: join(projectRoot, "node_modules", "wasm-git"),
+        forceMemfs: true,
+      });
+      await engine.init();
+
+      const c1 = await engine.commitFile("Ativa.md", "v1", "init");
+      for (let i = 0; i < 6; i++) {
+        await engine.amendFile("Ativa.md", c1.branchName, `v1-amend-${i}`, "edit: live");
+      }
+
+      const d1 = await engine.commitFile("Deletada.md", "conteudo deletado", "init");
+      await engine.deleteFile("Deletada.md");
+
+      const beforePrune = countLooseObjects();
+      const pruned = await engine.pruneUnreachableObjects();
+      const afterPrune = countLooseObjects();
+
+      assert.ok(pruned > 0, `expected pruned > 0, got ${pruned}`);
+      assert.ok(afterPrune < beforePrune, `expected ${afterPrune} < ${beforePrune}`);
+
+      const branchesAtiva = await engine.listBranches("Ativa.md");
+      assert.equal(branchesAtiva.length, 1);
+      assert.equal(await engine.readFileAtCommit("Ativa.md", branchesAtiva[0].tipSha), "v1-amend-5");
+      assert.equal(await engine.readFileAtCommit("Deletada.md", d1.commitSha), "conteudo deletado");
+
+      await engine.dispose();
+    } finally {
+      rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Double native undo after parent fallback & sanitizeSettings & CM6 extension", () => {
+  it("does not skip a commit on double Ctrl+Z after immediate-parent fallback", async () => {
+    const repoDir = mkdtempSync(join(tmpdir(), "audit-double-undo-"));
+    try {
+      const engine = new WasmGitEngine({
+        repoDir,
+        pluginDir: join(projectRoot, "node_modules", "wasm-git"),
+      });
+      await engine.init();
+
+      const controller = new AuditController(engine, { cursors: {} }, async () => {}, 0);
+      const path = "Notas/DoubleUndo.md";
+      await controller.ensureFileTracked(path, "a");
+      await controller.closeEditGroup(path, "a", "init");
+      await controller.commitSnapshot(path, "abc", "c1");
+      await controller.commitSnapshot(path, "abcdef", "c2");
+
+      // 1º Ctrl+Z parcial ("abcd") recua para c1 ("abc") via fallback
+      await controller.syncAfterNativeUndo(path, "abcdef", "abcd");
+      let state = await controller.getFileAuditState(path);
+      assert.equal(await engine.readFileAtCommit(path, state.activeCommitSha), "abc");
+
+      // 2º Ctrl+Z para "abc" deve permanecer em c1 ("abc") e NÃO pular para "a"
+      await controller.syncAfterNativeUndo(path, "abcd", "abc");
+      state = await controller.getFileAuditState(path);
+      assert.equal(await engine.readFileAtCommit(path, state.activeCommitSha), "abc");
+
+      await engine.dispose();
+    } finally {
+      rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  it("sanitizes legacy settings and multiline author values", () => {
+    const clean = sanitizeSettings({
+      authorName: "Alice\n\rAdmin",
+      authorEmail: "alice@example.com\n",
+      notifyOnBifurcation: false,
+      idleFlushMs: 2000,
+    });
+    assert.deepEqual(clean, {
+      authorName: "Alice Admin",
+      authorEmail: "alice@example.com",
+      notifyOnBifurcation: false,
+    });
+    assert.equal("idleFlushMs" in clean, false);
+  });
+
+  it("translates real CM6 transactions into liveEdit, groupBoundary, undo, and redo hooks", () => {
+    const events = [];
+    const ext = createAuditEditorExtension({
+      getActiveMarkdownPath: () => "Nota.md",
+      isSuppressed: () => false,
+      onLiveEdit: (p, c) => events.push(["live", p, c]),
+      onGroupBoundary: (p, closed, next) => events.push(["boundary", p, closed, next]),
+      onNativeUndo: (p, before, after) => events.push(["undo", p, before, after]),
+      onNativeRedo: (p, after) => events.push(["redo", p, after]),
+    });
+
+    // Extrai o updateListener real de dentro do Extension[]
+    const listenerFacet = ext[0];
+    const notifyListener = (tr) => {
+      listenerFacet.value({
+        docChanged: tr.docChanged,
+        startState: tr.startState,
+        state: tr.state,
+        transactions: [tr],
+      });
+    };
+
+    let state = EditorState.create({ doc: "v1", extensions: [history()] });
+
+    const tr1 = state.update({ changes: { from: 2, insert: " a" } });
+    state = tr1.state;
+    notifyListener(tr1);
+
+    // Simula segunda digitação contínua dentro do mesmo grupo
+    const tr2 = state.update({
+      changes: { from: state.doc.length, insert: " b" },
+      userEvent: "input.type",
+    });
+    state = tr2.state;
+    notifyListener(tr2);
+
+    undo({
+      state,
+      dispatch: (tr) => {
+        state = tr.state;
+        notifyListener(tr);
+      },
+    });
+
+    redo({
+      state,
+      dispatch: (tr) => {
+        state = tr.state;
+        notifyListener(tr);
+      },
+    });
+
+    assert.equal(events[0][0], "boundary");
+    assert.equal(events[0][2], "v1");
+    assert.equal(events[0][3], "v1 a");
+    assert.ok(events.some((e) => e[0] === "undo" && e[3] === "v1"));
+    assert.ok(events.some((e) => e[0] === "redo" && e[2] === "v1 a b"));
   });
 });

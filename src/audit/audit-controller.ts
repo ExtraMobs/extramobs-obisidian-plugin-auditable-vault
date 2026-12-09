@@ -245,6 +245,12 @@ export class AuditController {
         return;
       }
 
+      const activeContent = await this.engine.readFileAtCommit(vaultPath, cursor.activeCommitSha);
+      if (activeContent === afterContent) {
+        this.lastCommittedContent.set(vaultPath, afterContent);
+        return;
+      }
+
       const immediateParent = await this.engine.getParentCommit(cursor.activeCommitSha);
       let probeSha: string | null = immediateParent;
       let matchedSha: string | null = null;
@@ -440,7 +446,7 @@ export class AuditController {
     const cursor = this.cursors.get(vaultPath);
     if (this.openGroups.has(vaultPath) && cursor) {
       const res = await this.engine.amendFile(vaultPath, cursor.activeBranch, content, message);
-      await this.moveCursorTo(vaultPath, res.branchName, res.commitSha, content);
+      await this.moveCursorTo(vaultPath, res.branchName, res.commitSha, content, false);
       return { branchName: res.branchName, commitSha: res.commitSha, bifurcated: false };
     }
 
@@ -454,7 +460,8 @@ export class AuditController {
     vaultPath: string,
     branchName: string,
     commitSha: string,
-    content: string
+    content: string,
+    persistJson = true
   ): Promise<void> {
     this.cursors.set(vaultPath, {
       activeBranch: branchName,
@@ -462,7 +469,9 @@ export class AuditController {
     });
     this.lastCommittedContent.set(vaultPath, content);
     await this.engine.setEditPointer(vaultPath, branchName, commitSha);
-    await this.flushPersistedState();
+    if (persistJson) {
+      await this.flushPersistedState();
+    }
   }
 
   private async flushPersistedState(): Promise<void> {
