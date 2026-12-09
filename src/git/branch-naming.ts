@@ -41,3 +41,21 @@ export function parseBranchName(branchName: string): { pathKey: string; seq: num
     seq: Number.parseInt(seqStr, 10),
   };
 }
+
+export const EDIT_BRANCH_PREFIX = "edit_";
+
+/** Formata a branch de ponteiro de edição: `edit_<branchName>`. */
+export function formatEditBranchName(branchName: string): string {
+  return `${EDIT_BRANCH_PREFIX}${branchName}`;
+}
+
+export function isEditBranchName(branchName: string): boolean {
+  return branchName.startsWith(EDIT_BRANCH_PREFIX);
+}
+
+/** Extrai o `<branchName>` original de uma branch `edit_<branchName>`. */
+export function parseEditBranchName(branchName: string): string | null {
+  if (!isEditBranchName(branchName)) return null;
+  const target = branchName.slice(EDIT_BRANCH_PREFIX.length);
+  return target.length > 0 ? target : null;
+}

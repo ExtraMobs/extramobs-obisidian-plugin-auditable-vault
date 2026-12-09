@@ -2,7 +2,14 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, wri
 import { dirname, join } from "node:path";
 import { inflateSync } from "node:zlib";
 import initGit, { type WasmGitModule } from "wasm-git/lg2.js";
-import { formatBranchName, parseBranchName, sanitizePathForRef } from "./branch-naming";
+import {
+  formatBranchName,
+  formatEditBranchName,
+  isEditBranchName,
+  parseBranchName,
+  parseEditBranchName,
+  sanitizePathForRef,
+} from "./branch-naming";
 import type { AuditBranch, AuditCommit, IGitAuditEngine } from "./types";
 
 export interface WasmGitEngineOptions {
@@ -248,6 +255,8 @@ export class WasmGitEngine implements IGitAuditEngine {
       this.exec(["commit", "-m", `rename: ${oldVaultPath} -> ${newVaultPath}`]);
 
       const commitSha = this.exec(["rev-parse", `refs/heads/${branchName}`]).trim();
+      this.clearEditPointerSync(oldVaultPath);
+      this.setEditPointerSync(newVaultPath, branchName, commitSha);
       if (this.useMemfsSync) {
         this.flushGitDirToDisk();
       }
@@ -283,6 +292,7 @@ export class WasmGitEngine implements IGitAuditEngine {
 
       const archivedLatestName = `deleted-${ts}-${latest.name}`;
       this.pointHeadToBranch(archivedLatestName);
+      this.clearEditPointerSync(vaultPath);
 
       if (this.useMemfsSync) {
         this.flushGitDirToDisk();
@@ -339,6 +349,36 @@ export class WasmGitEngine implements IGitAuditEngine {
     });
   }
 
+  async setEditPointer(vaultPath: string, branchName: string, commitSha: string): Promise<void> {
+    return this.enqueue(() => {
+      this.setEditPointerSync(vaultPath, branchName, commitSha);
+      if (this.useMemfsSync) {
+        this.flushGitDirToDisk();
+      }
+    });
+  }
+
+  async getEditPointer(vaultPath: string): Promise<{ activeBranch: string; activeCommitSha: string } | null> {
+    return this.enqueue(() => {
+      const matches = this.findEditBranchesSync(vaultPath);
+      if (matches.length === 0) return null;
+      const latest = matches[matches.length - 1];
+      return {
+        activeBranch: latest.targetBranch,
+        activeCommitSha: latest.tipSha,
+      };
+    });
+  }
+
+  async clearEditPointer(vaultPath: string): Promise<void> {
+    return this.enqueue(() => {
+      this.clearEditPointerSync(vaultPath);
+      if (this.useMemfsSync) {
+        this.flushGitDirToDisk();
+      }
+    });
+  }
+
   private enqueue<T>(fn: () => Promise<T> | T): Promise<T> {
     const next = this.mutex.then(fn, fn);
     this.mutex = next.catch(() => {});
@@ -361,7 +401,7 @@ export class WasmGitEngine implements IGitAuditEngine {
       const match = line.match(/^([0-9a-f]{40})\s+commit\s+refs\/heads\/(.+)$/i);
       if (!match) continue;
       const [, tipSha, branchName] = match;
-      if (seen.has(branchName)) continue;
+      if (seen.has(branchName) || isEditBranchName(branchName)) continue;
 
       const parsed = parseBranchName(branchName);
       if (!parsed || parsed.pathKey !== pathKey) continue;
@@ -538,6 +578,54 @@ export class WasmGitEngine implements IGitAuditEngine {
     if (this.useMemfsSync) {
       const diskRefPath = join(this.options.repoDir, ".git", "refs", "heads", ...branchName.split("/"));
       rmSync(diskRefPath, { force: true });
+    }
+  }
+
+  private findEditBranchesSync(
+    vaultPath: string
+  ): Array<{ editBranch: string; targetBranch: string; seq: number; tipSha: string }> {
+    const pathKey = sanitizePathForRef(vaultPath);
+    let raw = "";
+    try {
+      raw = this.exec(["for-each-ref"]);
+    } catch {
+      return [];
+    }
+
+    const result: Array<{ editBranch: string; targetBranch: string; seq: number; tipSha: string }> = [];
+    const seen = new Set<string>();
+
+    for (const line of raw.split(/\r?\n/)) {
+      const match = line.match(/^([0-9a-f]{40})\s+commit\s+refs\/heads\/(.+)$/i);
+      if (!match) continue;
+      const [, tipSha, editBranch] = match;
+      if (seen.has(editBranch)) continue;
+
+      const targetBranch = parseEditBranchName(editBranch);
+      if (!targetBranch) continue;
+      const parsed = parseBranchName(targetBranch);
+      if (!parsed || parsed.pathKey !== pathKey) continue;
+
+      seen.add(editBranch);
+      result.push({ editBranch, targetBranch, seq: parsed.seq, tipSha });
+    }
+
+    return result.sort((a, b) => a.seq - b.seq);
+  }
+
+  private setEditPointerSync(vaultPath: string, branchName: string, commitSha: string): void {
+    const targetEditBranch = formatEditBranchName(branchName);
+    for (const existing of this.findEditBranchesSync(vaultPath)) {
+      if (existing.editBranch !== targetEditBranch) {
+        this.deleteBranchRef(existing.editBranch);
+      }
+    }
+    this.createBranchAt(targetEditBranch, commitSha);
+  }
+
+  private clearEditPointerSync(vaultPath: string): void {
+    for (const existing of this.findEditBranchesSync(vaultPath)) {
+      this.deleteBranchRef(existing.editBranch);
     }
   }
 

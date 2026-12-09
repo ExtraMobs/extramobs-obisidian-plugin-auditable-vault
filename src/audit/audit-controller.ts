@@ -146,6 +146,7 @@ export class AuditController {
         activeCommitSha: parentSha,
       });
       this.lastCommittedContent.set(vaultPath, parentContent);
+      await this.engine.setEditPointer(vaultPath, cursor.activeBranch, parentSha);
       await this.flushPersistedState();
 
       return {
@@ -175,6 +176,7 @@ export class AuditController {
         activeCommitSha: childSha,
       });
       this.lastCommittedContent.set(vaultPath, childContent);
+      await this.engine.setEditPointer(vaultPath, cursor.activeBranch, childSha);
       await this.flushPersistedState();
 
       return {
@@ -202,6 +204,7 @@ export class AuditController {
         activeCommitSha: commitSha,
       });
       this.lastCommittedContent.set(vaultPath, content);
+      await this.engine.setEditPointer(vaultPath, branchName, commitSha);
       await this.flushPersistedState();
 
       return {
@@ -305,16 +308,23 @@ export class AuditController {
         activeCommitSha: res.commitSha,
       });
       this.lastCommittedContent.set(vaultPath, content);
+      await this.engine.setEditPointer(vaultPath, res.branchName, res.commitSha);
       await this.flushPersistedState();
       return;
     }
 
     if (!this.cursors.has(vaultPath)) {
-      const latest = branches[branches.length - 1];
-      this.cursors.set(vaultPath, {
-        activeBranch: latest.name,
-        activeCommitSha: latest.tipSha,
-      });
+      const recovered = await this.engine.getEditPointer(vaultPath);
+      if (recovered) {
+        this.cursors.set(vaultPath, recovered);
+      } else {
+        const latest = branches[branches.length - 1];
+        this.cursors.set(vaultPath, {
+          activeBranch: latest.name,
+          activeCommitSha: latest.tipSha,
+        });
+        await this.engine.setEditPointer(vaultPath, latest.name, latest.tipSha);
+      }
       await this.flushPersistedState();
     }
 
@@ -348,6 +358,7 @@ export class AuditController {
         activeCommitSha: res.commitSha,
       });
       this.lastCommittedContent.set(vaultPath, content);
+      await this.engine.setEditPointer(vaultPath, res.branchName, res.commitSha);
       await this.flushPersistedState();
       return { branchName: res.branchName, commitSha: res.commitSha, bifurcated: false };
     }
@@ -359,6 +370,7 @@ export class AuditController {
       activeCommitSha: res.commitSha,
     });
     this.lastCommittedContent.set(vaultPath, content);
+    await this.engine.setEditPointer(vaultPath, res.branchName, res.commitSha);
     await this.flushPersistedState();
     return res;
   }

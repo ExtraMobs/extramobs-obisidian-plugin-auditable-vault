@@ -73,6 +73,13 @@ describe("branch-naming", () => {
       seq: 3,
     });
     assert.equal(branchNaming.parseBranchName("invalido"), null);
+
+    const editName = branchNaming.formatEditBranchName(full);
+    assert.equal(editName, "edit_Pasta/Nota_A.md/3");
+    assert.equal(branchNaming.isEditBranchName(editName), true);
+    assert.equal(branchNaming.isEditBranchName(full), false);
+    assert.equal(branchNaming.parseEditBranchName(editName), full);
+    assert.equal(branchNaming.parseEditBranchName(full), null);
   });
 });
 
@@ -305,6 +312,25 @@ describe("AuditController", () => {
       const redoCleared = await controller.redo(path);
       assert.ok(redoCleared);
       assert.equal(redoCleared.content, "");
+
+      // Ponteiro de edição `edit_<branch>` acompanha o cursor e permite recuperação sem data.json
+      const afterUndoPtr = await controller.undo(path, "");
+      assert.ok(afterUndoPtr);
+      const gitPtr = await engine.getEditPointer(path);
+      assert.deepEqual(gitPtr, {
+        activeBranch: afterUndoPtr.branchName,
+        activeCommitSha: afterUndoPtr.commitSha,
+      });
+
+      const recoveredController = new AuditController(engine, { cursors: {} }, async () => {});
+      await recoveredController.ensureFileTracked(path, "qualquer");
+      const recoveredState = await recoveredController.getFileAuditState(path);
+      assert.equal(recoveredState.activeBranch, afterUndoPtr.branchName);
+      assert.equal(recoveredState.activeCommitSha, afterUndoPtr.commitSha);
+
+      // Delete remove a branch `edit_*`
+      await controller.handleDelete(path);
+      assert.equal(await engine.getEditPointer(path), null);
 
       await engine.dispose();
     } finally {

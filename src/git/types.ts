@@ -63,4 +63,13 @@ export interface IGitAuditEngine {
 
   /** Retorna o SHA do commit filho na branch especificada (para Ctrl+Y / Redo). */
   getChildCommit(branchName: string, commitSha: string): Promise<string | null>;
+
+  /** Atualiza a branch de ponteiro de edição `edit_<branchName>` para o commit ativo. */
+  setEditPointer(vaultPath: string, branchName: string, commitSha: string): Promise<void>;
+
+  /** Recupera o ponteiro de edição ativo a partir da branch `edit_<branchName>` no Git. */
+  getEditPointer(vaultPath: string): Promise<{ activeBranch: string; activeCommitSha: string } | null>;
+
+  /** Remove a branch de ponteiro de edição associada ao caminho. */
+  clearEditPointer(vaultPath: string): Promise<void>;
 }
