@@ -26,7 +26,6 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
   private engine: IGitAuditEngine | null = null;
   private controller: AuditController | null = null;
   private lastActiveMdPath: string | null = null;
-  private navigating = false;
 
   async onload(): Promise<void> {
     await this.loadPluginData();
@@ -148,55 +147,30 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
   }
 
   private registerCommandsAndUi(): void {
-    this.addRibbonIcon("history", "Abrir Histórico de Auditoria", () => {
-      void this.openAuditModal();
-    });
-
     this.addCommand({
       id: "open-audit-modal",
       name: "Abrir histórico de auditoria da nota atual",
+      hotkeys: [{ modifiers: ["Mod", "Shift"], key: "h" }],
       callback: () => {
         void this.openAuditModal();
       },
     });
 
-    this.addCommand({
-      id: "audit-flush-commit",
-      name: "Salvar snapshot de auditoria agora",
-      callback: () => {
-        void this.flushActiveEditor(formatCommitMessage("edit", "manual_snapshot"));
-      },
-    });
-
-    this.addCommand({
-      id: "audit-undo",
-      name: "Desfazer via histórico Git (Audit Undo)",
-      callback: () => {
-        void this.runActiveNavigation((path, view) => this.performUndo(path, view));
-      },
-    });
-
-    this.addCommand({
-      id: "audit-redo",
-      name: "Refazer via histórico Git (Audit Redo)",
-      callback: () => {
-        void this.runActiveNavigation((path, view) => this.performRedo(path, view));
-      },
-    });
+    this.registerEvent(
+      this.app.workspace.on("file-menu", (menu, file) => {
+        if (!isMarkdownFile(file)) return;
+        menu.addItem((item) => {
+          item
+            .setTitle("Histórico de Auditoria")
+            .setIcon("history")
+            .onClick(() => {
+              void this.openAuditModal(file);
+            });
+        });
+      })
+    );
 
     this.addSettingTab(new AuditSettingTab(this.app, this, this));
-  }
-
-  private async runActiveNavigation(
-    action: (vaultPath: string, view: EditorView) => Promise<void>
-  ): Promise<void> {
-    const mdView = this.app.workspace.getActiveViewOfType(MarkdownView);
-    const file = mdView?.file;
-    if (!mdView || !isMarkdownFile(file)) return;
-    const cmView = this.getCmView(mdView);
-    if (cmView) {
-      await action(file.path, cmView);
-    }
   }
 
   private getActiveMarkdownFile(): TFile | null {
@@ -284,53 +258,24 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
     }
   }
 
-  private async performUndo(vaultPath: string, view: EditorView): Promise<void> {
-    if (!this.controller || this.navigating) return;
-    this.navigating = true;
-    try {
-      const currentContent = view.state.doc.toString();
-      const result = await this.controller.undo(vaultPath, currentContent);
-      if (!result) {
-        new Notice("Audit: já está no commit inicial da nota.");
-        return;
-      }
-
-      await this.controller.withSuppressed(vaultPath, () => {
-        replaceEditorContent(view, result.content);
-      });
-    } finally {
-      this.navigating = false;
-    }
-  }
-
-  private async performRedo(vaultPath: string, view: EditorView): Promise<void> {
-    if (!this.controller || this.navigating) return;
-    this.navigating = true;
-    try {
-      const result = await this.controller.redo(vaultPath);
-      if (!result) {
-        new Notice("Audit: já está no commit mais recente da branch.");
-        return;
-      }
-
-      await this.controller.withSuppressed(vaultPath, () => {
-        replaceEditorContent(view, result.content);
-      });
-    } finally {
-      this.navigating = false;
-    }
-  }
-
-  private async openAuditModal(): Promise<void> {
+  private async openAuditModal(targetFile?: TFile): Promise<void> {
     const mdView = this.app.workspace.getActiveViewOfType(MarkdownView);
-    const activeFile = mdView?.file ?? this.app.workspace.getActiveFile();
+    const activeFile = targetFile ?? mdView?.file ?? this.app.workspace.getActiveFile();
     if (!isMarkdownFile(activeFile) || !this.engine || !this.controller) {
       new Notice("Abra uma nota Markdown para inspecionar o histórico de auditoria.");
       return;
     }
 
     try {
-      await this.flushActiveEditor(formatCommitMessage("edit", "open_modal"));
+      if (mdView?.file?.path === activeFile.path) {
+        await this.flushActiveEditor(formatCommitMessage("edit", "open_modal"));
+      } else {
+        await this.controller.closeEditGroup(
+          activeFile.path,
+          undefined,
+          formatCommitMessage("edit", "open_modal")
+        );
+      }
     } catch (err) {
       console.error("Audit flush before modal failed:", err);
     }
@@ -341,7 +286,12 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
       this.engine,
       this.controller,
       async (_branchName, _commitSha, content) => {
-        const cmView = mdView && mdView.file?.path === activeFile.path ? this.getCmView(mdView) : null;
+        const targetLeaf = this.app.workspace
+          .getLeavesOfType("markdown")
+          .find((leaf) => leaf.view instanceof MarkdownView && leaf.view.file?.path === activeFile.path);
+        const targetMdView = targetLeaf?.view instanceof MarkdownView ? targetLeaf.view : null;
+        const cmView = targetMdView ? this.getCmView(targetMdView) : null;
+
         await this.controller!.withSuppressed(activeFile.path, async () => {
           if (cmView) {
             replaceEditorContent(cmView, content);

@@ -24,7 +24,6 @@ const DETAIL_DISPLAY_TEXT: Record<CommitDetailCode | "unknown", string> = {
   open_modal: "Salvo ao abrir histórico",
   unload: "Salvo ao fechar o plugin",
   before_undo: "Salvo antes de desfazer",
-  manual_snapshot: "Snapshot manual",
   note_renamed: "Nota renomeada",
   note_deleted: "Nota excluída",
   unknown: "Evento desconhecido",

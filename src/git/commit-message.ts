@@ -10,7 +10,6 @@ export const COMMIT_DETAIL_CODES = [
   "open_modal",
   "unload",
   "before_undo",
-  "manual_snapshot",
   "note_renamed",
   "note_deleted",
 ] as const;
