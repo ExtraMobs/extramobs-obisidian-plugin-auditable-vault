@@ -51,6 +51,10 @@ export class AuditHistoryModal extends Modal {
 
   private render(): void {
     const { contentEl } = this;
+    const prevGraphPane = contentEl.querySelector<HTMLElement>(".audit-graph-pane");
+    const prevScrollTop = prevGraphPane?.scrollTop ?? 0;
+    const prevScrollLeft = prevGraphPane?.scrollLeft ?? 0;
+
     contentEl.empty();
     contentEl.addClass("audit-history-modal");
 
@@ -198,6 +202,8 @@ export class AuditHistoryModal extends Modal {
     }
 
     this.renderPreview(previewPane, selectedNode);
+    graphPane.scrollTop = prevScrollTop;
+    graphPane.scrollLeft = prevScrollLeft;
   }
 
   private renderPreview(container: HTMLElement, selectedNode: GraphNode | null): void {
