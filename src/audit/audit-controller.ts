@@ -28,12 +28,14 @@ export class AuditController {
   private readonly openGroups = new Set<string>();
   private readonly pendingDrafts = new Map<string, PendingDraft>();
   private readonly draftDraining = new Set<string>();
+  private readonly idleWaiters: Array<() => void> = [];
   private queue: Promise<unknown> = Promise.resolve();
 
   constructor(
     private readonly engine: IGitAuditEngine,
     initialState: PersistedAuditState | undefined,
-    private readonly persistState: (state: PersistedAuditState) => Promise<void>
+    private readonly persistState: (state: PersistedAuditState) => Promise<void>,
+    private readonly liveCoalesceMs = 120
   ) {
     if (initialState?.cursors) {
       for (const [path, cursor] of Object.entries(initialState.cursors)) {
@@ -373,9 +375,10 @@ export class AuditController {
   }
 
   async waitForIdle(): Promise<void> {
-    while (this.draftDraining.size > 0 || this.pendingDrafts.size > 0) {
-      await this.queue;
-      await Promise.resolve();
+    if (this.draftDraining.size > 0 || this.pendingDrafts.size > 0) {
+      await new Promise<void>((resolve) => {
+        this.idleWaiters.push(resolve);
+      });
     }
     await this.queue;
   }
@@ -397,6 +400,11 @@ export class AuditController {
   private async drainDraftsLoop(vaultPath: string): Promise<void> {
     try {
       while (this.pendingDrafts.has(vaultPath)) {
+        // Cede o frame de pintura da UI antes de rodar WASM/Git e agrupa rajadas de digitação
+        if (this.liveCoalesceMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, this.liveCoalesceMs));
+        }
+
         await this.enqueue(async () => {
           const draft = this.pendingDrafts.get(vaultPath);
           if (!draft) return;
@@ -414,6 +422,11 @@ export class AuditController {
       }
     } finally {
       this.draftDraining.delete(vaultPath);
+      if (this.draftDraining.size === 0 && this.pendingDrafts.size === 0) {
+        while (this.idleWaiters.length > 0) {
+          this.idleWaiters.shift()?.();
+        }
+      }
     }
   }
 

@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { inflateSync } from "node:zlib";
 import initGit, { type WasmGitModule } from "wasm-git/lg2.js";
@@ -38,6 +39,8 @@ export class WasmGitEngine implements IGitAuditEngine {
   private initialized = false;
   private useMemfsSync = false;
   private callMainCount = 0;
+  private readonly flushedObjects = new Set<string>();
+  private readonly createdDiskDirs = new Set<string>();
   private mutex: Promise<unknown> = Promise.resolve();
   private readonly options: Omit<Required<WasmGitEngineOptions>, "forceMemfs"> & { forceMemfs: boolean };
 
@@ -66,7 +69,7 @@ export class WasmGitEngine implements IGitAuditEngine {
       if (!existsSync(join(this.options.repoDir, ".git"))) {
         this.exec(["init", "."]);
         if (this.useMemfsSync) {
-          this.flushGitDirToDisk();
+          await this.flushGitDirToDiskAsync();
         }
       }
 
@@ -75,9 +78,9 @@ export class WasmGitEngine implements IGitAuditEngine {
   }
 
   async dispose(): Promise<void> {
-    return this.enqueue(() => {
+    return this.enqueue(async () => {
       if (this.initialized && this.useMemfsSync) {
-        this.flushGitDirToDisk();
+        await this.flushGitDirToDiskAsync();
       }
       this.lg = null;
       this.initialized = false;
@@ -91,7 +94,7 @@ export class WasmGitEngine implements IGitAuditEngine {
     fromCommitSha?: string | null
   ): Promise<{ branchName: string; commitSha: string; bifurcated: boolean }> {
     return this.enqueue(() =>
-      this.runWithRecycleRetry(() => {
+      this.runWithRecycleRetry(async () => {
         const lg = this.requireModule();
         const FS = lg.FS;
         const normalizedPath = vaultPath.replace(/\\/g, "/").replace(/^\/+/, "");
@@ -134,7 +137,7 @@ export class WasmGitEngine implements IGitAuditEngine {
 
         const commitSha = this.resolveBranchTipSync(branchName);
         if (this.useMemfsSync) {
-          this.flushGitDirToDisk();
+          await this.flushGitDirToDiskAsync();
         }
         return { branchName, commitSha, bifurcated };
       })
@@ -148,7 +151,7 @@ export class WasmGitEngine implements IGitAuditEngine {
     message: string
   ): Promise<{ branchName: string; commitSha: string }> {
     return this.enqueue(() =>
-      this.runWithRecycleRetry(() => {
+      this.runWithRecycleRetry(async () => {
         const lg = this.requireModule();
         const FS = lg.FS;
         const normalizedPath = vaultPath.replace(/\\/g, "/").replace(/^\/+/, "");
@@ -178,7 +181,7 @@ export class WasmGitEngine implements IGitAuditEngine {
 
         const commitSha = this.resolveBranchTipSync(branchName);
         if (this.useMemfsSync) {
-          this.flushGitDirToDisk();
+          await this.flushGitDirToDiskAsync();
         }
         return { branchName, commitSha };
       })
@@ -191,7 +194,7 @@ export class WasmGitEngine implements IGitAuditEngine {
     content: string
   ): Promise<{ branchName: string; commitSha: string }> {
     return this.enqueue(() =>
-      this.runWithRecycleRetry(() => {
+      this.runWithRecycleRetry(async () => {
         const oldBranches = this.listBranchesSync(oldVaultPath);
         const newBranches = this.listBranchesSync(newVaultPath);
         const nextSeq = newBranches.length === 0 ? 1 : Math.max(...newBranches.map((b) => b.sequence)) + 1;
@@ -224,7 +227,7 @@ export class WasmGitEngine implements IGitAuditEngine {
         this.clearEditPointerSync(oldVaultPath);
         this.setEditPointerSync(newVaultPath, branchName, commitSha);
         if (this.useMemfsSync) {
-          this.flushGitDirToDisk();
+          await this.flushGitDirToDiskAsync();
         }
         return { branchName, commitSha };
       })
@@ -233,7 +236,7 @@ export class WasmGitEngine implements IGitAuditEngine {
 
   async deleteFile(vaultPath: string): Promise<{ branchName: string; commitSha: string } | null> {
     return this.enqueue(() =>
-      this.runWithRecycleRetry(() => {
+      this.runWithRecycleRetry(async () => {
         const branches = this.listBranchesSync(vaultPath);
         if (branches.length === 0) return null;
 
@@ -263,7 +266,7 @@ export class WasmGitEngine implements IGitAuditEngine {
         this.clearEditPointerSync(vaultPath);
 
         if (this.useMemfsSync) {
-          this.flushGitDirToDisk();
+          await this.flushGitDirToDiskAsync();
         }
         return { branchName: archivedLatestName, commitSha };
       })
@@ -318,10 +321,10 @@ export class WasmGitEngine implements IGitAuditEngine {
   }
 
   async setEditPointer(vaultPath: string, branchName: string, commitSha: string): Promise<void> {
-    return this.enqueue(() => {
+    return this.enqueue(async () => {
       this.setEditPointerSync(vaultPath, branchName, commitSha);
       if (this.useMemfsSync) {
-        this.flushGitDirToDisk();
+        await this.flushRefToDiskAsync(formatEditBranchName(branchName), commitSha);
       }
     });
   }
@@ -339,10 +342,10 @@ export class WasmGitEngine implements IGitAuditEngine {
   }
 
   async clearEditPointer(vaultPath: string): Promise<void> {
-    return this.enqueue(() => {
+    return this.enqueue(async () => {
       this.clearEditPointerSync(vaultPath);
       if (this.useMemfsSync) {
-        this.flushGitDirToDisk();
+        await this.flushGitDirToDiskAsync();
       }
     });
   }
@@ -400,20 +403,20 @@ export class WasmGitEngine implements IGitAuditEngine {
     }
   }
 
-  private async runWithRecycleRetry<T>(op: () => T): Promise<T> {
+  private async runWithRecycleRetry<T>(op: () => Promise<T> | T): Promise<T> {
     if (this.callMainCount >= MAX_CALLS_BEFORE_RECYCLE) {
       if (this.useMemfsSync) {
-        this.flushGitDirToDisk();
+        await this.flushGitDirToDiskAsync();
       }
       await this.bootWasmInstance();
     }
 
     try {
-      return op();
+      return await op();
     } catch (err) {
       if (err instanceof WebAssembly.RuntimeError) {
         await this.bootWasmInstance();
-        return op();
+        return await op();
       }
       throw err;
     }
@@ -747,31 +750,46 @@ export class WasmGitEngine implements IGitAuditEngine {
     const diskGit = join(this.options.repoDir, ".git");
     if (!existsSync(diskGit)) return;
 
-    const copyRecursive = (diskDir: string, vfsDir: string) => {
+    const copyRecursive = (diskDir: string, vfsDir: string, inObjectsDir: boolean) => {
       FS.mkdirTree(vfsDir);
       for (const entry of readdirSync(diskDir)) {
         const diskPath = join(diskDir, entry);
         const vfsPath = `${vfsDir}/${entry}`;
         const st = statSync(diskPath);
         if (st.isDirectory()) {
-          copyRecursive(diskPath, vfsPath);
+          copyRecursive(diskPath, vfsPath, inObjectsDir || entry === "objects");
         } else {
           FS.writeFile(vfsPath, new Uint8Array(readFileSync(diskPath)));
+          if (inObjectsDir) {
+            this.flushedObjects.add(vfsPath);
+          }
         }
       }
     };
 
-    copyRecursive(diskGit, `${REPO_MOUNT}/.git`);
+    copyRecursive(diskGit, `${REPO_MOUNT}/.git`, false);
   }
 
-  private flushGitDirToDisk(): void {
+  private async ensureDiskDirAsync(diskDir: string): Promise<void> {
+    if (this.createdDiskDirs.has(diskDir)) return;
+    await mkdir(diskDir, { recursive: true });
+    this.createdDiskDirs.add(diskDir);
+  }
+
+  private async flushRefToDiskAsync(branchName: string, commitSha: string): Promise<void> {
+    const diskRefPath = join(this.options.repoDir, ".git", "refs", "heads", ...branchName.split("/"));
+    await this.ensureDiskDirAsync(dirname(diskRefPath));
+    await writeFile(diskRefPath, `${commitSha.trim()}\n`);
+  }
+
+  private async flushGitDirToDiskAsync(): Promise<void> {
     if (!this.lg) return;
     const FS = this.lg.FS;
     const vfsGit = `${REPO_MOUNT}/.git`;
     const diskGit = join(this.options.repoDir, ".git");
 
-    const syncRecursive = (vfsDir: string, diskDir: string, inObjectsDir: boolean) => {
-      mkdirSync(diskDir, { recursive: true });
+    const syncRecursive = async (vfsDir: string, diskDir: string, inObjectsDir: boolean): Promise<void> => {
+      await this.ensureDiskDirAsync(diskDir);
       let entries: string[] = [];
       try {
         entries = FS.readdir(vfsDir);
@@ -785,16 +803,19 @@ export class WasmGitEngine implements IGitAuditEngine {
         const diskPath = join(diskDir, entry);
         const st = FS.stat(vfsPath);
         if (FS.isDir(st.mode)) {
-          syncRecursive(vfsPath, diskPath, inObjectsDir || entry === "objects");
+          await syncRecursive(vfsPath, diskPath, inObjectsDir || entry === "objects");
         } else {
-          // Objetos Git são imutáveis por hash SHA: evita regravações em disco
-          if (inObjectsDir && existsSync(diskPath)) continue;
+          // Objetos Git são imutáveis por hash SHA: evita syscalls e regravações
+          if (inObjectsDir && this.flushedObjects.has(vfsPath)) continue;
           const data = FS.readFile(vfsPath);
-          writeFileSync(diskPath, data);
+          await writeFile(diskPath, data);
+          if (inObjectsDir) {
+            this.flushedObjects.add(vfsPath);
+          }
         }
       }
     };
 
-    syncRecursive(vfsGit, diskGit, false);
+    await syncRecursive(vfsGit, diskGit, false);
   }
 }
