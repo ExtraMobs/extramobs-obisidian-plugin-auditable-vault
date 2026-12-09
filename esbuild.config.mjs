@@ -53,7 +53,7 @@ const context = await esbuild.context({
         build.onEnd((result) => {
           if (result.errors.length > 0) return;
 
-          let pluginId = "meu-plugin-obsidian";
+          let pluginId = "extramobs-auditable-vault";
           try {
             const manifest = JSON.parse(readFileSync("manifest.json", "utf8"));
             if (manifest.id) pluginId = manifest.id;

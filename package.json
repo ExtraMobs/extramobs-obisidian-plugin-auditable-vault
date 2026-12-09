@@ -1,7 +1,7 @@
 {
-  "name": "obsidian-plugin",
+  "name": "extramobs-auditable-vault",
   "version": "1.0.0",
-  "description": "Plugin para o Obsidian",
+  "description": "Robust Git-based archiving and auditing plugin for Obsidian.",
   "main": "main.js",
   "scripts": {
     "dev": "node esbuild.config.mjs",
@@ -13,7 +13,7 @@
     "obsidian",
     "plugin"
   ],
-  "author": "",
+  "author": "ExtraMobs",
   "license": "MIT",
   "devDependencies": {
     "@codemirror/commands": "^6.11.2",
