@@ -1,4 +1,5 @@
 import { App, Notice, TFile } from "obsidian";
+import { formatCommitMessage } from "../git/commit-message";
 import type { DiskGitEngine } from "../git/disk-git-engine";
 import { dirnamePosix } from "../git/storage-adapter";
 import type { AuditController } from "./audit-controller";
@@ -53,6 +54,23 @@ export class VaultNoteMaterializer {
               conflicts.push(item.vaultPath);
               return;
             }
+
+            const targetIpns = preferredDeviceIpns ?? this.engine.getDeviceIpns();
+            const localBranches = await this.engine
+              .getRefStore()
+              .listDeviceBranches(item.vaultPath, targetIpns);
+            if (localBranches.length === 0) {
+              // Arquivo pré-existente no cofre ainda não rastreado: registra a versão local e preserva o .md intacto
+              const res = await this.engine.commitFile(
+                item.vaultPath,
+                current,
+                formatCommitMessage("init", "note_created", item.vaultPath)
+              );
+              await this.engine.setEditPointer(item.vaultPath, res.branchName, res.commitSha);
+              conflicts.push(item.vaultPath);
+              return;
+            }
+
             await this.app.vault.modify(existing, item.content);
             updatedCount++;
           }

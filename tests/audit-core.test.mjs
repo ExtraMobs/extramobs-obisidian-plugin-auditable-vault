@@ -128,6 +128,8 @@ let AsyncSerialQueue;
 let DraftQueue;
 let sanitizeSettings;
 let detectDefaultDeviceName;
+let VaultNoteMaterializer;
+let MockTFile;
 let createAuditEditorExtension;
 let EditorState;
 let history;
@@ -156,6 +158,13 @@ export class Setting {
 export class App {}
 export class Notice {}
 export class Modal {}
+export class TFile {
+  constructor(public path: string) {
+    const idx = path.lastIndexOf(".");
+    this.extension = idx !== -1 ? path.slice(idx + 1) : "";
+  }
+  extension: string;
+}
 `
   );
 
@@ -174,6 +183,8 @@ export { DraftQueue } from ${JSON.stringify(join(projectRoot, "src/audit/draft-q
 export { AsyncSerialQueue } from ${JSON.stringify(join(projectRoot, "src/core/async-queue.ts"))};
 export { sanitizeSettings } from ${JSON.stringify(join(projectRoot, "src/settings/audit-settings.ts"))};
 export { detectDefaultDeviceName } from ${JSON.stringify(join(projectRoot, "src/settings/device-name.ts"))};
+export { VaultNoteMaterializer } from ${JSON.stringify(join(projectRoot, "src/audit/vault-note-materializer.ts"))};
+export { TFile as MockTFile } from "obsidian";
 export { createAuditEditorExtension } from ${JSON.stringify(join(projectRoot, "src/editor/cm6-audit-extension.ts"))};
 export { EditorState } from "@codemirror/state";
 export { history, undo, redo } from "@codemirror/commands";
@@ -228,6 +239,8 @@ export { computeLineDiff, computeDiffStats } from ${JSON.stringify(join(projectR
   DraftQueue = loaded.DraftQueue;
   sanitizeSettings = loaded.sanitizeSettings;
   detectDefaultDeviceName = loaded.detectDefaultDeviceName;
+  VaultNoteMaterializer = loaded.VaultNoteMaterializer;
+  MockTFile = loaded.MockTFile;
   createAuditEditorExtension = loaded.createAuditEditorExtension;
   EditorState = loaded.EditorState;
   history = loaded.history;
@@ -1549,5 +1562,66 @@ describe("v0.0.3 Hybrid PQC (Ed25519 + ML-DSA-65), <IPNS>/... namespace, IBlockT
       navigatorObj: { userAgent: "" },
     });
     assert.equal(fallback, "Obsidian");
+  });
+
+  it("preserves untracked pre-existing local notes on merge by committing local content as conflict", async () => {
+    const ipnsLocal = generateLocalDeviceIpns();
+    const ipnsRemote = generateLocalDeviceIpns();
+
+    const engineRemote = new DiskGitEngine({
+      storage: createInMemoryStorage(),
+      deviceIpns: ipnsRemote,
+    });
+    await engineRemote.init();
+    await engineRemote.commitFile("Bem-vindo.md", "versão remota", "init: Bem-vindo.md\n\nnote_created");
+    await engineRemote.commitFile("NovaRemota.md", "só no remoto", "init: NovaRemota.md\n\nnote_created");
+    const remoteCar = await engineRemote.exportCar();
+
+    const engineLocal = new DiskGitEngine({
+      storage: createInMemoryStorage(),
+      deviceIpns: ipnsLocal,
+    });
+    await engineLocal.init();
+    await engineLocal.importCar(remoteCar);
+
+    // Simula vault local que já tinha Bem-vindo.md antes de entrar na cadeia
+    const vaultFiles = new Map([["Bem-vindo.md", "local pré-existente"]]);
+    const mockApp = {
+      vault: {
+        adapter: {
+          exists: async (p) => vaultFiles.has(p),
+        },
+        getAbstractFileByPath: (p) => (vaultFiles.has(p) ? new MockTFile(p) : null),
+        read: async (file) => vaultFiles.get(file.path),
+        modify: async (file, content) => {
+          vaultFiles.set(file.path, content);
+        },
+        create: async (p, content) => {
+          vaultFiles.set(p, content);
+          return new MockTFile(p);
+        },
+        createFolder: async () => {},
+      },
+    };
+
+    const controller = new AuditController(engineLocal, { cursors: {} }, async () => {}, 0);
+    const materializer = new VaultNoteMaterializer(mockApp, engineLocal, controller);
+    const res = await materializer.materializeActiveFiles(ipnsLocal);
+
+    assert.equal(vaultFiles.get("NovaRemota.md"), "só no remoto");
+    assert.equal(vaultFiles.get("Bem-vindo.md"), "local pré-existente");
+    assert.deepEqual(res.conflicts, ["Bem-vindo.md"]);
+    assert.equal(res.createdCount, 1);
+    assert.equal(res.updatedCount, 0);
+
+    const branches = await engineLocal.listBranches("Bem-vindo.md");
+    assert.equal(branches.length, 2);
+    assert.equal(branches[0].deviceIpns, ipnsLocal);
+    assert.equal(branches[1].deviceIpns, ipnsRemote);
+    assert.equal(await engineLocal.readFileAtCommit("Bem-vindo.md", branches[0].tipSha), "local pré-existente");
+    assert.equal(await engineLocal.readFileAtCommit("Bem-vindo.md", branches[1].tipSha), "versão remota");
+
+    await engineRemote.dispose();
+    await engineLocal.dispose();
   });
 });
