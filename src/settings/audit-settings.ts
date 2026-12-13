@@ -29,7 +29,7 @@ export interface StoredPluginData {
 export const DEFAULT_SYNC_CHAIN_SETTINGS: SyncChainSettings = {
   enabled: false,
   autoConnect: false,
-  topic: "",
+  topic: "obsidian-vault",
   deviceName: "",
   deviceIpns: "",
   rememberCredentials: false,
@@ -76,7 +76,7 @@ function sanitizeSyncChainSettings(raw?: Partial<SyncChainSettings> | null): Syn
       typeof raw?.autoConnect === "boolean"
         ? raw.autoConnect
         : DEFAULT_SYNC_CHAIN_SETTINGS.autoConnect,
-    topic: typeof raw?.topic === "string" ? raw.topic.replace(/[\r\n]+/g, "").trim() : "",
+    topic: sanitizeSingleLine(raw?.topic, DEFAULT_SYNC_CHAIN_SETTINGS.topic),
     deviceName: sanitizeSingleLine(raw?.deviceName, ""),
     deviceIpns:
       typeof raw?.deviceIpns === "string" ? raw.deviceIpns.replace(/[\r\n]+/g, "").trim() : "",
@@ -186,7 +186,7 @@ export class AuditSettingTab extends PluginSettingTab {
     new Setting(containerEl)
       .setName("Ativar sincronização (opcional)")
       .setDesc(
-        `Sincroniza suas notas e histórico em cadeia P2P via Helia/GossipSub com assinatura híbrida Ed25519 + ML-DSA-65. Status atual: ${status}.`
+        `Sincroniza suas notas e histórico em cadeia entre seus dispositivos. Status atual: ${status}.`
       )
       .addToggle((toggle) =>
         toggle.setValue(sync.enabled).onChange(async (value) => {
@@ -201,9 +201,16 @@ export class AuditSettingTab extends PluginSettingTab {
 
     if (!sync.enabled) return;
 
+    const ipnsDesc = document.createDocumentFragment();
+    ipnsDesc.appendText("Exibido no histórico para identificar este aparelho — id IPNS (");
+    const ipnsCode = document.createElement("code");
+    ipnsCode.textContent = sync.deviceIpns || "gerando...";
+    ipnsDesc.appendChild(ipnsCode);
+    ipnsDesc.appendText(").");
+
     new Setting(containerEl)
       .setName("Nome deste dispositivo")
-      .setDesc(`Exibido no grafo para identificar o namespace ${sync.deviceIpns || "(gerando...)"}.`)
+      .setDesc(ipnsDesc)
       .addText((text) =>
         text
           .setPlaceholder("Ex.: Meu-PC / SM-S928B")
@@ -215,22 +222,9 @@ export class AuditSettingTab extends PluginSettingTab {
       );
 
     new Setting(containerEl)
-      .setName("Tópico da cadeia")
-      .setDesc("Identificador escolhido por você para o canal da sua cadeia de sincronização.")
-      .addText((text) =>
-        text
-          .setPlaceholder("meu-vault-pessoal")
-          .setValue(sync.topic)
-          .onChange(async (value) => {
-            sync.topic = value.trim();
-            await this.host.saveSettings();
-          })
-      );
-
-    new Setting(containerEl)
-      .setName("Senha da cadeia (Ed25519 + ML-DSA-65)")
+      .setName("Senha da cadeia")
       .setDesc(
-        "Usada para derivar as chaves pós-quânticas que assinam e validam pacotes no GossipSub (nunca enviada pela rede)."
+        "Protege sua cadeia de sincronização contra alterações não autorizadas (nunca enviada pela rede)."
       )
       .addText((text) => {
         text.inputEl.type = "password";
@@ -243,7 +237,7 @@ export class AuditSettingTab extends PluginSettingTab {
     new Setting(containerEl)
       .setName("Lembrar credencial da cadeia neste dispositivo")
       .setDesc(
-        "Por padrão as chaves derivadas ficam apenas em memória. Ative para reconectar sem redigitar a senha."
+        "Por padrão a chave derivada fica apenas em memória. Ative para reconectar sem redigitar a senha."
       )
       .addToggle((toggle) =>
         toggle.setValue(sync.rememberCredentials).onChange(async (value) => {
@@ -258,7 +252,7 @@ export class AuditSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName("Conectar automaticamente ao abrir o Obsidian")
-      .setDesc("Inicia o nó Helia ao abrir o vault quando houver credencial salva neste dispositivo.")
+      .setDesc("Conecta à cadeia automaticamente ao abrir o cofre quando houver credencial salva.")
       .addToggle((toggle) =>
         toggle.setValue(sync.autoConnect).onChange(async (value) => {
           sync.autoConnect = value;
@@ -267,24 +261,8 @@ export class AuditSettingTab extends PluginSettingTab {
       );
 
     new Setting(containerEl)
-      .setName("Relays P2P opcionais (multiaddr)")
-      .setDesc("Um multiaddr por linha. P2P direto (IPv6/WebRTC) é sempre tentado primeiro.")
-      .addTextArea((area) =>
-        area
-          .setPlaceholder("/dns4/relay.exemplo/tcp/443/wss/p2p/...")
-          .setValue(sync.relayMultiaddrs.join("\n"))
-          .onChange(async (value) => {
-            sync.relayMultiaddrs = value
-              .split(/\r?\n/)
-              .map((s) => s.trim())
-              .filter(Boolean);
-            await this.host.saveSettings();
-          })
-      );
-
-    new Setting(containerEl)
       .setName("Conexão e ações da cadeia")
-      .setDesc("Gerencie a conexão P2P, dispare sincronização manual ou copie o convite.")
+      .setDesc("Gerencie a conexão, sincronize manualmente ou copie o convite para outro aparelho.")
       .addButton((btn) =>
         btn
           .setButtonText(status === "connected" ? "Desconectar" : "Conectar")
@@ -298,7 +276,9 @@ export class AuditSettingTab extends PluginSettingTab {
               }
               this.display();
             } catch (err) {
-              new Notice(err instanceof Error ? err.message : "Erro ao alterar conexão P2P.");
+              new Notice(
+                err instanceof Error ? err.message : "Erro ao alterar conexão de sincronização."
+              );
             }
           })
       )
@@ -323,7 +303,7 @@ export class AuditSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName("Entrar em cadeia existente (convite)")
-      .setDesc("Cole o código extramobs-sync:// gerado no primeiro dispositivo e clique em Entrar.")
+      .setDesc("Cole o código gerado no primeiro dispositivo e toque em Entrar na cadeia.")
       .addText((text) =>
         text
           .setPlaceholder("extramobs-sync://...")
@@ -352,6 +332,37 @@ export class AuditSettingTab extends PluginSettingTab {
             );
           }
         })
+      );
+
+    containerEl.createEl("h4", { text: "Avançado" });
+
+    new Setting(containerEl)
+      .setName("Nome do canal")
+      .setDesc("Canal usado para escutar a sincronização em cadeia entre seus dispositivos.")
+      .addText((text) =>
+        text
+          .setPlaceholder(DEFAULT_SYNC_CHAIN_SETTINGS.topic)
+          .setValue(sync.topic)
+          .onChange(async (value) => {
+            sync.topic = value.trim() || DEFAULT_SYNC_CHAIN_SETTINGS.topic;
+            await this.host.saveSettings();
+          })
+      );
+
+    new Setting(containerEl)
+      .setName("Servidores de apoio (relays opcionais)")
+      .setDesc("Um endereço por linha. A conexão direta entre aparelhos é sempre tentada primeiro.")
+      .addTextArea((area) =>
+        area
+          .setPlaceholder("/dns4/relay.exemplo/tcp/443/wss/p2p/...")
+          .setValue(sync.relayMultiaddrs.join("\n"))
+          .onChange(async (value) => {
+            sync.relayMultiaddrs = value
+              .split(/\r?\n/)
+              .map((s) => s.trim())
+              .filter(Boolean);
+            await this.host.saveSettings();
+          })
       );
   }
 }

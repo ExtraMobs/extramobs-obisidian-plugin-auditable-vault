@@ -189,7 +189,7 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
       sc.savedCredentials = creds;
       await this.savePluginData();
     }
-    new Notice(`Sincronização conectada na cadeia "${sc.topic}".`);
+    new Notice(`Sincronização conectada no canal "${sc.topic}".`);
   }
 
   async disconnectSyncChain(): Promise<void> {
@@ -209,7 +209,7 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
   async copySyncChainInvite(): Promise<void> {
     if (!this.syncManager) return;
     if (!this.settings.syncChain.topic) {
-      new Notice("Configure o tópico da cadeia antes de gerar um convite.");
+      new Notice("Configure o nome do canal antes de gerar um convite.");
       return;
     }
     // Garante config no manager mesmo antes de conectar

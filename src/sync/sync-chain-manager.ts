@@ -96,7 +96,7 @@ export class SyncChainManager {
   ): Promise<SerializedChainCredentials> {
     const cleanTopic = config.topic.trim();
     if (!cleanTopic) {
-      throw new Error("Informe o tópico da cadeia de sincronização.");
+      throw new Error("Informe o nome do canal de sincronização.");
     }
 
     let auth: HybridChainAuth;
@@ -186,7 +186,7 @@ export class SyncChainManager {
 
   async getInviteCode(): Promise<string> {
     if (!this.config) {
-      throw new Error("Configure o tópico da cadeia antes de gerar um convite.");
+      throw new Error("Configure o nome do canal antes de gerar um convite.");
     }
     const rootCid = await this.engine.getRootCidString();
     const invite: SyncChainInvite = {
