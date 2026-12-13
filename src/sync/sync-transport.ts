@@ -13,6 +13,7 @@ export interface SyncAnnouncement {
 export interface SyncTransportStartConfig {
   topic: string;
   relayMultiaddrs?: string[];
+  disableDiscovery?: boolean;
 }
 
 export type SyncAnnouncementListener = (announcement: SyncAnnouncement) => void;

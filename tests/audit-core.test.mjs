@@ -130,6 +130,7 @@ let sanitizeSettings;
 let detectDefaultDeviceName;
 let VaultNoteMaterializer;
 let MockTFile;
+let HeliaP2pTransport;
 let createAuditEditorExtension;
 let EditorState;
 let history;
@@ -185,6 +186,7 @@ export { sanitizeSettings } from ${JSON.stringify(join(projectRoot, "src/setting
 export { detectDefaultDeviceName } from ${JSON.stringify(join(projectRoot, "src/settings/device-name.ts"))};
 export { VaultNoteMaterializer } from ${JSON.stringify(join(projectRoot, "src/audit/vault-note-materializer.ts"))};
 export { TFile as MockTFile } from "obsidian";
+export { HeliaP2pTransport } from ${JSON.stringify(join(projectRoot, "src/sync/helia-p2p-transport.ts"))};
 export { createAuditEditorExtension } from ${JSON.stringify(join(projectRoot, "src/editor/cm6-audit-extension.ts"))};
 export { EditorState } from "@codemirror/state";
 export { history, undo, redo } from "@codemirror/commands";
@@ -199,7 +201,7 @@ export { computeLineDiff, computeDiffStats } from ${JSON.stringify(join(projectR
   await esbuild.build({
     entryPoints: [entryFile],
     bundle: true,
-    platform: "node",
+    platform: "browser",
     format: "cjs",
     nodePaths: [join(projectRoot, "node_modules")],
     loader: {
@@ -241,6 +243,7 @@ export { computeLineDiff, computeDiffStats } from ${JSON.stringify(join(projectR
   detectDefaultDeviceName = loaded.detectDefaultDeviceName;
   VaultNoteMaterializer = loaded.VaultNoteMaterializer;
   MockTFile = loaded.MockTFile;
+  HeliaP2pTransport = loaded.HeliaP2pTransport;
   createAuditEditorExtension = loaded.createAuditEditorExtension;
   EditorState = loaded.EditorState;
   history = loaded.history;
@@ -1623,5 +1626,33 @@ describe("v0.0.3 Hybrid PQC (Ed25519 + ML-DSA-65), <IPNS>/... namespace, IBlockT
 
     await engineRemote.dispose();
     await engineLocal.dispose();
+  });
+
+  it("starts and stops HeliaP2pTransport cleanly and publishes gossipsub announcements without Not started", async () => {
+    const engine = new DiskGitEngine({
+      storage: createInMemoryStorage(),
+      deviceIpns: generateLocalDeviceIpns(),
+    });
+    await engine.init();
+    const transport = new HeliaP2pTransport(engine.getIpldBridge().getBlockstore());
+
+    try {
+      await transport.start({ topic: "obsidian-vault", disableDiscovery: true });
+      assert.equal(transport.getStatus(), "connected");
+      assert.ok(transport.getPeerId());
+
+      const rootCid = await engine.getRootCidString();
+      await transport.publishAnnouncement({
+        topic: "obsidian-vault",
+        rootCid,
+        senderIpns: engine.getDeviceIpns(),
+        deviceName: "TestNode",
+        timestamp: Date.now(),
+      });
+    } finally {
+      await transport.stop();
+      assert.equal(transport.getStatus(), "disconnected");
+      await engine.dispose();
+    }
   });
 });

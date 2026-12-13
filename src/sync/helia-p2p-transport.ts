@@ -1,4 +1,5 @@
 import { gossipsub } from "@chainsafe/libp2p-gossipsub";
+import { libp2pDefaults } from "@helia/libp2p";
 import * as dagCbor from "@ipld/dag-cbor";
 import { createHelia } from "helia";
 import { CID } from "multiformats/cid";
@@ -72,18 +73,25 @@ export class HeliaP2pTransport implements ISyncTransport {
     this.status = "connecting";
     const channel = topicChannel(config.topic);
 
+    let createdNode: Awaited<ReturnType<typeof createHelia>> | null = null;
     try {
-      const heliaNode = await createHelia({
+      const defaults = libp2pDefaults();
+      const heliaNode = createHelia({
         blockstore: this.blockstore.toHeliaBlockstore() as never,
         libp2p: {
+          ...defaults,
+          ...(config.disableDiscovery ? { peerDiscovery: [] } : {}),
           services: {
+            ...defaults.services,
             pubsub: gossipsub({
               allowPublishToZeroTopicPeers: true,
               emitSelf: false,
             }) as never,
           },
-        },
+        } as never,
       });
+      createdNode = heliaNode;
+      await heliaNode.start();
 
       this.helia = heliaNode;
       this.subscribedTopic = channel;
@@ -139,6 +147,12 @@ export class HeliaP2pTransport implements ISyncTransport {
 
       this.status = "connected";
     } catch (err) {
+      if (createdNode) {
+        await createdNode.stop().catch(() => {});
+      }
+      this.helia = null;
+      this.subscribedTopic = null;
+      this.messageHandler = null;
       this.status = "error";
       throw err;
     }
