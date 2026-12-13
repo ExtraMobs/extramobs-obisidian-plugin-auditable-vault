@@ -19,6 +19,11 @@ type HistoryViewMode = "linear" | "graph";
  * Modo padrão `linear` (branch virtual unificada com passos de `Ctrl+Z` repetidos)
  * com alternância para o modo `graph` (grafo multi-branch real).
  */
+export interface AuditModalDeviceContext {
+  localDeviceIpns?: string | null;
+  resolveDeviceName?: (ipnsKey: string) => string | null;
+}
+
 export class AuditHistoryModal extends Modal {
   private historyMode: HistoryViewMode = "linear";
   private selectedKey: string | null = null;
@@ -40,9 +45,21 @@ export class AuditHistoryModal extends Modal {
     private readonly vaultPath: string,
     private readonly reader: GitHistoryReader,
     private readonly controller: AuditController,
-    private readonly onApplyCheckout: (branchName: string, commitSha: string, content: string) => Promise<void>
+    private readonly onApplyCheckout: (branchName: string, commitSha: string, content: string) => Promise<void>,
+    private readonly deviceContext: AuditModalDeviceContext = {}
   ) {
     super(app);
+  }
+
+  private formatTipBadgeLabel(branch: AuditBranch): string {
+    const base = `PONTA #${branch.sequence}`;
+    if (!branch.deviceIpns) return base;
+    if (this.deviceContext.localDeviceIpns && branch.deviceIpns === this.deviceContext.localDeviceIpns) {
+      const localName = this.deviceContext.resolveDeviceName?.(branch.deviceIpns);
+      return localName ? `${base} · ${localName} (Este)` : `${base} (Este)`;
+    }
+    const resolved = this.deviceContext.resolveDeviceName?.(branch.deviceIpns);
+    return `${base} · ${resolved || branch.deviceIpns.slice(0, 10)}`;
   }
 
   async onOpen(): Promise<void> {
@@ -175,7 +192,12 @@ export class AuditHistoryModal extends Modal {
   }
 
   private renderLinearPane(graphPane: HTMLElement): void {
-    const timeline = buildLinearTimeline(this.branches, this.logsByBranch, this.activeCommitSha);
+    const timeline = buildLinearTimeline(
+      this.branches,
+      this.logsByBranch,
+      this.activeCommitSha,
+      this.deviceContext.localDeviceIpns
+    );
     if (timeline.rowCount === 0) {
       graphPane.createDiv({ cls: "audit-empty", text: "Nenhum commit nesta visualização." });
       return;
@@ -240,7 +262,7 @@ export class AuditHistoryModal extends Modal {
       for (const tipBranch of step.tipOfBranches) {
         const tipBadge = topRow.createSpan({
           cls: "audit-badge is-tip",
-          text: `PONTA #${tipBranch.sequence}`,
+          text: this.formatTipBadgeLabel(tipBranch),
         });
         const tipLane = branchLaneMap.get(tipBranch.name) ?? 0;
         tipBadge.style.borderColor = getBranchColor(tipLane);
@@ -259,7 +281,11 @@ export class AuditHistoryModal extends Modal {
   }
 
   private renderGraphPane(graphPane: HTMLElement): void {
-    const graph = buildCommitGraph(this.branches, this.logsByBranch);
+    const graph = buildCommitGraph(
+      this.branches,
+      this.logsByBranch,
+      this.deviceContext.localDeviceIpns
+    );
     if (graph.rowCount === 0) {
       graphPane.createDiv({ cls: "audit-empty", text: "Nenhum commit nesta visualização." });
       return;
@@ -319,7 +345,7 @@ export class AuditHistoryModal extends Modal {
       for (const tipBranch of node.tipOfBranches) {
         const tipBadge = topRow.createSpan({
           cls: "audit-badge is-tip",
-          text: `PONTA #${tipBranch.sequence}`,
+          text: this.formatTipBadgeLabel(tipBranch),
         });
         const tipLane = branchLaneMap.get(tipBranch.name) ?? node.lane;
         tipBadge.style.borderColor = getBranchColor(tipLane);

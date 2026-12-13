@@ -47,6 +47,27 @@ export function getBranchColor(lane: number): string {
   return BRANCH_PALETTE[lane % BRANCH_PALETTE.length];
 }
 
+export function sortBranchesPrioritizingDevice(
+  branches: AuditBranch[],
+  localDeviceIpns?: string | null
+): AuditBranch[] {
+  const cleanLocal = localDeviceIpns?.trim() || null;
+  const rankOf = (ipns?: string | null): number => {
+    if (cleanLocal && ipns === cleanLocal) return 0;
+    if (!ipns) return 1;
+    return 2;
+  };
+  return [...branches].sort((a, b) => {
+    const ra = rankOf(a.deviceIpns);
+    const rb = rankOf(b.deviceIpns);
+    if (ra !== rb) return ra - rb;
+    if ((a.deviceIpns ?? "") !== (b.deviceIpns ?? "")) {
+      return (a.deviceIpns ?? "").localeCompare(b.deviceIpns ?? "");
+    }
+    return a.sequence - b.sequence;
+  });
+}
+
 /**
  * Constrói o layout do grafo de commits em ordem bottom-up:
  * - Commit raiz na base (`row = rowCount - 1`)
@@ -55,9 +76,10 @@ export function getBranchColor(lane: number): string {
  */
 export function buildCommitGraph(
   branches: AuditBranch[],
-  logsByBranch: Map<string, AuditCommit[]>
+  logsByBranch: Map<string, AuditCommit[]>,
+  localDeviceIpns?: string | null
 ): CommitGraphLayout {
-  const sortedBranches = [...branches].sort((a, b) => a.sequence - b.sequence);
+  const sortedBranches = sortBranchesPrioritizingDevice(branches, localDeviceIpns);
   const rawBySha = new Map<string, RawNode>();
 
   sortedBranches.forEach((branch, lane) => {

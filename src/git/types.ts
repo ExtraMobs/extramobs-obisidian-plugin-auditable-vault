@@ -11,6 +11,7 @@ export interface AuditBranch {
   pathKey: string;
   sequence: number;
   tipSha: string;
+  deviceIpns?: string | null;
 }
 
 export interface FileAuditState {

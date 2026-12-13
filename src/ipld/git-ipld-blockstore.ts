@@ -1,6 +1,7 @@
 import * as dagCbor from "@ipld/dag-cbor";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
+import { NoopBlockTransform, type IBlockTransform } from "../crypto/block-transform";
 import type { GitObjectStore } from "../git/git-object-store";
 import { joinPosix, type IBinaryStorageAdapter } from "../git/storage-adapter";
 import {
@@ -53,12 +54,18 @@ function collectCidsFromValue(value: unknown, out: CID[]): void {
  * Blockstore IPLD com armazenamento único:
  * - Blocos `git-raw` (`0x78`) são lidos e gravados direto em `.git/objects/xx/yyyy...`
  * - Blocos `dag-cbor` (`0x71`) ficam em `.git/ipld/blocks/<cid>.cbor`
+ * - Suporta pipeline extensível `IBlockTransform` para futura criptografia simétrica de blocos.
  */
 export class GitIpldBlockstore implements IpldBlockstore {
+  private readonly transform: IBlockTransform;
+
   constructor(
     private readonly objects: GitObjectStore,
-    private readonly storage: IBinaryStorageAdapter
-  ) {}
+    private readonly storage: IBinaryStorageAdapter,
+    blockTransform?: IBlockTransform
+  ) {
+    this.transform = blockTransform ?? new NoopBlockTransform();
+  }
 
   cborRelPath(cid: CID): string {
     return joinPosix(IPLD_BLOCKS_DIR, `${cid.toString()}.cbor`);
@@ -94,7 +101,8 @@ export class GitIpldBlockstore implements IpldBlockstore {
       if (!(await this.storage.exists(rel))) {
         throw new Error(`Bloco dag-cbor não encontrado: ${cid.toString()}`);
       }
-      return this.storage.readBinary(rel);
+      const stored = await this.storage.readBinary(rel);
+      return this.transform.decode(stored);
     }
 
     throw new Error(`Codec IPLD não suportado: 0x${cid.code.toString(16)}`);
@@ -119,7 +127,8 @@ export class GitIpldBlockstore implements IpldBlockstore {
       }
       const rel = this.cborRelPath(cid);
       if (!(await this.storage.exists(rel))) {
-        await this.storage.writeBinary(rel, bytes);
+        const encoded = await this.transform.encode(bytes);
+        await this.storage.writeBinary(rel, encoded);
       }
       return cid;
     }
@@ -142,6 +151,61 @@ export class GitIpldBlockstore implements IpldBlockstore {
   async listCborBlockFiles(): Promise<string[]> {
     const listed = await this.storage.list(IPLD_BLOCKS_DIR);
     return listed.files;
+  }
+
+  /**
+   * Adapta o `GitIpldBlockstore` para a interface completa esperada pelo `createHelia`.
+   */
+  toHeliaBlockstore() {
+    const self = this;
+    return {
+      async open(): Promise<void> {},
+      async close(): Promise<void> {},
+      async has(key: CID): Promise<boolean> {
+        return self.has(key);
+      },
+      async get(key: CID): Promise<Uint8Array> {
+        return self.get(key);
+      },
+      async put(key: CID, val: Uint8Array): Promise<CID> {
+        return self.put(key, val);
+      },
+      async delete(key: CID): Promise<void> {
+        await self.delete(key);
+      },
+      async *putMany(
+        source: AsyncIterable<{ cid: CID; block: Uint8Array }> | Iterable<{ cid: CID; block: Uint8Array }>
+      ): AsyncGenerator<CID> {
+        for await (const { cid, block } of source) {
+          yield self.put(cid, block);
+        }
+      },
+      async *getMany(source: AsyncIterable<CID> | Iterable<CID>): AsyncGenerator<{ cid: CID; block: Uint8Array }> {
+        for await (const cid of source) {
+          const block = await self.get(cid);
+          yield { cid, block };
+        }
+      },
+      async *deleteMany(source: AsyncIterable<CID> | Iterable<CID>): AsyncGenerator<CID> {
+        for await (const cid of source) {
+          await self.delete(cid);
+          yield cid;
+        }
+      },
+      async *getAll(): AsyncGenerator<{ cid: CID; block: Uint8Array }> {
+        for (const fileRel of await self.listCborBlockFiles()) {
+          const name = fileRel.split("/").pop() ?? "";
+          if (!name.endsWith(".cbor")) continue;
+          try {
+            const cid = CID.parse(name.slice(0, -5));
+            const block = await self.get(cid);
+            yield { cid, block };
+          } catch {
+            // ignore malformed filename
+          }
+        }
+      },
+    };
   }
 
   /**

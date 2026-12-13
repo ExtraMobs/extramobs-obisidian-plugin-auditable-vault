@@ -111,6 +111,11 @@ let branchNaming;
 let DiskGitEngine;
 let gitCid;
 let CID;
+let HybridChainAuth;
+let generateLocalDeviceIpns;
+let encodeRepoRoot;
+let verifyRepoRootBytes;
+let SyncChainManager;
 let AuditController;
 let buildCommitGraph;
 let buildLinearTimeline;
@@ -148,6 +153,7 @@ export class Setting {
   addToggle() { return this; }
 }
 export class App {}
+export class Notice {}
 `
   );
 
@@ -158,6 +164,9 @@ export * as branchNaming from ${JSON.stringify(join(projectRoot, "src/git/branch
 export { DiskGitEngine } from ${JSON.stringify(join(projectRoot, "src/git/disk-git-engine.ts"))};
 export * as gitCid from ${JSON.stringify(join(projectRoot, "src/ipld/git-cid.ts"))};
 export { CID } from "multiformats/cid";
+export { HybridChainAuth, generateLocalDeviceIpns } from ${JSON.stringify(join(projectRoot, "src/crypto/chain-auth.ts"))};
+export { encodeRepoRoot, verifyRepoRootBytes } from ${JSON.stringify(join(projectRoot, "src/ipld/repo-root.ts"))};
+export { SyncChainManager } from ${JSON.stringify(join(projectRoot, "src/sync/sync-chain-manager.ts"))};
 export { AuditController } from ${JSON.stringify(join(projectRoot, "src/audit/audit-controller.ts"))};
 export { DraftQueue } from ${JSON.stringify(join(projectRoot, "src/audit/draft-queue.ts"))};
 export { AsyncSerialQueue } from ${JSON.stringify(join(projectRoot, "src/core/async-queue.ts"))};
@@ -199,6 +208,11 @@ export { computeLineDiff, computeDiffStats } from ${JSON.stringify(join(projectR
   DiskGitEngine = loaded.DiskGitEngine;
   gitCid = loaded.gitCid;
   CID = loaded.CID;
+  HybridChainAuth = loaded.HybridChainAuth;
+  generateLocalDeviceIpns = loaded.generateLocalDeviceIpns;
+  encodeRepoRoot = loaded.encodeRepoRoot;
+  verifyRepoRootBytes = loaded.verifyRepoRootBytes;
+  SyncChainManager = loaded.SyncChainManager;
   AuditController = loaded.AuditController;
   buildCommitGraph = loaded.buildCommitGraph;
   buildLinearTimeline = loaded.buildLinearTimeline;
@@ -919,11 +933,12 @@ describe("Double native undo after parent fallback & sanitizeSettings & CM6 exte
       notifyOnBifurcation: false,
       idleFlushMs: 2000,
     });
-    assert.deepEqual(clean, {
-      authorName: "Alice Admin",
-      authorEmail: "alice@example.com",
-      notifyOnBifurcation: false,
-    });
+    assert.equal(clean.authorName, "Alice Admin");
+    assert.equal(clean.authorEmail, "alice@example.com");
+    assert.equal(clean.notifyOnBifurcation, false);
+    assert.equal(clean.syncChain.enabled, false);
+    assert.equal(clean.syncChain.rememberCredentials, false);
+    assert.equal(clean.syncChain.savedCredentials, null);
     assert.equal("idleFlushMs" in clean, false);
   });
 
@@ -1279,5 +1294,207 @@ describe("v0.0.2 IPLD layer, single storage, CAR v1, Git CLI & multi-machine syn
       rmSync(repoA, { recursive: true, force: true });
       rmSync(repoB, { recursive: true, force: true });
     }
+  });
+});
+
+describe("v0.0.3 Hybrid PQC (Ed25519 + ML-DSA-65), <IPNS>/... namespace, IBlockTransform & SyncChainManager", () => {
+  it("signs and verifies RepoRoot v2 with Ed25519 + ML-DSA-65 and rejects tampered/forged payloads", async () => {
+    const authA = await HybridChainAuth.fromPassword("senha-secreta-123", "meu-vault");
+    const authA2 = await HybridChainAuth.fromPassword("senha-secreta-123", "meu-vault");
+    const attackerAuth = await HybridChainAuth.fromPassword("senha-errada", "meu-vault");
+
+    const pubA = authA.getPublicKeys();
+    const pubA2 = authA2.getPublicKeys();
+    assert.deepEqual(pubA.ed25519PubKey, pubA2.ed25519PubKey);
+    assert.deepEqual(pubA.mlDsaPubKey, pubA2.mlDsaPubKey);
+
+    const encoded = await encodeRepoRoot(
+      "refs/heads/k51abc/Nota.md/1",
+      { "refs/heads/k51abc/Nota.md/1": "a".repeat(40) },
+      {
+        peers: [{ ipnsKey: "k51abc00000000000001", deviceName: "PC", addedAt: 1000 }],
+        signer: authA,
+      }
+    );
+
+    const valid = await verifyRepoRootBytes(encoded.bytes, authA2);
+    assert.equal(valid.ok, true);
+    assert.equal(valid.root?.version, 2);
+    assert.equal(valid.root?.peers?.[0]?.deviceName, "PC");
+
+    // Rejeita verificação por outra senha (ou injeção no GossipSub)
+    const wrongKey = await verifyRepoRootBytes(encoded.bytes, attackerAuth);
+    assert.equal(wrongKey.ok, false);
+
+    // Rejeita bloco adulterado
+    const tampered = new Uint8Array(encoded.bytes);
+    tampered[tampered.length - 5] ^= 0xff;
+    const tamperedRes = await verifyRepoRootBytes(tampered, authA2);
+    assert.equal(tamperedRes.ok, false);
+  });
+
+  it("isolates branches under <IPNS>/..., prioritizes current device in graph/timeline, and supports IBlockTransform", async () => {
+    const ipnsA = generateLocalDeviceIpns();
+    const ipnsB = generateLocalDeviceIpns();
+    assert.equal(branchNaming.isDeviceIpnsSegment(ipnsA), true);
+    assert.notEqual(ipnsA, ipnsB);
+
+    const xorTransform = {
+      id: "test-xor",
+      async encode(plain) {
+        return plain.map((b) => b ^ 0x5a);
+      },
+      async decode(stored) {
+        return stored.map((b) => b ^ 0x5a);
+      },
+    };
+
+    const storage = createInMemoryStorage();
+    const engineA = new DiskGitEngine({
+      storage,
+      deviceIpns: ipnsA,
+      blockTransform: xorTransform,
+    });
+    await engineA.init();
+
+    const cA = await engineA.commitFile("Nota.md", "versao PC", "init: Nota.md\n\nnote_created");
+    assert.equal(cA.branchName, `${ipnsA}/Nota.md/1`);
+
+    // Simula outra branch remota vinda do dispositivo B
+    const engineB = new DiskGitEngine({
+      storage: createInMemoryStorage(),
+      deviceIpns: ipnsB,
+    });
+    await engineB.init();
+    const cB = await engineB.commitFile("Nota.md", "versao Celular", "init: Nota.md\n\nnote_created");
+    await engineA.importCar(await engineB.exportCar());
+
+    const branchesForB = await engineA.getRefStore().listBranches("Nota.md", ipnsB);
+    assert.equal(branchesForB.length, 2);
+    assert.equal(branchesForB[0].deviceIpns, ipnsB);
+    assert.equal(branchesForB[1].deviceIpns, ipnsA);
+
+    const logsMap = new Map([
+      [cA.branchName, await engineA.getLog(cA.branchName)],
+      [cB.branchName, await engineA.getLog(cB.branchName)],
+    ]);
+    const graph = buildCommitGraph(branchesForB, logsMap, ipnsB);
+    const nodeB = graph.nodes.find((n) => n.branchName === cB.branchName);
+    const nodeA = graph.nodes.find((n) => n.branchName === cA.branchName);
+    assert.equal(nodeB?.lane, 0);
+    assert.equal(nodeA?.lane, 1);
+
+    const timeline = buildLinearTimeline(branchesForB, logsMap, cB.commitSha, ipnsB);
+    assert.equal(timeline.steps.some((s) => s.branchName === cB.branchName), true);
+
+    await engineA.dispose();
+    await engineB.dispose();
+  });
+
+  it("syncs via SyncChainManager over mock GossipSub transport and blocks injected fake RepoRoots", async () => {
+    const ipnsA = generateLocalDeviceIpns();
+    const ipnsB = generateLocalDeviceIpns();
+
+    const engineA = new DiskGitEngine({ storage: createInMemoryStorage(), deviceIpns: ipnsA });
+    const engineB = new DiskGitEngine({ storage: createInMemoryStorage(), deviceIpns: ipnsB });
+    await engineA.init();
+    await engineB.init();
+
+    // Rede mock compartilhada simulando GossipSub + Bitswap entre A e B
+    const topicListeners = new Set();
+    const networkEngines = [engineA, engineB];
+
+    const createMockTransport = (ownEngine) => {
+      let status = "disconnected";
+      return {
+        async start() {
+          status = "connected";
+        },
+        async stop() {
+          status = "disconnected";
+        },
+        getStatus() {
+          return status;
+        },
+        getPeerId() {
+          return "mock-peer";
+        },
+        async publishAnnouncement(ann) {
+          for (const listener of topicListeners) {
+            listener(ann);
+          }
+        },
+        onAnnouncement(listener) {
+          topicListeners.add(listener);
+          return () => topicListeners.delete(listener);
+        },
+        async fetchBlock(cid) {
+          for (const eng of networkEngines) {
+            if (await eng.getIpldBridge().getBlockstore().has(cid)) {
+              return eng.getIpldBridge().getBlockstore().get(cid);
+            }
+          }
+          throw new Error(`Block not found: ${cid.toString()}`);
+        },
+        async fetchDag(rootCid, stopAtCids) {
+          let count = 0;
+          for (const eng of networkEngines) {
+            const bs = eng.getIpldBridge().getBlockstore();
+            if (!(await bs.has(rootCid))) continue;
+            for await (const blk of bs.walkDag(rootCid, stopAtCids)) {
+              const existed = await ownEngine.getIpldBridge().getBlockstore().has(blk.cid);
+              await ownEngine.getIpldBridge().getBlockstore().put(blk.cid, blk.bytes);
+              if (!existed) count++;
+            }
+            return count;
+          }
+          return count;
+        },
+      };
+    };
+
+    const rejectionsB = [];
+    const syncAppliedB = [];
+
+    const managerA = new SyncChainManager(engineA, createMockTransport(engineA));
+    const managerB = new SyncChainManager(engineB, createMockTransport(engineB), {
+      onSecurityRejection: (reason, cid) => rejectionsB.push({ reason, cid }),
+      onSyncApplied: (evt) => syncAppliedB.push(evt),
+    });
+
+    await managerA.connect({ topic: "vault-teste", deviceIpns: ipnsA, deviceName: "PC" }, { password: "pw" });
+    await managerB.connect({ topic: "vault-teste", deviceIpns: ipnsB, deviceName: "Celular" }, { password: "pw" });
+
+    // Atacante injeta um RepoRoot com senha errada no tópico
+    const attackerEngine = new DiskGitEngine({ storage: createInMemoryStorage(), deviceIpns: generateLocalDeviceIpns() });
+    await attackerEngine.init();
+    const attackerAuth = await HybridChainAuth.fromPassword("senha-atacante", "vault-teste");
+    attackerEngine.getIpldBridge().setAuth(attackerAuth);
+    await attackerEngine.commitFile("Maliciosa.md", "hacked", "init: Maliciosa.md\n\nnote_created");
+    networkEngines.push(attackerEngine);
+    const fakeCid = await attackerEngine.getRootCidString();
+
+    const attackerSync = await managerB.syncFromRemoteCid(fakeCid, { senderIpns: "k51attacker0000000000", deviceName: "Fake" });
+    assert.equal(attackerSync, null);
+    assert.equal(rejectionsB.length, 1);
+    assert.equal((await engineB.collectActiveVaultFiles(ipnsB)).length, 0);
+
+    // PC cria nota legítima e publica via GossipSub -> Celular valida, baixa delta e mescla
+    await engineA.commitFile("NotaSync.md", "ola celular!", "init: NotaSync.md\n\nnote_created");
+    await managerA.syncNow();
+    await new Promise((r) => setTimeout(r, 30));
+
+    assert.equal(syncAppliedB.length >= 1, true);
+    const filesOnB = await engineB.collectActiveVaultFiles(ipnsB);
+    assert.equal(filesOnB.length, 1);
+    assert.equal(filesOnB[0].vaultPath, "NotaSync.md");
+    assert.equal(filesOnB[0].content, "ola celular!");
+    assert.equal(managerB.getPeers().some((p) => p.deviceName === "PC"), true);
+
+    await managerA.disconnect();
+    await managerB.disconnect();
+    await engineA.dispose();
+    await engineB.dispose();
+    await attackerEngine.dispose();
   });
 });

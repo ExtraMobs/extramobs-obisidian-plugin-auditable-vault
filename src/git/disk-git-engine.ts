@@ -1,4 +1,5 @@
 import { AsyncSerialQueue } from "../core/async-queue";
+import type { IBlockTransform } from "../crypto/block-transform";
 import { IpldRepoBridge, type ImportCarResult } from "../ipld/ipld-repo-bridge";
 import {
   EDIT_BRANCH_PREFIX,
@@ -6,6 +7,7 @@ import {
   formatBranchName,
   formatDeleteTimestamp,
   normalizeVaultPath,
+  parseAuditBranchName,
 } from "./branch-naming";
 import { formatCommitMessage } from "./commit-message";
 import { GitObjectStore } from "./git-object-store";
@@ -25,6 +27,10 @@ export interface DiskGitEngineOptions {
   storage: IBinaryStorageAdapter;
   authorName?: string;
   authorEmail?: string;
+  /** Identificador IPNS opcional do dispositivo atual para namespace `<IPNS>/<caminho>/<seq>`. */
+  deviceIpns?: string | null;
+  /** Pipeline opcional de transformação de blocos IPLD (extensível para criptografia). */
+  blockTransform?: IBlockTransform;
 }
 
 export interface MaterializedVaultFile {
@@ -32,6 +38,7 @@ export interface MaterializedVaultFile {
   content: string;
   branchName: string;
   commitSha: string;
+  hasOtherDeviceVersions: boolean;
 }
 
 const UTF8_ENCODER = new TextEncoder();
@@ -53,15 +60,30 @@ export class DiskGitEngine implements IGitAuditEngine {
   private readonly ipld: IpldRepoBridge;
   private authorName: string;
   private authorEmail: string;
+  private deviceIpns: string | null;
   private initialized = false;
 
   constructor(options: DiskGitEngineOptions) {
     this.storage = options.storage;
     this.authorName = options.authorName?.trim() || "Obsidian Audit";
     this.authorEmail = options.authorEmail?.trim() || "audit@obsidian.local";
+    this.deviceIpns = options.deviceIpns?.trim() || null;
     this.objects = new GitObjectStore(options.storage);
     this.refs = new GitRefStore(options.storage);
-    this.ipld = new IpldRepoBridge(this.objects, this.refs, options.storage);
+    this.ipld = new IpldRepoBridge(
+      this.objects,
+      this.refs,
+      options.storage,
+      options.blockTransform
+    );
+  }
+
+  getDeviceIpns(): string | null {
+    return this.deviceIpns;
+  }
+
+  setDeviceIpns(deviceIpns: string | null): void {
+    this.deviceIpns = deviceIpns?.trim() || null;
   }
 
   getIpldBridge(): IpldRepoBridge {
@@ -81,6 +103,7 @@ export class DiskGitEngine implements IGitAuditEngine {
       if (this.initialized) return;
 
       await this.ensureGitSkeleton();
+      await this.ipld.hydratePeersFromCurrentRoot();
       await this.pruneUnreachableInternal();
       await this.ipld.syncRoot();
       this.initialized = true;
@@ -131,15 +154,34 @@ export class DiskGitEngine implements IGitAuditEngine {
     });
   }
 
+  async applyImportedRoot(remoteRootCidString: string, blocksImported = 0): Promise<ImportCarResult> {
+    return this.queue.enqueue(async () => {
+      await this.ensureGitSkeleton();
+      const { CID } = await import("multiformats/cid");
+      return this.ipld.applyImportedRoot(CID.parse(remoteRootCidString), blocksImported);
+    });
+  }
+
   /**
    * Coleta o conteúdo atual das notas ativas (não deletadas) a partir do repositório Git,
-   * priorizando o ponteiro `edit_` quando existir e, caso contrário, a maior sequência da nota.
+   * priorizando o namespace do dispositivo atual (`preferredDeviceIpns ?? this.deviceIpns`),
+   * e sinalizando quando a mesma nota possui versões em outros dispositivos da cadeia.
    */
-  async collectActiveVaultFiles(): Promise<MaterializedVaultFile[]> {
+  async collectActiveVaultFiles(preferredDeviceIpns?: string | null): Promise<MaterializedVaultFile[]> {
     return this.queue.enqueue(async () => {
+      const localIpns = preferredDeviceIpns?.trim() || this.deviceIpns;
       const allRefs = await this.refs.listAllHeadRefs();
-      const editByPathKey = new Map<string, { branchName: string; sha: string }>();
-      const latestByPathKey = new Map<string, { seq: number; branchName: string; sha: string }>();
+
+      type Candidate = {
+        pathKey: string;
+        deviceIpns: string | null;
+        branchName: string;
+        sha: string;
+        seq: number;
+      };
+
+      const editByNsPath = new Map<string, { branchName: string; sha: string }>();
+      const candidatesByPathKey = new Map<string, Candidate[]>();
 
       for (const [refName, sha] of Object.entries(allRefs)) {
         if (!refName.startsWith("refs/heads/")) continue;
@@ -148,31 +190,52 @@ export class DiskGitEngine implements IGitAuditEngine {
 
         if (branch.startsWith(EDIT_BRANCH_PREFIX)) {
           const targetBranch = branch.slice(EDIT_BRANCH_PREFIX.length);
-          const slashIdx = targetBranch.lastIndexOf("/");
-          if (slashIdx <= 0) continue;
-          const pathKey = targetBranch.slice(0, slashIdx);
-          editByPathKey.set(pathKey, { branchName: targetBranch, sha });
+          const parsed = parseAuditBranchName(targetBranch);
+          if (!parsed) continue;
+          const nsKey = parsed.deviceIpns ? `${parsed.deviceIpns}/${parsed.pathKey}` : parsed.pathKey;
+          editByNsPath.set(nsKey, { branchName: targetBranch, sha });
           continue;
         }
 
-        const slashIdx = branch.lastIndexOf("/");
-        if (slashIdx <= 0) continue;
-        const seqStr = branch.slice(slashIdx + 1);
-        if (!/^\d+$/.test(seqStr)) continue;
-
-        const pathKey = branch.slice(0, slashIdx);
-        const seq = Number.parseInt(seqStr, 10);
-        const prev = latestByPathKey.get(pathKey);
-        if (!prev || seq > prev.seq) {
-          latestByPathKey.set(pathKey, { seq, branchName: branch, sha });
-        }
+        const parsed = parseAuditBranchName(branch);
+        if (!parsed) continue;
+        const list = candidatesByPathKey.get(parsed.pathKey) ?? [];
+        list.push({
+          pathKey: parsed.pathKey,
+          deviceIpns: parsed.deviceIpns,
+          branchName: branch,
+          sha,
+          seq: parsed.sequence,
+        });
+        candidatesByPathKey.set(parsed.pathKey, list);
       }
 
+      const rankOf = (ipns: string | null): number => {
+        if (localIpns && ipns === localIpns) return 0;
+        if (!ipns) return 1;
+        return 2;
+      };
+
       const files: MaterializedVaultFile[] = [];
-      for (const [pathKey, latest] of latestByPathKey.entries()) {
-        const active = editByPathKey.get(pathKey);
-        const branchName = active ? active.branchName : latest.branchName;
-        const commitSha = active ? active.sha : latest.sha;
+      for (const list of candidatesByPathKey.values()) {
+        list.sort((a, b) => {
+          const ra = rankOf(a.deviceIpns);
+          const rb = rankOf(b.deviceIpns);
+          if (ra !== rb) return ra - rb;
+          if ((a.deviceIpns ?? "") !== (b.deviceIpns ?? "")) {
+            return (a.deviceIpns ?? "").localeCompare(b.deviceIpns ?? "");
+          }
+          return b.seq - a.seq;
+        });
+
+        const chosen = list[0];
+        const distinctNamespaces = new Set(list.map((c) => c.deviceIpns ?? ""));
+        const nsKey = chosen.deviceIpns
+          ? `${chosen.deviceIpns}/${chosen.pathKey}`
+          : chosen.pathKey;
+        const active = editByNsPath.get(nsKey);
+        const branchName = active ? active.branchName : chosen.branchName;
+        const commitSha = active ? active.sha : chosen.sha;
         const resolved = await this.objects.readSingleMarkdownFileAtCommit(commitSha);
         if (!resolved) continue;
 
@@ -181,6 +244,7 @@ export class DiskGitEngine implements IGitAuditEngine {
           content: resolved.content,
           branchName,
           commitSha,
+          hasOtherDeviceVersions: distinctNamespaces.size > 1,
         });
       }
 
@@ -196,28 +260,32 @@ export class DiskGitEngine implements IGitAuditEngine {
   ): Promise<CommitResult> {
     return this.queue.enqueue(async () => {
       const normalizedPath = normalizeVaultPath(vaultPath);
-      const branches = await this.refs.listBranches(vaultPath);
+      const deviceBranches = await this.refs.listDeviceBranches(vaultPath, this.deviceIpns);
 
       let branchName: string;
       let parentSha: string | null = null;
       let bifurcated = false;
 
-      if (branches.length === 0) {
-        branchName = formatBranchName(vaultPath, 1);
-        await this.refs.setOrphanHead(branchName);
+      if (deviceBranches.length === 0) {
+        branchName = formatBranchName(vaultPath, 1, this.deviceIpns);
+        if (fromCommitSha) {
+          parentSha = fromCommitSha;
+        } else {
+          await this.refs.setOrphanHead(branchName);
+        }
       } else if (fromCommitSha) {
-        const matchingTip = branches.find((b) => b.tipSha === fromCommitSha);
+        const matchingTip = deviceBranches.find((b) => b.tipSha === fromCommitSha);
         if (matchingTip) {
           branchName = matchingTip.name;
           parentSha = matchingTip.tipSha;
         } else {
-          const nextSeq = Math.max(...branches.map((b) => b.sequence)) + 1;
-          branchName = formatBranchName(vaultPath, nextSeq);
+          const nextSeq = Math.max(...deviceBranches.map((b) => b.sequence)) + 1;
+          branchName = formatBranchName(vaultPath, nextSeq, this.deviceIpns);
           parentSha = fromCommitSha;
           bifurcated = true;
         }
       } else {
-        const latest = branches[branches.length - 1];
+        const latest = deviceBranches[deviceBranches.length - 1];
         branchName = latest.name;
         parentSha = latest.tipSha;
       }
@@ -263,11 +331,13 @@ export class DiskGitEngine implements IGitAuditEngine {
     content: string
   ): Promise<BranchCommitResult> {
     return this.queue.enqueue(async () => {
-      const oldBranches = await this.refs.listBranches(oldVaultPath);
-      const newBranches = await this.refs.listBranches(newVaultPath);
+      const oldBranches = await this.refs.listBranches(oldVaultPath, this.deviceIpns);
+      const newDeviceBranches = await this.refs.listDeviceBranches(newVaultPath, this.deviceIpns);
       const nextSeq =
-        newBranches.length === 0 ? 1 : Math.max(...newBranches.map((b) => b.sequence)) + 1;
-      const branchName = formatBranchName(newVaultPath, nextSeq);
+        newDeviceBranches.length === 0
+          ? 1
+          : Math.max(...newDeviceBranches.map((b) => b.sequence)) + 1;
+      const branchName = formatBranchName(newVaultPath, nextSeq, this.deviceIpns);
 
       const parentSha =
         oldBranches.length > 0 ? oldBranches[oldBranches.length - 1].tipSha : null;
@@ -281,8 +351,8 @@ export class DiskGitEngine implements IGitAuditEngine {
         parentSha ? [parentSha] : []
       );
 
-      await this.refs.clearEditPointer(oldVaultPath);
-      await this.refs.setEditPointer(newVaultPath, branchName, commitSha);
+      await this.refs.clearEditPointer(oldVaultPath, this.deviceIpns);
+      await this.refs.setEditPointer(newVaultPath, branchName, commitSha, this.deviceIpns);
       await this.ipld.syncRoot();
       return { branchName, commitSha };
     });
@@ -290,7 +360,7 @@ export class DiskGitEngine implements IGitAuditEngine {
 
   async deleteFile(vaultPath: string): Promise<BranchCommitResult | null> {
     return this.queue.enqueue(async () => {
-      const branches = await this.refs.listBranches(vaultPath);
+      const branches = await this.refs.listDeviceBranches(vaultPath, this.deviceIpns);
       if (branches.length === 0) return null;
 
       const latest = branches[branches.length - 1];
@@ -315,14 +385,14 @@ export class DiskGitEngine implements IGitAuditEngine {
 
       const archivedLatestName = formatArchivedBranchName(latest.name, ts);
       await this.refs.pointHeadToBranch(archivedLatestName);
-      await this.refs.clearEditPointer(vaultPath);
+      await this.refs.clearEditPointer(vaultPath, this.deviceIpns);
       await this.ipld.syncRoot();
       return { branchName: archivedLatestName, commitSha };
     });
   }
 
   async listBranches(vaultPath: string): Promise<AuditBranch[]> {
-    return this.queue.enqueue(() => this.refs.listBranches(vaultPath));
+    return this.queue.enqueue(() => this.refs.listBranches(vaultPath, this.deviceIpns));
   }
 
   async getLog(branchName: string, limit = 50): Promise<AuditCommit[]> {
@@ -348,14 +418,14 @@ export class DiskGitEngine implements IGitAuditEngine {
 
   async setEditPointer(vaultPath: string, branchName: string, commitSha: string): Promise<void> {
     return this.queue.enqueue(async () => {
-      await this.refs.setEditPointer(vaultPath, branchName, commitSha);
+      await this.refs.setEditPointer(vaultPath, branchName, commitSha, this.deviceIpns);
       await this.ipld.syncRoot();
     });
   }
 
   async getEditPointer(vaultPath: string): Promise<EditPointer | null> {
     return this.queue.enqueue(async () => {
-      const matches = await this.refs.findEditBranches(vaultPath);
+      const matches = await this.refs.findEditBranches(vaultPath, this.deviceIpns);
       if (matches.length === 0) return null;
       const latest = matches[matches.length - 1];
       return {

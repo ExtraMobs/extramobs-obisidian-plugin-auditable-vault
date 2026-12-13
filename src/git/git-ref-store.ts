@@ -1,6 +1,7 @@
 import {
   formatBranchName,
   formatEditBranchName,
+  isDeviceIpnsSegment,
   sanitizePathForRef,
 } from "./branch-naming";
 import { joinPosix, type IBinaryStorageAdapter } from "./storage-adapter";
@@ -11,13 +12,14 @@ export interface EditBranchEntry {
   targetBranch: string;
   seq: number;
   tipSha: string;
+  deviceIpns?: string | null;
 }
 
 const UTF8_ENCODER = new TextEncoder();
 const UTF8_DECODER = new TextDecoder("utf-8");
 
 /**
- * Gerencia refs Git (`HEAD`, `refs/heads/<path>/<seq>` e `refs/heads/edit_<path>/<seq>`)
+ * Gerencia refs Git (`HEAD`, `refs/heads/[<ipns>/]<path>/<seq>` e `refs/heads/edit_[<ipns>/]<path>/<seq>`)
  * diretamente em disco via `IBinaryStorageAdapter` (Desktop e Mobile).
  */
 export class GitRefStore {
@@ -44,35 +46,97 @@ export class GitRefStore {
     return sha;
   }
 
-  async listBranches(vaultPath: string): Promise<AuditBranch[]> {
+  async listDeviceBranches(
+    vaultPath: string,
+    deviceIpns?: string | null
+  ): Promise<AuditBranch[]> {
     const pathKey = sanitizePathForRef(vaultPath);
-    const branchesDir = joinPosix(".git/refs/heads", pathKey);
-    const branches: AuditBranch[] = [];
+    const cleanIpns = deviceIpns?.trim() || null;
+    const branchesDir = cleanIpns
+      ? joinPosix(".git/refs/heads", cleanIpns, pathKey)
+      : joinPosix(".git/refs/heads", pathKey);
 
+    const branches: AuditBranch[] = [];
     for (const { seq, sha } of await this.readSequenceRefsInDir(branchesDir)) {
       branches.push({
-        name: formatBranchName(vaultPath, seq),
+        name: formatBranchName(vaultPath, seq, cleanIpns),
         pathKey,
         sequence: seq,
         tipSha: sha,
+        deviceIpns: cleanIpns,
       });
     }
-
     return branches.sort((a, b) => a.sequence - b.sequence);
   }
 
-  async findEditBranches(vaultPath: string): Promise<EditBranchEntry[]> {
+  /**
+   * Lista todas as branches da nota (do dispositivo atual, legadas e de outros dispositivos IPNS),
+   * priorizando sempre o `localDeviceIpns` primeiro.
+   */
+  async listBranches(
+    vaultPath: string,
+    localDeviceIpns?: string | null
+  ): Promise<AuditBranch[]> {
     const pathKey = sanitizePathForRef(vaultPath);
-    const editDir = joinPosix(".git/refs/heads", formatEditBranchName(pathKey));
+    const cleanLocal = localDeviceIpns?.trim() || null;
+    const all: AuditBranch[] = [];
+
+    // 1. Branches legadas (sem prefixo <IPNS>/)
+    all.push(...(await this.listDeviceBranches(vaultPath, null)));
+
+    // 2. Branches por namespace <IPNS>/
+    const headsListed = await this.storage.list(".git/refs/heads");
+    for (const folderRel of headsListed.folders) {
+      const topName = folderRel.split("/").pop() ?? "";
+      if (!isDeviceIpnsSegment(topName)) continue;
+
+      const devDir = joinPosix(".git/refs/heads", topName, pathKey);
+      for (const { seq, sha } of await this.readSequenceRefsInDir(devDir)) {
+        all.push({
+          name: formatBranchName(vaultPath, seq, topName),
+          pathKey,
+          sequence: seq,
+          tipSha: sha,
+          deviceIpns: topName,
+        });
+      }
+    }
+
+    const rankOf = (ipns: string | null | undefined): number => {
+      if (cleanLocal && ipns === cleanLocal) return 0;
+      if (!ipns) return 1;
+      return 2;
+    };
+
+    return all.sort((a, b) => {
+      const ra = rankOf(a.deviceIpns);
+      const rb = rankOf(b.deviceIpns);
+      if (ra !== rb) return ra - rb;
+      if ((a.deviceIpns ?? "") !== (b.deviceIpns ?? "")) {
+        return (a.deviceIpns ?? "").localeCompare(b.deviceIpns ?? "");
+      }
+      return a.sequence - b.sequence;
+    });
+  }
+
+  async findEditBranches(
+    vaultPath: string,
+    deviceIpns?: string | null
+  ): Promise<EditBranchEntry[]> {
+    const pathKey = sanitizePathForRef(vaultPath);
+    const cleanIpns = deviceIpns?.trim() || null;
+    const editPrefix = cleanIpns ? `${cleanIpns}/${pathKey}` : pathKey;
+    const editDir = joinPosix(".git/refs/heads", formatEditBranchName(editPrefix));
     const result: EditBranchEntry[] = [];
 
     for (const { seq, sha } of await this.readSequenceRefsInDir(editDir)) {
-      const targetBranch = `${pathKey}/${seq}`;
+      const targetBranch = `${editPrefix}/${seq}`;
       result.push({
         editBranch: formatEditBranchName(targetBranch),
         targetBranch,
         seq,
         tipSha: sha,
+        deviceIpns: cleanIpns,
       });
     }
 
@@ -142,7 +206,10 @@ export class GitRefStore {
 
   async createBranchAt(branchName: string, commitSha: string): Promise<void> {
     const refPath = joinPosix(".git/refs/heads", branchName);
-    await this.storage.writeBinary(refPath, UTF8_ENCODER.encode(`${commitSha.trim().toLowerCase()}\n`));
+    await this.storage.writeBinary(
+      refPath,
+      UTF8_ENCODER.encode(`${commitSha.trim().toLowerCase()}\n`)
+    );
   }
 
   async deleteBranchRef(branchName: string): Promise<void> {
@@ -150,9 +217,14 @@ export class GitRefStore {
     await this.storage.remove(refPath);
   }
 
-  async setEditPointer(vaultPath: string, branchName: string, commitSha: string): Promise<void> {
+  async setEditPointer(
+    vaultPath: string,
+    branchName: string,
+    commitSha: string,
+    deviceIpns?: string | null
+  ): Promise<void> {
     const targetEditBranch = formatEditBranchName(branchName);
-    for (const existing of await this.findEditBranches(vaultPath)) {
+    for (const existing of await this.findEditBranches(vaultPath, deviceIpns)) {
       if (existing.editBranch !== targetEditBranch) {
         await this.deleteBranchRef(existing.editBranch);
       }
@@ -160,8 +232,8 @@ export class GitRefStore {
     await this.createBranchAt(targetEditBranch, commitSha);
   }
 
-  async clearEditPointer(vaultPath: string): Promise<void> {
-    for (const existing of await this.findEditBranches(vaultPath)) {
+  async clearEditPointer(vaultPath: string, deviceIpns?: string | null): Promise<void> {
+    for (const existing of await this.findEditBranches(vaultPath, deviceIpns)) {
       await this.deleteBranchRef(existing.editBranch);
     }
   }

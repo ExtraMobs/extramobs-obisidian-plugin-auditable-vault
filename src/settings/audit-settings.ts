@@ -1,10 +1,24 @@
-import { App, Plugin, PluginSettingTab, Setting } from "obsidian";
+import { App, Notice, Plugin, PluginSettingTab, Setting } from "obsidian";
 import type { PersistedAuditState } from "../audit/audit-controller";
+import type { SerializedChainCredentials } from "../crypto/chain-auth";
+import type { SyncTransportStatus } from "../sync/sync-transport";
+
+export interface SyncChainSettings {
+  enabled: boolean;
+  autoConnect: boolean;
+  topic: string;
+  deviceName: string;
+  deviceIpns: string;
+  rememberCredentials: boolean;
+  savedCredentials: SerializedChainCredentials | null;
+  relayMultiaddrs: string[];
+}
 
 export interface AuditPluginSettings {
   authorName: string;
   authorEmail: string;
   notifyOnBifurcation: boolean;
+  syncChain: SyncChainSettings;
 }
 
 export interface StoredPluginData {
@@ -12,22 +26,75 @@ export interface StoredPluginData {
   auditState?: PersistedAuditState;
 }
 
+export const DEFAULT_SYNC_CHAIN_SETTINGS: SyncChainSettings = {
+  enabled: false,
+  autoConnect: false,
+  topic: "",
+  deviceName: "Obsidian",
+  deviceIpns: "",
+  rememberCredentials: false,
+  savedCredentials: null,
+  relayMultiaddrs: [],
+};
+
 export const DEFAULT_SETTINGS: AuditPluginSettings = {
   authorName: "Obsidian Audit",
   authorEmail: "audit@obsidian.local",
   notifyOnBifurcation: true,
+  syncChain: { ...DEFAULT_SYNC_CHAIN_SETTINGS },
 };
 
-/**
- * Normaliza as configurações persistidas, removendo campos legados (ex.: `idleFlushMs`)
- * e aplicando defaults seguros.
- */
 function sanitizeSingleLine(value: unknown, fallback: string): string {
   if (typeof value !== "string") return fallback;
   const cleaned = value.replace(/[\r\n]+/g, " ").trim();
   return cleaned.length > 0 ? cleaned : fallback;
 }
 
+function sanitizeSyncChainSettings(raw?: Partial<SyncChainSettings> | null): SyncChainSettings {
+  const rememberCredentials =
+    typeof raw?.rememberCredentials === "boolean"
+      ? raw.rememberCredentials
+      : DEFAULT_SYNC_CHAIN_SETTINGS.rememberCredentials;
+
+  let savedCredentials: SerializedChainCredentials | null = null;
+  if (
+    rememberCredentials &&
+    raw?.savedCredentials &&
+    typeof raw.savedCredentials.ed25519SeedHex === "string" &&
+    typeof raw.savedCredentials.mlDsaSeedHex === "string"
+  ) {
+    savedCredentials = {
+      ed25519SeedHex: raw.savedCredentials.ed25519SeedHex,
+      mlDsaSeedHex: raw.savedCredentials.mlDsaSeedHex,
+    };
+  }
+
+  return {
+    enabled:
+      typeof raw?.enabled === "boolean" ? raw.enabled : DEFAULT_SYNC_CHAIN_SETTINGS.enabled,
+    autoConnect:
+      typeof raw?.autoConnect === "boolean"
+        ? raw.autoConnect
+        : DEFAULT_SYNC_CHAIN_SETTINGS.autoConnect,
+    topic: typeof raw?.topic === "string" ? raw.topic.replace(/[\r\n]+/g, "").trim() : "",
+    deviceName: sanitizeSingleLine(raw?.deviceName, DEFAULT_SYNC_CHAIN_SETTINGS.deviceName),
+    deviceIpns:
+      typeof raw?.deviceIpns === "string" ? raw.deviceIpns.replace(/[\r\n]+/g, "").trim() : "",
+    rememberCredentials,
+    savedCredentials,
+    relayMultiaddrs: Array.isArray(raw?.relayMultiaddrs)
+      ? raw.relayMultiaddrs
+          .filter((item): item is string => typeof item === "string")
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : [],
+  };
+}
+
+/**
+ * Normaliza as configurações persistidas, removendo campos legados (ex.: `idleFlushMs`)
+ * e aplicando defaults seguros.
+ */
 export function sanitizeSettings(raw?: Partial<AuditPluginSettings> | null): AuditPluginSettings {
   return {
     authorName: sanitizeSingleLine(raw?.authorName, DEFAULT_SETTINGS.authorName),
@@ -36,6 +103,7 @@ export function sanitizeSettings(raw?: Partial<AuditPluginSettings> | null): Aud
       typeof raw?.notifyOnBifurcation === "boolean"
         ? raw.notifyOnBifurcation
         : DEFAULT_SETTINGS.notifyOnBifurcation,
+    syncChain: sanitizeSyncChainSettings(raw?.syncChain),
   };
 }
 
@@ -43,9 +111,19 @@ export interface AuditSettingsHost {
   settings: AuditPluginSettings;
   saveSettings(): Promise<void>;
   onAuthorSettingsChanged(authorName: string, authorEmail: string): Promise<void>;
+  getSyncChainStatus?(): SyncTransportStatus;
+  connectSyncChain?(password?: string): Promise<void>;
+  disconnectSyncChain?(): Promise<void>;
+  syncChainNow?(): Promise<void>;
+  copySyncChainInvite?(): Promise<void>;
+  joinSyncChainWithInvite?(inviteCode: string, password: string): Promise<void>;
+  clearSavedSyncCredentials?(): Promise<void>;
 }
 
 export class AuditSettingTab extends PluginSettingTab {
+  private sessionPassword = "";
+  private inviteInput = "";
+
   constructor(
     app: App,
     plugin: Plugin,
@@ -93,6 +171,184 @@ export class AuditSettingTab extends PluginSettingTab {
         toggle.setValue(this.host.settings.notifyOnBifurcation).onChange(async (value) => {
           this.host.settings.notifyOnBifurcation = value;
           await this.host.saveSettings();
+        })
+      );
+
+    this.renderSyncChainSection(containerEl);
+  }
+
+  private renderSyncChainSection(containerEl: HTMLElement): void {
+    containerEl.createEl("h3", { text: "Sync Chain (P2P / Helia)" });
+
+    const sync = this.host.settings.syncChain;
+    const status = this.host.getSyncChainStatus?.() ?? "disconnected";
+
+    new Setting(containerEl)
+      .setName("Ativar Sync Chain P2P (opcional)")
+      .setDesc(
+        `Sincroniza o grafo IPLD entre dispositivos via Helia/GossipSub com assinatura híbrida Ed25519 + ML-DSA-65. Status atual: ${status}.`
+      )
+      .addToggle((toggle) =>
+        toggle.setValue(sync.enabled).onChange(async (value) => {
+          sync.enabled = value;
+          if (!value) {
+            await this.host.disconnectSyncChain?.();
+          }
+          await this.host.saveSettings();
+          this.display();
+        })
+      );
+
+    if (!sync.enabled) return;
+
+    new Setting(containerEl)
+      .setName("Nome deste dispositivo")
+      .setDesc(`Exibido no grafo para identificar o namespace ${sync.deviceIpns || "(gerando...)"}.`)
+      .addText((text) =>
+        text
+          .setPlaceholder("Ex.: PC Casa / Celular")
+          .setValue(sync.deviceName)
+          .onChange(async (value) => {
+            sync.deviceName = value.trim() || DEFAULT_SYNC_CHAIN_SETTINGS.deviceName;
+            await this.host.saveSettings();
+          })
+      );
+
+    new Setting(containerEl)
+      .setName("Tópico da cadeia")
+      .setDesc("Identificador escolhido por você para o tópico GossipSub da sua Sync Chain.")
+      .addText((text) =>
+        text
+          .setPlaceholder("meu-vault-pessoal")
+          .setValue(sync.topic)
+          .onChange(async (value) => {
+            sync.topic = value.trim();
+            await this.host.saveSettings();
+          })
+      );
+
+    new Setting(containerEl)
+      .setName("Senha da cadeia (Ed25519 + ML-DSA-65)")
+      .setDesc(
+        "Usada para derivar as chaves pós-quânticas que assinam e validam pacotes no GossipSub (nunca enviada pela rede)."
+      )
+      .addText((text) => {
+        text.inputEl.type = "password";
+        text.setPlaceholder("Digite a senha da cadeia").setValue(this.sessionPassword);
+        text.onChange((value) => {
+          this.sessionPassword = value;
+        });
+      });
+
+    new Setting(containerEl)
+      .setName("Lembrar credencial da cadeia neste dispositivo")
+      .setDesc(
+        "Por padrão as chaves derivadas ficam apenas em memória. Ative para reconectar sem redigitar a senha."
+      )
+      .addToggle((toggle) =>
+        toggle.setValue(sync.rememberCredentials).onChange(async (value) => {
+          sync.rememberCredentials = value;
+          if (!value) {
+            sync.savedCredentials = null;
+            await this.host.clearSavedSyncCredentials?.();
+          }
+          await this.host.saveSettings();
+        })
+      );
+
+    new Setting(containerEl)
+      .setName("Conectar automaticamente ao abrir o Obsidian")
+      .setDesc("Inicia o nó Helia ao abrir o vault quando houver credencial salva neste dispositivo.")
+      .addToggle((toggle) =>
+        toggle.setValue(sync.autoConnect).onChange(async (value) => {
+          sync.autoConnect = value;
+          await this.host.saveSettings();
+        })
+      );
+
+    new Setting(containerEl)
+      .setName("Relays P2P opcionais (multiaddr)")
+      .setDesc("Um multiaddr por linha. P2P direto (IPv6/WebRTC) é sempre tentado primeiro.")
+      .addTextArea((area) =>
+        area
+          .setPlaceholder("/dns4/relay.exemplo/tcp/443/wss/p2p/...")
+          .setValue(sync.relayMultiaddrs.join("\n"))
+          .onChange(async (value) => {
+            sync.relayMultiaddrs = value
+              .split(/\r?\n/)
+              .map((s) => s.trim())
+              .filter(Boolean);
+            await this.host.saveSettings();
+          })
+      );
+
+    new Setting(containerEl)
+      .setName("Conexão e ações da cadeia")
+      .setDesc("Gerencie a conexão P2P, dispare sincronização manual ou copie o convite.")
+      .addButton((btn) =>
+        btn
+          .setButtonText(status === "connected" ? "Desconectar" : "Conectar")
+          .setCta()
+          .onClick(async () => {
+            try {
+              if (status === "connected") {
+                await this.host.disconnectSyncChain?.();
+              } else {
+                await this.host.connectSyncChain?.(this.sessionPassword || undefined);
+              }
+              this.display();
+            } catch (err) {
+              new Notice(err instanceof Error ? err.message : "Erro ao alterar conexão P2P.");
+            }
+          })
+      )
+      .addButton((btn) =>
+        btn.setButtonText("Sincronizar agora").onClick(async () => {
+          try {
+            await this.host.syncChainNow?.();
+          } catch (err) {
+            new Notice(err instanceof Error ? err.message : "Erro ao sincronizar.");
+          }
+        })
+      )
+      .addButton((btn) =>
+        btn.setButtonText("Copiar convite").onClick(async () => {
+          try {
+            await this.host.copySyncChainInvite?.();
+          } catch (err) {
+            new Notice(err instanceof Error ? err.message : "Erro ao gerar convite.");
+          }
+        })
+      );
+
+    new Setting(containerEl)
+      .setName("Entrar em cadeia existente (convite)")
+      .setDesc("Cole o código extramobs-sync:// gerado no primeiro dispositivo e clique em Entrar.")
+      .addText((text) =>
+        text
+          .setPlaceholder("extramobs-sync://...")
+          .setValue(this.inviteInput)
+          .onChange((value) => {
+            this.inviteInput = value;
+          })
+      )
+      .addButton((btn) =>
+        btn.setButtonText("Entrar na cadeia").onClick(async () => {
+          if (!this.inviteInput.trim()) {
+            new Notice("Cole um código de convite primeiro.");
+            return;
+          }
+          if (!this.sessionPassword) {
+            new Notice("Digite a senha da cadeia acima antes de entrar.");
+            return;
+          }
+          try {
+            await this.host.joinSyncChainWithInvite?.(this.inviteInput, this.sessionPassword);
+            this.inviteInput = "";
+            this.display();
+          } catch (err) {
+            new Notice(err instanceof Error ? err.message : "Erro ao entrar na Sync Chain.");
+          }
         })
       );
   }

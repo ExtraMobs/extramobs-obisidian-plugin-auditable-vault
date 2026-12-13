@@ -1,10 +1,13 @@
 import type { EditorView } from "@codemirror/view";
 import { MarkdownView, Notice, Plugin, TFile } from "obsidian";
 import { AuditController, type PersistedAuditState } from "./audit/audit-controller";
+import { VaultNoteMaterializer } from "./audit/vault-note-materializer";
+import { NoopBlockTransform } from "./crypto/block-transform";
+import { generateLocalDeviceIpns } from "./crypto/chain-auth";
 import { createAuditEditorExtension, replaceEditorContent } from "./editor/cm6-audit-extension";
 import { formatCommitMessage } from "./git/commit-message";
 import { DiskGitEngine } from "./git/disk-git-engine";
-import { dirnamePosix, ObsidianVaultStorageAdapter } from "./git/storage-adapter";
+import { ObsidianVaultStorageAdapter } from "./git/storage-adapter";
 import type { IGitAuditEngine } from "./git/types";
 import type { IpldRepoBridge } from "./ipld/ipld-repo-bridge";
 import {
@@ -15,24 +18,13 @@ import {
   sanitizeSettings,
   type StoredPluginData,
 } from "./settings/audit-settings";
+import { HeliaP2pTransport } from "./sync/helia-p2p-transport";
+import { SyncChainManager } from "./sync/sync-chain-manager";
+import type { SyncTransportStatus } from "./sync/sync-transport";
 import { AuditHistoryModal } from "./ui/audit-modal";
 
 function isMarkdownFile(file: unknown): file is TFile {
   return file instanceof TFile && file.extension.toLowerCase() === "md";
-}
-
-const DEFAULT_CAR_EXPORT_FILENAME = "auditable-vault-export.car";
-
-interface SaveFilePickerWindow {
-  showSaveFilePicker?: (options?: {
-    suggestedName?: string;
-    types?: Array<{ description?: string; accept: Record<string, string[]> }>;
-  }) => Promise<{
-    createWritable: () => Promise<{
-      write: (data: ArrayBuffer) => Promise<void>;
-      close: () => Promise<void>;
-    }>;
-  }>;
 }
 
 export default class ObsidianAuditPlugin extends Plugin implements AuditSettingsHost {
@@ -42,14 +34,26 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
   private diskEngine: DiskGitEngine | null = null;
   private ipldBridge: IpldRepoBridge | null = null;
   private controller: AuditController | null = null;
+  private materializer: VaultNoteMaterializer | null = null;
+  private syncManager: SyncChainManager | null = null;
   private lastActiveMdPath: string | null = null;
 
   getIpldBridge(): IpldRepoBridge | null {
     return this.ipldBridge;
   }
 
+  getSyncChainManager(): SyncChainManager | null {
+    return this.syncManager;
+  }
+
   async onload(): Promise<void> {
     await this.loadPluginData();
+
+    let settingsDirty = false;
+    if (!this.settings.syncChain.deviceIpns) {
+      this.settings.syncChain.deviceIpns = generateLocalDeviceIpns();
+      settingsDirty = true;
+    }
 
     const repoDir = `${this.app.vault.configDir}/plugins/${this.manifest.id}/audit-repo`;
     const storage = new ObsidianVaultStorageAdapter(this.app.vault.adapter, repoDir);
@@ -58,6 +62,8 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
       storage,
       authorName: this.settings.authorName,
       authorEmail: this.settings.authorEmail,
+      deviceIpns: this.settings.syncChain.deviceIpns,
+      blockTransform: new NoopBlockTransform(),
     });
 
     try {
@@ -71,10 +77,41 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
     this.engine = engine;
     this.diskEngine = engine;
     this.ipldBridge = engine.getIpldBridge();
+    this.ipldBridge.registerPeer({
+      ipnsKey: this.settings.syncChain.deviceIpns,
+      deviceName: this.settings.syncChain.deviceName || "Obsidian",
+      addedAt: Date.now(),
+    });
+
     this.controller = new AuditController(engine, this.auditState, async (state) => {
       this.auditState = state;
       await this.savePluginData();
     });
+    this.materializer = new VaultNoteMaterializer(this.app, engine, this.controller);
+
+    const transport = new HeliaP2pTransport(this.ipldBridge.getBlockstore());
+    this.syncManager = new SyncChainManager(engine, transport, {
+      onSyncApplied: async (evt) => {
+        if (!this.materializer) return;
+        const mat = await this.materializer.materializeActiveFiles(
+          this.settings.syncChain.deviceIpns
+        );
+        const conflictHint =
+          mat.conflicts.length > 0
+            ? ` (${mat.conflicts.length} conflito(s) no histórico Ctrl+Shift+H)`
+            : "";
+        new Notice(
+          `Sync Chain (${evt.deviceName}): ${mat.createdCount} criada(s), ${mat.updatedCount} atualizada(s)${conflictHint}.`
+        );
+      },
+      onSecurityRejection: (reason) => {
+        console.warn("Sync Chain rejeitou pacote inválido:", reason);
+      },
+    });
+
+    if (settingsDirty) {
+      await this.savePluginData();
+    }
 
     this.registerEditorAndWorkspaceHooks();
     this.registerCommandsAndUi();
@@ -86,11 +123,22 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
       const content = await this.readCurrentNoteContent(initialFile);
       await this.controller.ensureFileTracked(initialFile.path, content);
     }
+
+    // Reconexão automática opcional quando opt-in e credencial salva
+    const sc = this.settings.syncChain;
+    if (sc.enabled && sc.autoConnect && sc.rememberCredentials && sc.savedCredentials && sc.topic) {
+      void this.connectSyncChain().catch((err) => {
+        console.warn("Reconexão automática da Sync Chain falhou:", err);
+      });
+    }
   }
 
   async onunload(): Promise<void> {
     await this.flushActiveEditor(formatCommitMessage("edit", "unload"));
+    await this.syncManager?.disconnect();
     await this.engine?.dispose();
+    this.syncManager = null;
+    this.materializer = null;
     this.engine = null;
     this.diskEngine = null;
     this.ipldBridge = null;
@@ -98,11 +146,119 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
   }
 
   async saveSettings(): Promise<void> {
+    if (this.ipldBridge && this.settings.syncChain.deviceIpns) {
+      this.ipldBridge.registerPeer({
+        ipnsKey: this.settings.syncChain.deviceIpns,
+        deviceName: this.settings.syncChain.deviceName || "Obsidian",
+        addedAt: Date.now(),
+      });
+    }
     await this.savePluginData();
   }
 
   async onAuthorSettingsChanged(authorName: string, authorEmail: string): Promise<void> {
     await this.engine?.updateAuthor?.(authorName, authorEmail);
+  }
+
+  getSyncChainStatus(): SyncTransportStatus {
+    return this.syncManager?.getStatus() ?? "disconnected";
+  }
+
+  async connectSyncChain(password?: string): Promise<void> {
+    if (!this.syncManager) throw new Error("SyncChainManager não inicializado.");
+    const sc = this.settings.syncChain;
+    const creds = await this.syncManager.connect(
+      {
+        topic: sc.topic,
+        deviceIpns: sc.deviceIpns,
+        deviceName: sc.deviceName,
+        relayMultiaddrs: sc.relayMultiaddrs,
+      },
+      {
+        password,
+        savedCredentials: sc.rememberCredentials ? sc.savedCredentials : null,
+      }
+    );
+
+    if (sc.rememberCredentials) {
+      sc.savedCredentials = creds;
+      await this.savePluginData();
+    }
+    new Notice(`Sync Chain conectada no tópico "${sc.topic}".`);
+  }
+
+  async disconnectSyncChain(): Promise<void> {
+    await this.syncManager?.disconnect();
+  }
+
+  async syncChainNow(): Promise<void> {
+    if (!this.syncManager || this.syncManager.getStatus() !== "connected") {
+      new Notice("Conecte a Sync Chain nas configurações primeiro.");
+      return;
+    }
+    await this.flushActiveEditor(formatCommitMessage("edit", "group_closed"));
+    const cid = await this.syncManager.syncNow();
+    new Notice(cid ? `Sync Chain publicada: ${cid}` : "Sync Chain sincronizada.");
+  }
+
+  async copySyncChainInvite(): Promise<void> {
+    if (!this.syncManager) return;
+    if (!this.settings.syncChain.topic) {
+      new Notice("Configure o tópico da Sync Chain antes de gerar um convite.");
+      return;
+    }
+    // Garante config no manager mesmo antes de conectar
+    const invite = await this.syncManager.getInviteCode().catch(async () => {
+      const rootCid = await this.diskEngine?.getRootCidString();
+      const payload = {
+        version: 1,
+        topic: this.settings.syncChain.topic,
+        ipnsKey: this.settings.syncChain.deviceIpns,
+        deviceName: this.settings.syncChain.deviceName || "Obsidian",
+        rootCid: rootCid ?? null,
+        relayMultiaddrs: this.settings.syncChain.relayMultiaddrs,
+      };
+      const bytes = new TextEncoder().encode(JSON.stringify(payload));
+      let bin = "";
+      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+      const b64 = btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+      return `extramobs-sync://${b64}`;
+    });
+
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(invite);
+      new Notice("Convite da Sync Chain copiado para a área de transferência.");
+    } else {
+      new Notice(invite);
+    }
+  }
+
+  async joinSyncChainWithInvite(inviteCode: string, password: string): Promise<void> {
+    const invite = SyncChainManager.parseInviteCode(inviteCode);
+    const sc = this.settings.syncChain;
+    sc.enabled = true;
+    sc.topic = invite.topic;
+    if (invite.relayMultiaddrs.length > 0) {
+      sc.relayMultiaddrs = Array.from(
+        new Set([...sc.relayMultiaddrs, ...invite.relayMultiaddrs])
+      );
+    }
+    await this.savePluginData();
+
+    await this.connectSyncChain(password);
+    await this.syncManager?.addPeer(invite.ipnsKey, invite.deviceName);
+    if (invite.rootCid) {
+      await this.syncManager?.syncFromRemoteCid(invite.rootCid, {
+        senderIpns: invite.ipnsKey,
+        deviceName: invite.deviceName,
+      });
+    }
+    new Notice(`Conectado à Sync Chain "${invite.topic}" com ${invite.deviceName}.`);
+  }
+
+  async clearSavedSyncCredentials(): Promise<void> {
+    this.settings.syncChain.savedCredentials = null;
+    await this.savePluginData();
   }
 
   private registerEditorAndWorkspaceHooks(): void {
@@ -193,7 +349,23 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
       id: "import-ipld-car",
       name: "Importar pacote IPLD (.car) e restaurar notas",
       callback: () => {
-        void this.promptAndImportIpldCar();
+        this.materializer?.importCarWithNativePicker(this.settings.syncChain.deviceIpns);
+      },
+    });
+
+    this.addCommand({
+      id: "sync-chain-now",
+      name: "Sincronizar cadeia P2P agora",
+      callback: () => {
+        void this.syncChainNow();
+      },
+    });
+
+    this.addCommand({
+      id: "copy-sync-chain-invite",
+      name: "Copiar convite da Sync Chain",
+      callback: () => {
+        void this.copySyncChainInvite();
       },
     });
 
@@ -238,7 +410,11 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
     }
   }
 
-  private async handleGroupBoundary(vaultPath: string, closedContent: string, nextContent: string): Promise<void> {
+  private async handleGroupBoundary(
+    vaultPath: string,
+    closedContent: string,
+    nextContent: string
+  ): Promise<void> {
     if (!this.controller) return;
     await this.controller.recordGroupBoundary(vaultPath, closedContent, nextContent, (branchName) => {
       this.notifyBifurcation(branchName);
@@ -263,7 +439,6 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
     const currentFile = this.getActiveMarkdownFile();
     const currentPath = currentFile?.path ?? null;
 
-    // Deduplica disparos seguidos de `active-leaf-change` e `file-open` na mesma nota
     if (currentPath && currentPath === this.lastActiveMdPath) {
       const content = await this.readCurrentNoteContent(currentFile!);
       await this.controller.ensureFileTracked(currentPath, content);
@@ -273,7 +448,6 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
     if (this.lastActiveMdPath) {
       const prevAbstract = this.app.vault.getAbstractFileByPath(this.lastActiveMdPath);
       if (isMarkdownFile(prevAbstract)) {
-        // Passa `undefined` para selar o rascunho em memória na DraftQueue sem sobrescrever com o disco atrasado
         await this.controller.closeEditGroup(
           prevAbstract.path,
           undefined,
@@ -321,164 +495,12 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
   }
 
   private async exportIpldCar(): Promise<void> {
-    if (!this.diskEngine) {
+    if (!this.materializer) {
       new Notice("Motor Git/IPLD ainda não inicializado.");
       return;
     }
-
     await this.flushActiveEditor(formatCommitMessage("edit", "group_closed"));
-    const carBytes = await this.diskEngine.exportCar();
-    const arrayBuffer = carBytes.buffer.slice(
-      carBytes.byteOffset,
-      carBytes.byteOffset + carBytes.byteLength
-    ) as ArrayBuffer;
-    const rootCid = await this.diskEngine.getRootCidString();
-    const kb = Math.max(1, Math.round(carBytes.byteLength / 1024));
-
-    // 1. Diálogo nativo "Salvar como" do SO (Desktop Electron/Chromium)
-    const pickerWindow = window as unknown as SaveFilePickerWindow;
-    if (typeof pickerWindow.showSaveFilePicker === "function") {
-      try {
-        const handle = await pickerWindow.showSaveFilePicker({
-          suggestedName: DEFAULT_CAR_EXPORT_FILENAME,
-          types: [
-            {
-              description: "IPLD CAR Archive",
-              accept: { "application/vnd.ipld.car": [".car"] },
-            },
-          ],
-        });
-        const writable = await handle.createWritable();
-        await writable.write(arrayBuffer);
-        await writable.close();
-        new Notice(`Pacote IPLD exportado (${kb} KB)${rootCid ? ` | CID: ${rootCid}` : ""}`);
-        return;
-      } catch (err) {
-        if (err instanceof Error && err.name === "AbortError") return;
-      }
-    }
-
-    // 2. Web Share API com arquivo (Android / iOS)
-    const blob = new Blob([arrayBuffer], { type: "application/vnd.ipld.car" });
-    if (typeof navigator !== "undefined" && typeof navigator.share === "function") {
-      try {
-        const file = new File([blob], DEFAULT_CAR_EXPORT_FILENAME, {
-          type: "application/vnd.ipld.car",
-        });
-        const nav = navigator as Navigator & {
-          canShare?: (data: { files?: File[] }) => boolean;
-        };
-        if (!nav.canShare || nav.canShare({ files: [file] })) {
-          await navigator.share({
-            files: [file],
-            title: DEFAULT_CAR_EXPORT_FILENAME,
-          });
-          new Notice(`Pacote IPLD compartilhado (${kb} KB)${rootCid ? ` | CID: ${rootCid}` : ""}`);
-          return;
-        }
-      } catch (err) {
-        if (err instanceof Error && err.name === "AbortError") return;
-      }
-    }
-
-    // 3. Fallback universal (<a download>)
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = DEFAULT_CAR_EXPORT_FILENAME;
-    link.style.display = "none";
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
-    new Notice(
-      `Download iniciado: ${DEFAULT_CAR_EXPORT_FILENAME} (${kb} KB)${rootCid ? ` | CID: ${rootCid}` : ""}`
-    );
-  }
-
-  private promptAndImportIpldCar(): void {
-    if (!this.diskEngine || !this.controller) {
-      new Notice("Motor Git/IPLD ainda não inicializado.");
-      return;
-    }
-
-    const input = document.createElement("input");
-    input.type = "file";
-    input.accept = ".car,application/octet-stream";
-    input.style.display = "none";
-
-    const cleanup = () => {
-      input.remove();
-    };
-
-    input.addEventListener("change", () => {
-      const selected = input.files?.[0];
-      cleanup();
-      if (!selected) return;
-      void selected.arrayBuffer().then((buf) => {
-        return this.runCarImportBytes(new Uint8Array(buf), selected.name);
-      });
-    });
-
-    input.addEventListener("cancel", cleanup);
-    document.body.appendChild(input);
-    input.click();
-  }
-
-  private async runCarImportBytes(carBytes: Uint8Array, sourceName: string): Promise<void> {
-    if (!this.diskEngine || !this.controller) return;
-
-    try {
-      const importRes = await this.diskEngine.importCar(carBytes);
-      const activeFiles = await this.diskEngine.collectActiveVaultFiles();
-
-      let createdCount = 0;
-      let updatedCount = 0;
-
-      for (const item of activeFiles) {
-        await this.controller.withSuppressed(item.vaultPath, async () => {
-          await this.ensureVaultFoldersForFile(item.vaultPath);
-          const existing = this.app.vault.getAbstractFileByPath(item.vaultPath);
-
-          if (existing instanceof TFile) {
-            const current = await this.app.vault.read(existing);
-            if (current !== item.content) {
-              await this.app.vault.modify(existing, item.content);
-              updatedCount++;
-            }
-          } else if (!existing) {
-            await this.app.vault.create(item.vaultPath, item.content);
-            createdCount++;
-          }
-        });
-        await this.controller.ensureFileTracked(item.vaultPath, item.content);
-      }
-
-      const bifurcated = importRes.mergedRefs.bifurcated.length;
-      new Notice(
-        `${sourceName} importado (${importRes.blocksImported} blocos novos): ${createdCount} criada(s), ${updatedCount} atualizada(s)${bifurcated > 0 ? `, ${bifurcated} bifurcação(ões)` : ""}.`
-      );
-    } catch (err) {
-      console.error("Falha ao importar pacote CAR:", err);
-      new Notice("Erro ao importar pacote IPLD (.car). Veja o console para detalhes.");
-    }
-  }
-
-  private async ensureVaultFoldersForFile(vaultPath: string): Promise<void> {
-    const dir = dirnamePosix(vaultPath);
-    if (!dir) return;
-
-    let current = "";
-    for (const part of dir.split("/").filter(Boolean)) {
-      current = current ? `${current}/${part}` : part;
-      if (!(await this.app.vault.adapter.exists(current))) {
-        try {
-          await this.app.vault.createFolder(current);
-        } catch {
-          // ignore concurrent folder creation
-        }
-      }
-    }
+    await this.materializer.exportCarWithNativePicker();
   }
 
   private async openAuditModal(targetFile?: TFile): Promise<void> {
@@ -522,6 +544,10 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
             await this.app.vault.modify(activeFile, content);
           }
         });
+      },
+      {
+        localDeviceIpns: this.settings.syncChain.deviceIpns,
+        resolveDeviceName: (ipnsKey) => this.ipldBridge?.getPeerDisplayName(ipnsKey) ?? null,
       }
     );
     modal.open();

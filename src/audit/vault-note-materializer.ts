@@ -1,0 +1,207 @@
+import { App, Notice, TFile } from "obsidian";
+import type { DiskGitEngine } from "../git/disk-git-engine";
+import { dirnamePosix } from "../git/storage-adapter";
+import type { AuditController } from "./audit-controller";
+
+const DEFAULT_CAR_EXPORT_FILENAME = "auditable-vault-export.car";
+
+interface SaveFilePickerWindow {
+  showSaveFilePicker?: (options?: {
+    suggestedName?: string;
+    types?: Array<{ description?: string; accept: Record<string, string[]> }>;
+  }) => Promise<{
+    createWritable: () => Promise<{
+      write: (data: ArrayBuffer) => Promise<void>;
+      close: () => Promise<void>;
+    }>;
+  }>;
+}
+
+export interface MaterializeResult {
+  createdCount: number;
+  updatedCount: number;
+  conflicts: string[];
+}
+
+/**
+ * Responsável por materializar no vault do Obsidian as notas `.md` ativas
+ * do repositório Git/IPLD e por exportar/importar arquivos `.car` via diálogo nativo do SO.
+ */
+export class VaultNoteMaterializer {
+  constructor(
+    private readonly app: App,
+    private readonly engine: DiskGitEngine,
+    private readonly controller: AuditController
+  ) {}
+
+  async materializeActiveFiles(preferredDeviceIpns?: string | null): Promise<MaterializeResult> {
+    const activeFiles = await this.engine.collectActiveVaultFiles(preferredDeviceIpns);
+    let createdCount = 0;
+    let updatedCount = 0;
+    const conflicts: string[] = [];
+
+    for (const item of activeFiles) {
+      await this.controller.withSuppressed(item.vaultPath, async () => {
+        await this.ensureVaultFoldersForFile(item.vaultPath);
+        const existing = this.app.vault.getAbstractFileByPath(item.vaultPath);
+
+        if (existing instanceof TFile) {
+          const current = await this.app.vault.read(existing);
+          if (current !== item.content) {
+            if (item.hasOtherDeviceVersions) {
+              // Conflito offline entre dispositivos: mantém o .md local intacto; remoto fica na branch <IPNS>/...
+              conflicts.push(item.vaultPath);
+              return;
+            }
+            await this.app.vault.modify(existing, item.content);
+            updatedCount++;
+          }
+        } else if (!existing) {
+          await this.app.vault.create(item.vaultPath, item.content);
+          createdCount++;
+        }
+      });
+
+      if (!conflicts.includes(item.vaultPath)) {
+        await this.controller.ensureFileTracked(item.vaultPath, item.content);
+      }
+    }
+
+    return { createdCount, updatedCount, conflicts };
+  }
+
+  async exportCarWithNativePicker(): Promise<void> {
+    const carBytes = await this.engine.exportCar();
+    const arrayBuffer = carBytes.buffer.slice(
+      carBytes.byteOffset,
+      carBytes.byteOffset + carBytes.byteLength
+    ) as ArrayBuffer;
+    const rootCid = await this.engine.getRootCidString();
+    const kb = Math.max(1, Math.round(carBytes.byteLength / 1024));
+
+    const pickerWindow = window as unknown as SaveFilePickerWindow;
+    if (typeof pickerWindow.showSaveFilePicker === "function") {
+      try {
+        const handle = await pickerWindow.showSaveFilePicker({
+          suggestedName: DEFAULT_CAR_EXPORT_FILENAME,
+          types: [
+            {
+              description: "IPLD CAR Archive",
+              accept: { "application/vnd.ipld.car": [".car"] },
+            },
+          ],
+        });
+        const writable = await handle.createWritable();
+        await writable.write(arrayBuffer);
+        await writable.close();
+        new Notice(`Pacote IPLD exportado (${kb} KB)${rootCid ? ` | CID: ${rootCid}` : ""}`);
+        return;
+      } catch (err) {
+        if (err instanceof Error && err.name === "AbortError") return;
+      }
+    }
+
+    const blob = new Blob([arrayBuffer], { type: "application/vnd.ipld.car" });
+    if (typeof navigator !== "undefined" && typeof navigator.share === "function") {
+      try {
+        const file = new File([blob], DEFAULT_CAR_EXPORT_FILENAME, {
+          type: "application/vnd.ipld.car",
+        });
+        const nav = navigator as Navigator & {
+          canShare?: (data: { files?: File[] }) => boolean;
+        };
+        if (!nav.canShare || nav.canShare({ files: [file] })) {
+          await navigator.share({
+            files: [file],
+            title: DEFAULT_CAR_EXPORT_FILENAME,
+          });
+          new Notice(`Pacote IPLD compartilhado (${kb} KB)${rootCid ? ` | CID: ${rootCid}` : ""}`);
+          return;
+        }
+      } catch (err) {
+        if (err instanceof Error && err.name === "AbortError") return;
+      }
+    }
+
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = DEFAULT_CAR_EXPORT_FILENAME;
+    link.style.display = "none";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
+    new Notice(
+      `Download iniciado: ${DEFAULT_CAR_EXPORT_FILENAME} (${kb} KB)${rootCid ? ` | CID: ${rootCid}` : ""}`
+    );
+  }
+
+  importCarWithNativePicker(preferredDeviceIpns?: string | null): void {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = ".car,application/octet-stream";
+    input.style.display = "none";
+
+    const cleanup = () => {
+      input.remove();
+    };
+
+    input.addEventListener("change", () => {
+      const selected = input.files?.[0];
+      cleanup();
+      if (!selected) return;
+      void selected.arrayBuffer().then((buf) => {
+        return this.runCarImportBytes(
+          new Uint8Array(buf),
+          selected.name,
+          preferredDeviceIpns
+        );
+      });
+    });
+
+    input.addEventListener("cancel", cleanup);
+    document.body.appendChild(input);
+    input.click();
+  }
+
+  private async runCarImportBytes(
+    carBytes: Uint8Array,
+    sourceName: string,
+    preferredDeviceIpns?: string | null
+  ): Promise<void> {
+    try {
+      const importRes = await this.engine.importCar(carBytes);
+      const mat = await this.materializeActiveFiles(preferredDeviceIpns);
+      const bifurcated = importRes.mergedRefs.bifurcated.length;
+      const conflictHint =
+        mat.conflicts.length > 0
+          ? ` | ${mat.conflicts.length} conflito(s) preservado(s) no histórico (Ctrl+Shift+H)`
+          : "";
+
+      new Notice(
+        `${sourceName} importado (${importRes.blocksImported} blocos novos): ${mat.createdCount} criada(s), ${mat.updatedCount} atualizada(s)${bifurcated > 0 ? `, ${bifurcated} bifurcação(ões)` : ""}${conflictHint}.`
+      );
+    } catch (err) {
+      console.error("Falha ao importar pacote CAR:", err);
+      new Notice("Erro ao importar pacote IPLD (.car). Veja o console para detalhes.");
+    }
+  }
+
+  private async ensureVaultFoldersForFile(vaultPath: string): Promise<void> {
+    const dir = dirnamePosix(vaultPath);
+    if (!dir) return;
+
+    let current = "";
+    for (const part of dir.split("/").filter(Boolean)) {
+      current = current ? `${current}/${part}` : part;
+      if (!(await this.app.vault.adapter.exists(current))) {
+        try {
+          await this.app.vault.createFolder(current);
+        } catch {
+          // ignore concurrent folder creation
+        }
+      }
+    }
+  }
+}

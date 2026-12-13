@@ -9,7 +9,7 @@ Plugin de arquivamento e auditoria robusto para o Obsidian com versionamento int
 - **Camada IPLD com Armazenamento Único (`src/ipld/`)**: compartilha exatamente os mesmos objetos em `.git/objects/` usando o codec oficial `git-raw` (`0x78`) + bloco raiz determinístico `RepoRoot` (`dag-cbor`, `0x71`) em `.git/ipld/ROOT_CID`, com `GitIpldBlockstore` (interface Helia), exportação/importação **CAR v1** (full e delta), merge seguro de refs divergentes e Git Remote Helper (`tools/git-remote-extramobs-ipld.mjs`).
 - **Repositório único oculto**: `.obsidian/plugins/<id>/audit-repo/` (não interfere em um eventual `.git` do vault).
 - **Isolamento por arquivo (branch órfã)**: cada nota `.md` possui sua própria árvore de histórico como branch órfã, contendo o caminho relativo real do arquivo dentro do commit.
-- **Nomenclatura de branches**: `<caminho-relativo-sanitizado>/<numero-sequencial-de-bifurcacao>` (ex.: `Pasta/Nota.md/1`, `Pasta/Nota.md/2`, ...).
+- **Nomenclatura de branches**: `<ipns-do-dispositivo>/<caminho-relativo-sanitizado>/<numero-sequencial-de-bifurcacao>` (ex.: `k51.../Pasta/Nota.md/1`, mantendo leitura retrocompatível para branches legadas sem `<ipns>/`). O mapa `peers[]` no `RepoRoot` associa cada `ipnsKey` ao `deviceName` legível e o modal prioriza o dispositivo atual.
 - **Ponteiro de edição como branch**: cada arquivo rastreado mantém uma branch `edit_<nome_da_branch>` (ex.: `edit_Pasta/Nota.md/1`) apontando para o commit ativo atual em commit, amend, `Ctrl+Z`, `Ctrl+Y`, checkout e bifurcação, permitindo recuperar o ponteiro diretamente do Git.
 - **Gatilho de versionamento**: 100% reativo — fila sequencial com *coalescing* e `--amend` em tempo real a cada edição enquanto o grupo de undo do editor CodeMirror 6 estiver aberto; ao fechar o grupo (`undoDepth` aumenta, troca de nota, `blur`, `onunload` ou `Ctrl+Z`), o commit é selado sem uso de timers.
 - **Gravação direta em disco**: objetos Git imutáveis já gravados não são reescritos e não ficam espelhados em RAM.
@@ -22,10 +22,11 @@ Plugin de arquivamento e auditoria robusto para o Obsidian com versionamento int
 ## Estrutura do projeto
 - `src/main.ts`: ponto de entrada do plugin (ciclo de vida `onload`/`onunload`, hooks do workspace, comandos).
 - `src/core/`: primitivas reutilizáveis (`async-queue.ts`).
+- `src/crypto/`: pipeline extensível de blocos (`block-transform.ts`) e autenticação híbrida pós-quântica `Ed25519 + ML-DSA-65` (`chain-auth.ts`).
 - `src/git/`: motor Git 100% em disco (`types.ts`, `storage-adapter.ts`, `branch-naming.ts`, `commit-message.ts`, `git-object-store.ts`, `git-ref-store.ts`, `disk-git-engine.ts`).
-- `src/ipld/`: camada IPLD com armazenamento único (`git-cid.ts`, `git-ipld-blockstore.ts`, `repo-root.ts`, `car-codec.ts`, `ipld-repo-bridge.ts`).
-- `tools/`: utilitários CLI externos (`git-remote-extramobs-ipld.mjs` para protocolo `extramobs-ipld://`).
-- `src/audit/`: orquestração do versionamento reativo (`draft-queue.ts`, `audit-controller.ts`).
+- `src/ipld/`: camada IPLD com armazenamento único (`git-cid.ts`, `git-ipld-blockstore.ts`, `repo-root.ts` v1/v2 com `peers[]` e `signature`, `car-codec.ts`, `ipld-repo-bridge.ts`).
+- `src/sync/`: transporte P2P abstraído (`sync-transport.ts`, `helia-p2p-transport.ts` encapsulando Helia/GossipSub, `sync-chain-manager.ts`).
+- `src/audit/`: orquestração do versionamento reativo e materialização segura (`draft-queue.ts`, `audit-controller.ts`, `vault-note-materializer.ts`).
 - `src/editor/`: extensão reativa do CodeMirror 6 (`cm6-audit-extension.ts`).
 - `src/ui/`: modal de histórico e renderizadores dedicados (`audit-modal.ts`, `linear-timeline.ts`, `commit-graph.ts`, `commit-presenter.ts`, `graph-svg-renderer.ts`, `diff-preview-renderer.ts`, `text-diff.ts`).
 - `src/settings/`: configuração, saneamento e aba de ajustes (`audit-settings.ts`).

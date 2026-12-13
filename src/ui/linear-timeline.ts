@@ -1,5 +1,5 @@
 import type { AuditBranch, AuditCommit } from "../git/types";
-import { getBranchColor } from "./commit-graph";
+import { getBranchColor, sortBranchesPrioritizingDevice } from "./commit-graph";
 
 export interface LinearStep {
   stepId: string;
@@ -66,9 +66,10 @@ function findAncestorStepPath(
 export function buildLinearTimeline(
   branches: AuditBranch[],
   logsByBranch: Map<string, AuditCommit[]>,
-  activeCommitSha: string | null
+  activeCommitSha: string | null,
+  localDeviceIpns?: string | null
 ): LinearTimelineLayout {
-  const sortedBranches = [...branches].sort((a, b) => a.sequence - b.sequence);
+  const sortedBranches = sortBranchesPrioritizingDevice(branches, localDeviceIpns);
   const commitBySha = new Map<string, AuditCommit>();
   const branchOfCommit = new Map<string, { name: string; color: string }>();
   const tipsBySha = new Map<string, AuditBranch[]>();

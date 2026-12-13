@@ -37,12 +37,51 @@ export function sanitizePathForRef(vaultPath: string): string {
   return sanitized;
 }
 
+export function isDeviceIpnsSegment(segment: string): boolean {
+  return /^k51[0-9a-z]{16,}$/i.test(segment.trim());
+}
+
 /**
- * Formata o nome completo da branch de auditoria: `<caminho-sanitizado>/<sequencia>`.
+ * Formata o nome completo da branch de auditoria:
+ * - Com IPNS: `<ipns>/<caminho-sanitizado>/<sequencia>`
+ * - Legado/sem IPNS: `<caminho-sanitizado>/<sequencia>`
  */
-export function formatBranchName(vaultPath: string, sequence: number): string {
+export function formatBranchName(
+  vaultPath: string,
+  sequence: number,
+  deviceIpns?: string | null
+): string {
   const pathKey = sanitizePathForRef(vaultPath);
-  return `${pathKey}/${sequence}`;
+  const cleanIpns = deviceIpns?.trim();
+  return cleanIpns ? `${cleanIpns}/${pathKey}/${sequence}` : `${pathKey}/${sequence}`;
+}
+
+export function parseAuditBranchName(
+  branchName: string
+): { deviceIpns: string | null; pathKey: string; sequence: number } | null {
+  const slashIdx = branchName.lastIndexOf("/");
+  if (slashIdx <= 0) return null;
+  const seqStr = branchName.slice(slashIdx + 1);
+  if (!/^\d+$/.test(seqStr)) return null;
+
+  const rest = branchName.slice(0, slashIdx);
+  const firstSlash = rest.indexOf("/");
+  if (firstSlash > 0) {
+    const firstSeg = rest.slice(0, firstSlash);
+    if (isDeviceIpnsSegment(firstSeg)) {
+      return {
+        deviceIpns: firstSeg,
+        pathKey: rest.slice(firstSlash + 1),
+        sequence: Number.parseInt(seqStr, 10),
+      };
+    }
+  }
+
+  return {
+    deviceIpns: null,
+    pathKey: rest,
+    sequence: Number.parseInt(seqStr, 10),
+  };
 }
 
 export const EDIT_BRANCH_PREFIX = "edit_";
