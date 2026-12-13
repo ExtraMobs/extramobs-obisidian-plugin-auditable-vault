@@ -30,7 +30,7 @@ export const DEFAULT_SYNC_CHAIN_SETTINGS: SyncChainSettings = {
   enabled: false,
   autoConnect: false,
   topic: "",
-  deviceName: "Obsidian",
+  deviceName: "",
   deviceIpns: "",
   rememberCredentials: false,
   savedCredentials: null,
@@ -77,7 +77,7 @@ function sanitizeSyncChainSettings(raw?: Partial<SyncChainSettings> | null): Syn
         ? raw.autoConnect
         : DEFAULT_SYNC_CHAIN_SETTINGS.autoConnect,
     topic: typeof raw?.topic === "string" ? raw.topic.replace(/[\r\n]+/g, "").trim() : "",
-    deviceName: sanitizeSingleLine(raw?.deviceName, DEFAULT_SYNC_CHAIN_SETTINGS.deviceName),
+    deviceName: sanitizeSingleLine(raw?.deviceName, ""),
     deviceIpns:
       typeof raw?.deviceIpns === "string" ? raw.deviceIpns.replace(/[\r\n]+/g, "").trim() : "",
     rememberCredentials,
@@ -206,10 +206,10 @@ export class AuditSettingTab extends PluginSettingTab {
       .setDesc(`Exibido no grafo para identificar o namespace ${sync.deviceIpns || "(gerando...)"}.`)
       .addText((text) =>
         text
-          .setPlaceholder("Ex.: PC Casa / Celular")
+          .setPlaceholder("Ex.: Meu-PC / SM-S928B")
           .setValue(sync.deviceName)
           .onChange(async (value) => {
-            sync.deviceName = value.trim() || DEFAULT_SYNC_CHAIN_SETTINGS.deviceName;
+            sync.deviceName = value.trim();
             await this.host.saveSettings();
           })
       );

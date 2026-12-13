@@ -127,6 +127,7 @@ let computeDiffStats;
 let AsyncSerialQueue;
 let DraftQueue;
 let sanitizeSettings;
+let detectDefaultDeviceName;
 let createAuditEditorExtension;
 let EditorState;
 let history;
@@ -171,6 +172,7 @@ export { AuditController } from ${JSON.stringify(join(projectRoot, "src/audit/au
 export { DraftQueue } from ${JSON.stringify(join(projectRoot, "src/audit/draft-queue.ts"))};
 export { AsyncSerialQueue } from ${JSON.stringify(join(projectRoot, "src/core/async-queue.ts"))};
 export { sanitizeSettings } from ${JSON.stringify(join(projectRoot, "src/settings/audit-settings.ts"))};
+export { detectDefaultDeviceName } from ${JSON.stringify(join(projectRoot, "src/settings/device-name.ts"))};
 export { createAuditEditorExtension } from ${JSON.stringify(join(projectRoot, "src/editor/cm6-audit-extension.ts"))};
 export { EditorState } from "@codemirror/state";
 export { history, undo, redo } from "@codemirror/commands";
@@ -224,6 +226,7 @@ export { computeLineDiff, computeDiffStats } from ${JSON.stringify(join(projectR
   AsyncSerialQueue = loaded.AsyncSerialQueue;
   DraftQueue = loaded.DraftQueue;
   sanitizeSettings = loaded.sanitizeSettings;
+  detectDefaultDeviceName = loaded.detectDefaultDeviceName;
   createAuditEditorExtension = loaded.createAuditEditorExtension;
   EditorState = loaded.EditorState;
   history = loaded.history;
@@ -1496,5 +1499,54 @@ describe("v0.0.3 Hybrid PQC (Ed25519 + ML-DSA-65), <IPNS>/... namespace, IBlockT
     await engineA.dispose();
     await engineB.dispose();
     await attackerEngine.dispose();
+  });
+
+  it("detects hostname on Desktop and device model on Mobile as default deviceName", async () => {
+    const desktopName = await detectDefaultDeviceName({
+      requireFn: () => ({ hostname: () => "DESKTOP-GABRIEL" }),
+      navigatorObj: {},
+    });
+    assert.equal(desktopName, "DESKTOP-GABRIEL");
+
+    const androidUaHints = await detectDefaultDeviceName({
+      requireFn: () => {
+        throw new Error("no node os");
+      },
+      navigatorObj: {
+        userAgentData: {
+          getHighEntropyValues: async () => ({ model: "SM-S928B" }),
+        },
+        userAgent: "Mozilla/5.0 (Linux; Android 14; K) AppleWebKit/537.36",
+      },
+    });
+    assert.equal(androidUaHints, "SM-S928B");
+
+    const androidUaFallback = await detectDefaultDeviceName({
+      requireFn: () => {
+        throw new Error("no node os");
+      },
+      navigatorObj: {
+        userAgent: "Mozilla/5.0 (Linux; Android 13; Pixel 8 Pro Build/TP1A) AppleWebKit/537.36",
+      },
+    });
+    assert.equal(androidUaFallback, "Pixel 8 Pro");
+
+    const iphoneName = await detectDefaultDeviceName({
+      requireFn: () => {
+        throw new Error("no node os");
+      },
+      navigatorObj: {
+        userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)",
+      },
+    });
+    assert.equal(iphoneName, "iPhone");
+
+    const fallback = await detectDefaultDeviceName({
+      requireFn: () => {
+        throw new Error("no node os");
+      },
+      navigatorObj: { userAgent: "" },
+    });
+    assert.equal(fallback, "Obsidian");
   });
 });

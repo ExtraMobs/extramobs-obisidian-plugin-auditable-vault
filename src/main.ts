@@ -18,6 +18,7 @@ import {
   sanitizeSettings,
   type StoredPluginData,
 } from "./settings/audit-settings";
+import { detectDefaultDeviceName } from "./settings/device-name";
 import { HeliaP2pTransport } from "./sync/helia-p2p-transport";
 import { SyncChainManager } from "./sync/sync-chain-manager";
 import type { SyncTransportStatus } from "./sync/sync-transport";
@@ -52,6 +53,10 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
     let settingsDirty = false;
     if (!this.settings.syncChain.deviceIpns) {
       this.settings.syncChain.deviceIpns = generateLocalDeviceIpns();
+      settingsDirty = true;
+    }
+    if (!this.settings.syncChain.deviceName || this.settings.syncChain.deviceName === "Obsidian") {
+      this.settings.syncChain.deviceName = await detectDefaultDeviceName();
       settingsDirty = true;
     }
 
