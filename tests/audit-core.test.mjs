@@ -155,6 +155,7 @@ export class Setting {
 }
 export class App {}
 export class Notice {}
+export class Modal {}
 `
   );
 

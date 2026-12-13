@@ -2,6 +2,7 @@ import { App, Notice, Plugin, PluginSettingTab, Setting } from "obsidian";
 import type { PersistedAuditState } from "../audit/audit-controller";
 import type { SerializedChainCredentials } from "../crypto/chain-auth";
 import type { SyncTransportStatus } from "../sync/sync-transport";
+import { promptChainPassword } from "../ui/chain-password-modal";
 
 export interface SyncChainSettings {
   enabled: boolean;
@@ -112,16 +113,18 @@ export interface AuditSettingsHost {
   saveSettings(): Promise<void>;
   onAuthorSettingsChanged(authorName: string, authorEmail: string): Promise<void>;
   getSyncChainStatus?(): SyncTransportStatus;
+  hasActiveSyncCredentials?(): boolean;
+  initializeSyncChainPassword?(password: string): Promise<void>;
   connectSyncChain?(password?: string): Promise<void>;
   disconnectSyncChain?(): Promise<void>;
   syncChainNow?(): Promise<void>;
   copySyncChainInvite?(): Promise<void>;
-  joinSyncChainWithInvite?(inviteCode: string, password: string): Promise<void>;
+  joinSyncChainWithInvite?(inviteCode: string, password?: string): Promise<void>;
+  persistSessionCredentials?(): Promise<void>;
   clearSavedSyncCredentials?(): Promise<void>;
 }
 
 export class AuditSettingTab extends PluginSettingTab {
-  private sessionPassword = "";
   private inviteInput = "";
 
   constructor(
@@ -190,8 +193,21 @@ export class AuditSettingTab extends PluginSettingTab {
       )
       .addToggle((toggle) =>
         toggle.setValue(sync.enabled).onChange(async (value) => {
-          sync.enabled = value;
-          if (!value) {
+          if (value) {
+            const hasCreds =
+              Boolean(this.host.hasActiveSyncCredentials?.()) || Boolean(sync.savedCredentials);
+            if (!hasCreds) {
+              const pwd = await promptChainPassword(this.app, "setup");
+              if (!pwd) {
+                sync.enabled = false;
+                this.display();
+                return;
+              }
+              await this.host.initializeSyncChainPassword?.(pwd);
+            }
+            sync.enabled = true;
+          } else {
+            sync.enabled = false;
             await this.host.disconnectSyncChain?.();
           }
           await this.host.saveSettings();
@@ -222,19 +238,6 @@ export class AuditSettingTab extends PluginSettingTab {
       );
 
     new Setting(containerEl)
-      .setName("Senha da cadeia")
-      .setDesc(
-        "Protege sua cadeia de sincronização contra alterações não autorizadas (nunca enviada pela rede)."
-      )
-      .addText((text) => {
-        text.inputEl.type = "password";
-        text.setPlaceholder("Digite a senha da cadeia").setValue(this.sessionPassword);
-        text.onChange((value) => {
-          this.sessionPassword = value;
-        });
-      });
-
-    new Setting(containerEl)
       .setName("Lembrar credencial da cadeia neste dispositivo")
       .setDesc(
         "Por padrão a chave derivada fica apenas em memória. Ative para reconectar sem redigitar a senha."
@@ -242,7 +245,9 @@ export class AuditSettingTab extends PluginSettingTab {
       .addToggle((toggle) =>
         toggle.setValue(sync.rememberCredentials).onChange(async (value) => {
           sync.rememberCredentials = value;
-          if (!value) {
+          if (value) {
+            await this.host.persistSessionCredentials?.();
+          } else {
             sync.savedCredentials = null;
             await this.host.clearSavedSyncCredentials?.();
           }
@@ -272,7 +277,14 @@ export class AuditSettingTab extends PluginSettingTab {
               if (status === "connected") {
                 await this.host.disconnectSyncChain?.();
               } else {
-                await this.host.connectSyncChain?.(this.sessionPassword || undefined);
+                const hasCreds =
+                  Boolean(this.host.hasActiveSyncCredentials?.()) ||
+                  Boolean(sync.savedCredentials);
+                const pwd = hasCreds
+                  ? undefined
+                  : await promptChainPassword(this.app, "unlock");
+                if (!hasCreds && !pwd) return;
+                await this.host.connectSyncChain?.(pwd ?? undefined);
               }
               this.display();
             } catch (err) {
@@ -318,12 +330,13 @@ export class AuditSettingTab extends PluginSettingTab {
             new Notice("Cole um código de convite primeiro.");
             return;
           }
-          if (!this.sessionPassword) {
-            new Notice("Digite a senha da cadeia acima antes de entrar.");
-            return;
-          }
+          const hasCreds =
+            Boolean(this.host.hasActiveSyncCredentials?.()) || Boolean(sync.savedCredentials);
+          const pwd = hasCreds ? undefined : await promptChainPassword(this.app, "unlock");
+          if (!hasCreds && !pwd) return;
+
           try {
-            await this.host.joinSyncChainWithInvite?.(this.inviteInput, this.sessionPassword);
+            await this.host.joinSyncChainWithInvite?.(this.inviteInput, pwd ?? undefined);
             this.inviteInput = "";
             this.display();
           } catch (err) {

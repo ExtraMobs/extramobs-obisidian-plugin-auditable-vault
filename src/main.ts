@@ -3,7 +3,11 @@ import { MarkdownView, Notice, Plugin, TFile } from "obsidian";
 import { AuditController, type PersistedAuditState } from "./audit/audit-controller";
 import { VaultNoteMaterializer } from "./audit/vault-note-materializer";
 import { NoopBlockTransform } from "./crypto/block-transform";
-import { generateLocalDeviceIpns } from "./crypto/chain-auth";
+import {
+  generateLocalDeviceIpns,
+  HybridChainAuth,
+  type SerializedChainCredentials,
+} from "./crypto/chain-auth";
 import { createAuditEditorExtension, replaceEditorContent } from "./editor/cm6-audit-extension";
 import { formatCommitMessage } from "./git/commit-message";
 import { DiskGitEngine } from "./git/disk-git-engine";
@@ -23,6 +27,7 @@ import { HeliaP2pTransport } from "./sync/helia-p2p-transport";
 import { SyncChainManager } from "./sync/sync-chain-manager";
 import type { SyncTransportStatus } from "./sync/sync-transport";
 import { AuditHistoryModal } from "./ui/audit-modal";
+import { promptChainPassword } from "./ui/chain-password-modal";
 
 function isMarkdownFile(file: unknown): file is TFile {
   return file instanceof TFile && file.extension.toLowerCase() === "md";
@@ -37,6 +42,7 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
   private controller: AuditController | null = null;
   private materializer: VaultNoteMaterializer | null = null;
   private syncManager: SyncChainManager | null = null;
+  private sessionChainCredentials: SerializedChainCredentials | null = null;
   private lastActiveMdPath: string | null = null;
 
   getIpldBridge(): IpldRepoBridge | null {
@@ -142,6 +148,7 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
     await this.flushActiveEditor(formatCommitMessage("edit", "unload"));
     await this.syncManager?.disconnect();
     await this.engine?.dispose();
+    this.sessionChainCredentials = null;
     this.syncManager = null;
     this.materializer = null;
     this.engine = null;
@@ -169,6 +176,30 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
     return this.syncManager?.getStatus() ?? "disconnected";
   }
 
+  hasActiveSyncCredentials(): boolean {
+    return Boolean(this.sessionChainCredentials || this.syncManager?.isAuthenticated());
+  }
+
+  async initializeSyncChainPassword(password: string): Promise<void> {
+    const sc = this.settings.syncChain;
+    const topic = sc.topic || "obsidian-vault";
+    const auth = await HybridChainAuth.fromPassword(password, topic);
+    const creds = auth.exportCredentials();
+    this.sessionChainCredentials = creds;
+    this.ipldBridge?.setAuth(auth);
+    if (sc.rememberCredentials) {
+      sc.savedCredentials = creds;
+      await this.savePluginData();
+    }
+  }
+
+  async persistSessionCredentials(): Promise<void> {
+    if (this.sessionChainCredentials) {
+      this.settings.syncChain.savedCredentials = this.sessionChainCredentials;
+      await this.savePluginData();
+    }
+  }
+
   async connectSyncChain(password?: string): Promise<void> {
     if (!this.syncManager) throw new Error("SyncChainManager não inicializado.");
     const sc = this.settings.syncChain;
@@ -181,10 +212,12 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
       },
       {
         password,
-        savedCredentials: sc.rememberCredentials ? sc.savedCredentials : null,
+        savedCredentials:
+          this.sessionChainCredentials ?? (sc.rememberCredentials ? sc.savedCredentials : null),
       }
     );
 
+    this.sessionChainCredentials = creds;
     if (sc.rememberCredentials) {
       sc.savedCredentials = creds;
       await this.savePluginData();
@@ -238,11 +271,23 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
     }
   }
 
-  async joinSyncChainWithInvite(inviteCode: string, password: string): Promise<void> {
+  async joinSyncChainWithInvite(inviteCode: string, password?: string): Promise<void> {
     const invite = SyncChainManager.parseInviteCode(inviteCode);
     const sc = this.settings.syncChain;
+    const topicChanged = invite.topic !== sc.topic;
+
+    let effectivePassword = password;
+    if (!effectivePassword && (topicChanged || (!this.sessionChainCredentials && !sc.savedCredentials))) {
+      effectivePassword = (await promptChainPassword(this.app, "unlock")) ?? undefined;
+      if (!effectivePassword) return;
+    }
+
     sc.enabled = true;
     sc.topic = invite.topic;
+    if (topicChanged) {
+      this.sessionChainCredentials = null;
+      sc.savedCredentials = null;
+    }
     if (invite.relayMultiaddrs.length > 0) {
       sc.relayMultiaddrs = Array.from(
         new Set([...sc.relayMultiaddrs, ...invite.relayMultiaddrs])
@@ -250,7 +295,7 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
     }
     await this.savePluginData();
 
-    await this.connectSyncChain(password);
+    await this.connectSyncChain(effectivePassword);
     await this.syncManager?.addPeer(invite.ipnsKey, invite.deviceName);
     if (invite.rootCid) {
       await this.syncManager?.syncFromRemoteCid(invite.rootCid, {
