@@ -1,5 +1,3 @@
-import { existsSync } from "node:fs";
-import { dirname, join } from "node:path";
 import { AsyncSerialQueue } from "../core/async-queue";
 import {
   formatArchivedBranchName,
@@ -12,6 +10,7 @@ import { formatCommitMessage } from "./commit-message";
 import { GitObjectReader } from "./git-object-reader";
 import { GitRefStore } from "./git-ref-store";
 import { MemfsDiskSync } from "./memfs-disk-sync";
+import { dirnamePosix, type IBinaryStorageAdapter } from "./storage-adapter";
 import type {
   AuditBranch,
   AuditCommit,
@@ -23,22 +22,18 @@ import type {
 import { WasmGitRuntime } from "./wasm-runtime";
 
 export interface WasmGitEngineOptions {
-  /** Diretório físico onde o repositório de auditoria será persistido. */
-  repoDir: string;
-  /** Diretório opcional do plugin (fallback caso `lg2.wasm` não esteja embutido no bundle). */
-  pluginDir?: string;
+  /** Adaptador de armazenamento binário (Desktop ou Mobile). */
+  storage: IBinaryStorageAdapter;
   authorName?: string;
   authorEmail?: string;
-  /** Força o uso de MEMFS sincronizado com disco (útil para testes e fallback Electron). */
-  forceMemfs?: boolean;
 }
 
 const REPO_MOUNT = "/repo";
 
 /**
- * Fachada de motor Git baseada em `wasm-git` (WebAssembly).
+ * Fachada de motor Git baseada em `wasm-git` (WebAssembly + MEMFS).
  * Compõe `WasmGitRuntime`, `MemfsDiskSync`, `GitRefStore` e `GitObjectReader`
- * atrás da interface `IGitAuditEngine`.
+ * sem dependências de Node.js, funcionando em Desktop e Mobile.
  */
 export class WasmGitEngine implements IGitAuditEngine {
   private readonly queue = new AsyncSerialQueue();
@@ -46,20 +41,18 @@ export class WasmGitEngine implements IGitAuditEngine {
   private readonly runtime: WasmGitRuntime;
   private readonly refs: GitRefStore;
   private readonly objects: GitObjectReader;
-  private readonly repoDir: string;
+  private readonly storage: IBinaryStorageAdapter;
   private initialized = false;
 
   constructor(options: WasmGitEngineOptions) {
-    this.repoDir = options.repoDir;
-    this.diskSync = new MemfsDiskSync(options.repoDir, REPO_MOUNT);
+    this.storage = options.storage;
+    this.diskSync = new MemfsDiskSync(options.storage, REPO_MOUNT);
     this.runtime = new WasmGitRuntime(
       {
-        repoDir: options.repoDir,
-        pluginDir: options.pluginDir,
+        storage: options.storage,
         repoMount: REPO_MOUNT,
         authorName: options.authorName ?? "Obsidian Audit",
         authorEmail: options.authorEmail ?? "audit@obsidian.local",
-        forceMemfs: options.forceMemfs ?? false,
       },
       this.diskSync
     );
@@ -73,7 +66,7 @@ export class WasmGitEngine implements IGitAuditEngine {
 
       await this.runtime.init();
 
-      if (!existsSync(join(this.repoDir, ".git"))) {
+      if (!(await this.storage.exists(".git"))) {
         this.runtime.exec(["init", "."]);
         await this.runtime.flushToDiskIfNeeded();
       } else {
@@ -89,7 +82,7 @@ export class WasmGitEngine implements IGitAuditEngine {
       if (this.initialized) {
         await this.pruneUnreachableInternal();
         await this.runtime.flushToDiskIfNeeded();
-        this.refs.commitDiskDeletions();
+        await this.refs.commitDiskDeletions();
       }
       this.runtime.dispose();
       this.initialized = false;
@@ -144,7 +137,7 @@ export class WasmGitEngine implements IGitAuditEngine {
 
           const commitSha = this.stageAndCommit(normalizedPath, content, message, branchName);
           await this.runtime.flushToDiskIfNeeded();
-          this.refs.commitDiskDeletions();
+          await this.refs.commitDiskDeletions();
           return { branchName, commitSha, bifurcated };
         },
         () => this.refs.discardPendingDiskDeletions()
@@ -175,7 +168,7 @@ export class WasmGitEngine implements IGitAuditEngine {
 
           const commitSha = this.stageAndCommit(normalizedPath, content, message, branchName);
           await this.runtime.flushToDiskIfNeeded();
-          this.refs.commitDiskDeletions();
+          await this.refs.commitDiskDeletions();
           return { branchName, commitSha };
         },
         () => this.refs.discardPendingDiskDeletions()
@@ -216,7 +209,7 @@ export class WasmGitEngine implements IGitAuditEngine {
           this.refs.clearEditPointer(oldVaultPath);
           this.refs.setEditPointer(newVaultPath, branchName, commitSha);
           await this.runtime.flushToDiskIfNeeded();
-          this.refs.commitDiskDeletions();
+          await this.refs.commitDiskDeletions();
           return { branchName, commitSha };
         },
         () => this.refs.discardPendingDiskDeletions()
@@ -254,7 +247,7 @@ export class WasmGitEngine implements IGitAuditEngine {
           this.refs.pointHeadToBranch(archivedLatestName);
           this.refs.clearEditPointer(vaultPath);
           await this.runtime.flushToDiskIfNeeded();
-          this.refs.commitDiskDeletions();
+          await this.refs.commitDiskDeletions();
           return { branchName: archivedLatestName, commitSha };
         },
         () => this.refs.discardPendingDiskDeletions()
@@ -290,10 +283,8 @@ export class WasmGitEngine implements IGitAuditEngine {
   async setEditPointer(vaultPath: string, branchName: string, commitSha: string): Promise<void> {
     return this.queue.enqueue(async () => {
       this.refs.setEditPointer(vaultPath, branchName, commitSha);
-      if (this.runtime.isMemfsSync) {
-        await this.diskSync.flushRefToDiskAsync(formatEditBranchName(branchName), commitSha);
-      }
-      this.refs.commitDiskDeletions();
+      await this.diskSync.flushRefToDiskAsync(formatEditBranchName(branchName), commitSha);
+      await this.refs.commitDiskDeletions();
     });
   }
 
@@ -312,9 +303,7 @@ export class WasmGitEngine implements IGitAuditEngine {
   private async pruneUnreachableInternal(): Promise<number> {
     const rootShas = this.refs.readAllHeadRefShas();
     return this.objects.pruneUnreachableObjects(rootShas, async (vfsObjPath) => {
-      if (this.runtime.isMemfsSync) {
-        await this.diskSync.removeDiskObjectAsync(vfsObjPath);
-      }
+      await this.diskSync.removeDiskObjectAsync(vfsObjPath);
     });
   }
 
@@ -328,7 +317,7 @@ export class WasmGitEngine implements IGitAuditEngine {
     this.refs.clearIndex();
 
     const virtualFilePath = `${REPO_MOUNT}/${normalizedPath}`;
-    const parentDir = dirname(virtualFilePath).replace(/\\/g, "/");
+    const parentDir = dirnamePosix(virtualFilePath);
     if (parentDir && parentDir !== REPO_MOUNT) {
       FS.mkdirTree(parentDir);
     }

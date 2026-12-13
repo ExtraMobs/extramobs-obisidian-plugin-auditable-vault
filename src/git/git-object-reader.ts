@@ -1,4 +1,4 @@
-import { inflateSync } from "node:zlib";
+import { unzlibSync } from "fflate";
 import { normalizeVaultPath } from "./branch-naming";
 import type { AuditCommit } from "./types";
 import type { WasmGitRuntime } from "./wasm-runtime";
@@ -9,9 +9,26 @@ interface TreeEntry {
   name: string;
 }
 
+const UTF8_DECODER = new TextDecoder("utf-8");
+
+function indexOfByte(buf: Uint8Array, byte: number, start = 0): number {
+  for (let i = start; i < buf.length; i++) {
+    if (buf[i] === byte) return i;
+  }
+  return -1;
+}
+
+function bytesToHex(bytes: Uint8Array): string {
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) {
+    out += bytes[i].toString(16).padStart(2, "0");
+  }
+  return out;
+}
+
 /**
- * Lê objetos Git (commits, trees e blobs) diretamente do `.git/objects` via zlib
- * e executa coleta de lixo segura (prune) de objetos soltos não alcançáveis.
+ * Lê objetos Git (commits, trees e blobs) diretamente do `.git/objects` via `fflate`
+ * (pure JS, compatível com Mobile/Desktop) e executa coleta de lixo segura (prune).
  */
 export class GitObjectReader {
   constructor(
@@ -109,7 +126,7 @@ export class GitObjectReader {
       if (!obj || obj.type !== "commit") continue;
       reachable.add(sha);
 
-      const text = obj.body.toString("utf8");
+      const text = UTF8_DECODER.decode(obj.body);
       const treeMatch = text.match(/^tree\s+([0-9a-f]{40})/m);
       if (treeMatch && !reachable.has(treeMatch[1])) {
         treeQueue.push(treeMatch[1]);
@@ -180,15 +197,15 @@ export class GitObjectReader {
     return pruned;
   }
 
-  private readLooseObject(sha: string): { type: string; body: Buffer } | null {
+  private readLooseObject(sha: string): { type: string; body: Uint8Array } | null {
     const FS = this.runtime.requireModule().FS;
     const objPath = `${this.repoMount}/.git/objects/${sha.slice(0, 2)}/${sha.slice(2)}`;
     try {
       const compressed = FS.readFile(objPath);
-      const raw = Buffer.from(inflateSync(compressed));
-      const nullIdx = raw.indexOf(0);
+      const raw = unzlibSync(compressed);
+      const nullIdx = indexOfByte(raw, 0);
       if (nullIdx === -1) return null;
-      const header = raw.subarray(0, nullIdx).toString("utf8");
+      const header = UTF8_DECODER.decode(raw.subarray(0, nullIdx));
       const spaceIdx = header.indexOf(" ");
       const type = spaceIdx !== -1 ? header.slice(0, spaceIdx) : header;
       return { type, body: raw.subarray(nullIdx + 1) };
@@ -200,22 +217,22 @@ export class GitObjectReader {
   private readCommitText(commitSha: string): string {
     const obj = this.readLooseObject(commitSha);
     if (obj && obj.type === "commit") {
-      return obj.body.toString("utf8");
+      return UTF8_DECODER.decode(obj.body);
     }
     return this.runtime.exec(["cat-file", "-p", commitSha]);
   }
 
-  private parseTreeBuffer(buf: Buffer): TreeEntry[] {
+  private parseTreeBuffer(buf: Uint8Array): TreeEntry[] {
     const entries: TreeEntry[] = [];
     let offset = 0;
     while (offset < buf.length) {
-      const spaceIdx = buf.indexOf(0x20, offset);
-      const nullIdx = buf.indexOf(0x00, spaceIdx + 1);
+      const spaceIdx = indexOfByte(buf, 0x20, offset);
+      const nullIdx = spaceIdx === -1 ? -1 : indexOfByte(buf, 0x00, spaceIdx + 1);
       if (spaceIdx === -1 || nullIdx === -1 || nullIdx + 21 > buf.length) break;
 
-      const mode = buf.subarray(offset, spaceIdx).toString("utf8");
-      const name = buf.subarray(spaceIdx + 1, nullIdx).toString("utf8");
-      const sha = buf.subarray(nullIdx + 1, nullIdx + 21).toString("hex");
+      const mode = UTF8_DECODER.decode(buf.subarray(offset, spaceIdx));
+      const name = UTF8_DECODER.decode(buf.subarray(spaceIdx + 1, nullIdx));
+      const sha = bytesToHex(buf.subarray(nullIdx + 1, nullIdx + 21));
       const kind: "blob" | "tree" = mode === "40000" || mode === "040000" ? "tree" : "blob";
 
       entries.push({ kind, sha, name });
@@ -278,7 +295,7 @@ export class GitObjectReader {
   private readBlob(blobSha: string): string {
     const obj = this.readLooseObject(blobSha);
     if (obj) {
-      return obj.body.toString("utf8");
+      return UTF8_DECODER.decode(obj.body);
     }
     return this.runtime.exec(["cat-file", "-p", blobSha]);
   }

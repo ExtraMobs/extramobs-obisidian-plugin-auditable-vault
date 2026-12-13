@@ -25,6 +25,7 @@
     "typescript": "^7.0.2"
   },
   "dependencies": {
+    "fflate": "^0.8.4",
     "wasm-git": "^0.0.17"
   }
 }

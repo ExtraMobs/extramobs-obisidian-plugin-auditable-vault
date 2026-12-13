@@ -1,46 +1,46 @@
-import { existsSync, rmSync } from "node:fs";
-import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
 import type { WasmGitModule } from "wasm-git/lg2.js";
+import { type IBinaryStorageAdapter, joinPosix } from "./storage-adapter";
 
 /**
- * Sincroniza o diretório `.git` em MEMFS com o armazenamento físico em disco,
- * evitando regravações de objetos Git imutáveis já persistidos e permitindo
- * reciclagem rápida em memória RAM.
+ * Sincroniza o diretório `.git` em MEMFS com um `IBinaryStorageAdapter`
+ * (compatível com Desktop e Mobile), evitando regravações de objetos Git imutáveis
+ * e permitindo reciclagem rápida em memória RAM.
  */
 export class MemfsDiskSync {
   private readonly flushedObjects = new Set<string>();
   private readonly createdDiskDirs = new Set<string>();
+  private readonly encoder = new TextEncoder();
 
   constructor(
-    private readonly repoDir: string,
+    private readonly storage: IBinaryStorageAdapter,
     private readonly repoMount: string
   ) {}
 
   async hydrateFromDiskAsync(FS: WasmGitModule["FS"]): Promise<void> {
-    const diskGit = join(this.repoDir, ".git");
-    if (!existsSync(diskGit)) return;
+    if (!(await this.storage.exists(".git"))) return;
 
-    const copyRecursive = async (diskDir: string, vfsDir: string, inObjectsDir: boolean): Promise<void> => {
+    const copyRecursive = async (relDir: string, vfsDir: string, inObjectsDir: boolean): Promise<void> => {
       FS.mkdirTree(vfsDir);
-      const entries = await readdir(diskDir);
-      for (const entry of entries) {
-        const diskPath = join(diskDir, entry);
-        const vfsPath = `${vfsDir}/${entry}`;
-        const st = await stat(diskPath);
-        if (st.isDirectory()) {
-          await copyRecursive(diskPath, vfsPath, inObjectsDir || entry === "objects");
-        } else {
-          const data = await readFile(diskPath);
-          FS.writeFile(vfsPath, new Uint8Array(data));
-          if (inObjectsDir) {
-            this.flushedObjects.add(vfsPath);
-          }
+      this.createdDiskDirs.add(relDir);
+      const { files, folders } = await this.storage.list(relDir);
+
+      for (const relFile of files) {
+        const name = relFile.slice(relFile.lastIndexOf("/") + 1);
+        const vfsPath = `${vfsDir}/${name}`;
+        const data = await this.storage.readBinary(relFile);
+        FS.writeFile(vfsPath, data);
+        if (inObjectsDir) {
+          this.flushedObjects.add(vfsPath);
         }
+      }
+
+      for (const relSub of folders) {
+        const name = relSub.slice(relSub.lastIndexOf("/") + 1);
+        await copyRecursive(relSub, `${vfsDir}/${name}`, inObjectsDir || name === "objects");
       }
     };
 
-    await copyRecursive(diskGit, `${this.repoMount}/.git`, false);
+    await copyRecursive(".git", `${this.repoMount}/.git`, false);
   }
 
   snapshotVfsGitDir(FS: WasmGitModule["FS"]): Map<string, Uint8Array> {
@@ -82,31 +82,28 @@ export class MemfsDiskSync {
   }
 
   async flushRefToDiskAsync(branchName: string, commitSha: string): Promise<void> {
-    const diskRefPath = join(this.repoDir, ".git", "refs", "heads", ...branchName.split("/"));
-    await this.ensureDiskDirAsync(dirname(diskRefPath));
-    await writeFile(diskRefPath, `${commitSha.trim()}\n`);
+    const relPath = joinPosix(".git/refs/heads", branchName);
+    await this.storage.writeBinary(relPath, this.encoder.encode(`${commitSha.trim()}\n`));
   }
 
-  removeDiskRef(branchName: string): void {
-    const diskRefPath = join(this.repoDir, ".git", "refs", "heads", ...branchName.split("/"));
-    rmSync(diskRefPath, { force: true });
+  async removeDiskRefAsync(branchName: string): Promise<void> {
+    const relPath = joinPosix(".git/refs/heads", branchName);
+    await this.storage.remove(relPath);
   }
 
   async removeDiskObjectAsync(vfsObjPath: string): Promise<void> {
     this.flushedObjects.delete(vfsObjPath);
     const prefix = `${this.repoMount}/.git/objects/`;
     if (!vfsObjPath.startsWith(prefix)) return;
-    const rel = vfsObjPath.slice(prefix.length).split("/");
-    const diskPath = join(this.repoDir, ".git", "objects", ...rel);
-    await rm(diskPath, { force: true });
+    const rel = vfsObjPath.slice(prefix.length);
+    await this.storage.remove(joinPosix(".git/objects", rel));
   }
 
   async flushGitDirToDiskAsync(FS: WasmGitModule["FS"]): Promise<void> {
     const vfsGit = `${this.repoMount}/.git`;
-    const diskGit = join(this.repoDir, ".git");
 
-    const syncRecursive = async (vfsDir: string, diskDir: string, inObjectsDir: boolean): Promise<void> => {
-      await this.ensureDiskDirAsync(diskDir);
+    const syncRecursive = async (vfsDir: string, relDir: string, inObjectsDir: boolean): Promise<void> => {
+      await this.ensureStorageDirAsync(relDir);
       let entries: string[] = [];
       try {
         entries = FS.readdir(vfsDir);
@@ -117,15 +114,15 @@ export class MemfsDiskSync {
       for (const entry of entries) {
         if (entry === "." || entry === "..") continue;
         const vfsPath = `${vfsDir}/${entry}`;
-        const diskPath = join(diskDir, entry);
+        const relPath = joinPosix(relDir, entry);
         const st = FS.stat(vfsPath);
         if (FS.isDir(st.mode)) {
-          await syncRecursive(vfsPath, diskPath, inObjectsDir || entry === "objects");
+          await syncRecursive(vfsPath, relPath, inObjectsDir || entry === "objects");
         } else {
           // Objetos Git são imutáveis por hash SHA: evita syscalls e regravações
           if (inObjectsDir && this.flushedObjects.has(vfsPath)) continue;
           const data = FS.readFile(vfsPath);
-          await writeFile(diskPath, data);
+          await this.storage.writeBinary(relPath, data);
           if (inObjectsDir) {
             this.flushedObjects.add(vfsPath);
           }
@@ -133,12 +130,12 @@ export class MemfsDiskSync {
       }
     };
 
-    await syncRecursive(vfsGit, diskGit, false);
+    await syncRecursive(vfsGit, ".git", false);
   }
 
-  private async ensureDiskDirAsync(diskDir: string): Promise<void> {
-    if (this.createdDiskDirs.has(diskDir)) return;
-    await mkdir(diskDir, { recursive: true });
-    this.createdDiskDirs.add(diskDir);
+  private async ensureStorageDirAsync(relDir: string): Promise<void> {
+    if (this.createdDiskDirs.has(relDir)) return;
+    await this.storage.mkdir(relDir);
+    this.createdDiskDirs.add(relDir);
   }
 }

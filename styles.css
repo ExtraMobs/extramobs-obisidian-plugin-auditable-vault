@@ -352,3 +352,17 @@
   font-size: var(--font-ui-smaller);
   cursor: pointer;
 }
+
+@media (max-width: 720px) {
+  .modal.audit-history-modal-container {
+    min-width: 94vw;
+    max-width: 96vw;
+    max-height: 92vh;
+  }
+
+  .audit-modal-body {
+    grid-template-columns: 1fr;
+    grid-template-rows: minmax(180px, 38vh) minmax(200px, 1fr);
+    max-height: 76vh;
+  }
+}

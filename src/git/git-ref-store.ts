@@ -150,18 +150,13 @@ export class GitRefStore {
       // ref pode não existir
     }
 
-    if (this.runtime.isMemfsSync) {
-      this.pendingDiskDeletions.add(branchName);
-    }
+    this.pendingDiskDeletions.add(branchName);
   }
 
-  commitDiskDeletions(): void {
-    if (!this.runtime.isMemfsSync || this.pendingDiskDeletions.size === 0) {
-      this.pendingDiskDeletions.clear();
-      return;
-    }
+  async commitDiskDeletions(): Promise<void> {
+    if (this.pendingDiskDeletions.size === 0) return;
     for (const branchName of this.pendingDiskDeletions) {
-      this.diskSync.removeDiskRef(branchName);
+      await this.diskSync.removeDiskRefAsync(branchName);
     }
     this.pendingDiskDeletions.clear();
   }

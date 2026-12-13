@@ -1,9 +1,9 @@
 import type { EditorView } from "@codemirror/view";
-import { join } from "node:path";
-import { FileSystemAdapter, MarkdownView, Notice, Plugin, TFile } from "obsidian";
+import { MarkdownView, Notice, Plugin, TFile } from "obsidian";
 import { AuditController, type PersistedAuditState } from "./audit/audit-controller";
 import { createAuditEditorExtension, replaceEditorContent } from "./editor/cm6-audit-extension";
 import { formatCommitMessage } from "./git/commit-message";
+import { ObsidianVaultStorageAdapter } from "./git/storage-adapter";
 import type { IGitAuditEngine } from "./git/types";
 import { WasmGitEngine } from "./git/wasm-git-engine";
 import {
@@ -30,19 +30,11 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
   async onload(): Promise<void> {
     await this.loadPluginData();
 
-    const adapter = this.app.vault.adapter;
-    if (!(adapter instanceof FileSystemAdapter)) {
-      new Notice("Audit Plugin: apenas vaults locais (Desktop) são suportados nesta versão.");
-      return;
-    }
-
-    const basePath = adapter.getBasePath();
-    const pluginDir = join(basePath, this.app.vault.configDir, "plugins", this.manifest.id);
-    const repoDir = join(pluginDir, "audit-repo");
+    const repoDir = `${this.app.vault.configDir}/plugins/${this.manifest.id}/audit-repo`;
+    const storage = new ObsidianVaultStorageAdapter(this.app.vault.adapter, repoDir);
 
     const engine = new WasmGitEngine({
-      repoDir,
-      pluginDir,
+      storage,
       authorName: this.settings.authorName,
       authorEmail: this.settings.authorEmail,
     });

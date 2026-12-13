@@ -56,9 +56,7 @@ Este documento registra a análise técnica do plugin de auditoria para Obsidian
    - **Contexto**: hoje `AuditController` persiste cursors tanto em `refs/heads/edit_<branch>` quanto em `data.json` (`flushPersistedState()`), gerando escrita adicional no disco a cada commit/amend.
    - **Investigação**: avaliar eliminar `cursors` de `data.json`, mantendo `refs/heads/edit_<branch>` como fonte única de verdade (reduzindo I/O durante digitação rápida).
 
-5. **Suporte Mobile / engines alternativos**
-   - **Contexto**: `isDesktopOnly: true` porque `WasmGitRuntime` usa `node:fs`, `node:path` e `node:zlib`.
-   - **Investigação**: com `IGitAuditEngine` segregada, investigar um adapter alternativo para Mobile baseado em `app.vault.adapter` + `isomorphic-git` ou IndexedDB.
+5. **Suporte Mobile (Android e iOS)** — *Resolvido na versão atual*: `src/` foi desacoplado de `node:fs`/`node:path`/`node:zlib`/`FileSystemAdapter` usando `ObsidianVaultStorageAdapter` (`this.app.vault.adapter`) e `fflate`, com `isDesktopOnly: false` em `manifest.json` e layout responsivo em `styles.css`.
 
 6. **Observabilidade e diagnóstico**
    - **Contexto**: erros internos hoje vão para `console.error` sem nível configurável.

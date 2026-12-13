@@ -1,10 +1,106 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { after, before, describe, it } from "node:test";
 import esbuild from "esbuild";
+
+function createNodeFsStorage(repoDir) {
+  const resolveRel = (rel) => {
+    const clean = rel.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+    return clean ? join(repoDir, ...clean.split("/")) : repoDir;
+  };
+  return {
+    async exists(rel) {
+      return existsSync(resolveRel(rel));
+    },
+    async mkdir(rel) {
+      await mkdir(resolveRel(rel), { recursive: true });
+    },
+    async readBinary(rel) {
+      return new Uint8Array(await readFile(resolveRel(rel)));
+    },
+    async writeBinary(rel, data) {
+      const target = resolveRel(rel);
+      await mkdir(dirname(target), { recursive: true });
+      await writeFile(target, data);
+    },
+    async remove(rel) {
+      await rm(resolveRel(rel), { force: true });
+    },
+    async list(relDir) {
+      const cleanDir = relDir.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+      const full = resolveRel(cleanDir);
+      if (!existsSync(full)) return { files: [], folders: [] };
+      const entries = await readdir(full);
+      const files = [];
+      const folders = [];
+      for (const entry of entries) {
+        const st = await stat(join(full, entry));
+        const rel = cleanDir ? `${cleanDir}/${entry}` : entry;
+        if (st.isDirectory()) folders.push(rel);
+        else files.push(rel);
+      }
+      return { files, folders };
+    },
+  };
+}
+
+function createInMemoryStorage() {
+  const files = new Map();
+  const dirs = new Set([""]);
+  const norm = (p) => p.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  return {
+    async exists(rel) {
+      const c = norm(rel);
+      return files.has(c) || dirs.has(c);
+    },
+    async mkdir(rel) {
+      const c = norm(rel);
+      if (!c) return;
+      let cur = "";
+      for (const part of c.split("/").filter(Boolean)) {
+        cur = cur ? `${cur}/${part}` : part;
+        dirs.add(cur);
+      }
+    },
+    async readBinary(rel) {
+      const data = files.get(norm(rel));
+      if (!data) throw new Error(`Missing in-memory file: ${rel}`);
+      return new Uint8Array(data);
+    },
+    async writeBinary(rel, data) {
+      const c = norm(rel);
+      const idx = c.lastIndexOf("/");
+      if (idx > 0) await this.mkdir(c.slice(0, idx));
+      files.set(c, new Uint8Array(data));
+    },
+    async remove(rel) {
+      files.delete(norm(rel));
+    },
+    async list(relDir) {
+      const c = norm(relDir);
+      const prefix = c ? `${c}/` : "";
+      const outFiles = [];
+      const outFolders = new Set();
+      for (const f of files.keys()) {
+        if (f.startsWith(prefix)) {
+          const rest = f.slice(prefix.length);
+          if (!rest.includes("/")) outFiles.push(f);
+        }
+      }
+      for (const d of dirs) {
+        if (d && d.startsWith(prefix)) {
+          const rest = d.slice(prefix.length);
+          if (rest && !rest.includes("/")) outFolders.add(d);
+        }
+      }
+      return { files: outFiles, folders: Array.from(outFolders) };
+    },
+  };
+}
 
 const require = createRequire(import.meta.url);
 const projectRoot = resolve(".");
@@ -141,15 +237,14 @@ describe("branch-naming", () => {
   });
 });
 
-for (const forceMemfs of [false, true]) {
-  describe(`WasmGitEngine (${forceMemfs ? "MEMFS<->disk" : "NODEFS"})`, () => {
+for (const mode of ["nodefs-adapter", "mobile-in-memory"]) {
+  describe(`WasmGitEngine (${mode})`, () => {
     it("isolates orphan branches, supports bifurcation, rename, delete, and persistence", async () => {
-      const repoDir = mkdtempSync(join(tmpdir(), "audit-repo-"));
+      const repoDir = mode === "nodefs-adapter" ? mkdtempSync(join(tmpdir(), "audit-repo-")) : null;
+      const sharedStorage = mode === "nodefs-adapter" ? createNodeFsStorage(repoDir) : createInMemoryStorage();
       try {
         const engine = new WasmGitEngine({
-          repoDir,
-          pluginDir: join(projectRoot, "node_modules", "wasm-git"),
-          forceMemfs,
+          storage: sharedStorage,
         });
         await engine.init();
 
@@ -214,9 +309,7 @@ for (const forceMemfs of [false, true]) {
         // 5. Persistência após dispose + re-init
         await engine.dispose();
         const engine2 = new WasmGitEngine({
-          repoDir,
-          pluginDir: join(projectRoot, "node_modules", "wasm-git"),
-          forceMemfs,
+          storage: sharedStorage,
         });
         await engine2.init();
         const branchesAfterReload = await engine2.listBranches("Pasta/NotaA.md");
@@ -226,17 +319,16 @@ for (const forceMemfs of [false, true]) {
         assert.equal(await engine2.readFileAtCommit("NotaB.md", recreatedB.commitSha), "nova nota B");
         await engine2.dispose();
       } finally {
-        rmSync(repoDir, { recursive: true, force: true });
+        if (repoDir) rmSync(repoDir, { recursive: true, force: true });
       }
     });
 
     it("handles 100 consecutive amends without WASM memory out-of-bounds", async () => {
-      const repoDir = mkdtempSync(join(tmpdir(), "audit-stress-"));
+      const repoDir = mode === "nodefs-adapter" ? mkdtempSync(join(tmpdir(), "audit-stress-")) : null;
+      const storage = mode === "nodefs-adapter" ? createNodeFsStorage(repoDir) : createInMemoryStorage();
       try {
         const engine = new WasmGitEngine({
-          repoDir,
-          pluginDir: join(projectRoot, "node_modules", "wasm-git"),
-          forceMemfs,
+          storage,
         });
         await engine.init();
 
@@ -253,7 +345,7 @@ for (const forceMemfs of [false, true]) {
         assert.equal(await engine.readFileAtCommit("Stress.md", lastSha), "conteudo 100");
         await engine.dispose();
       } finally {
-        rmSync(repoDir, { recursive: true, force: true });
+        if (repoDir) rmSync(repoDir, { recursive: true, force: true });
       }
     });
   });
@@ -264,8 +356,7 @@ describe("AuditController", () => {
     const repoDir = mkdtempSync(join(tmpdir(), "audit-ctrl-"));
     try {
       const engine = new WasmGitEngine({
-        repoDir,
-        pluginDir: join(projectRoot, "node_modules", "wasm-git"),
+        storage: createNodeFsStorage(repoDir),
       });
       await engine.init();
 
@@ -333,8 +424,7 @@ describe("AuditController", () => {
     const repoDir = mkdtempSync(join(tmpdir(), "audit-live-"));
     try {
       const engine = new WasmGitEngine({
-        repoDir,
-        pluginDir: join(projectRoot, "node_modules", "wasm-git"),
+        storage: createNodeFsStorage(repoDir),
       });
       await engine.init();
 
@@ -427,8 +517,7 @@ describe("AuditController", () => {
     const repoDir = mkdtempSync(join(tmpdir(), "audit-native-undo-"));
     try {
       const engine = new WasmGitEngine({
-        repoDir,
-        pluginDir: join(projectRoot, "node_modules", "wasm-git"),
+        storage: createNodeFsStorage(repoDir),
       });
       await engine.init();
 
@@ -479,8 +568,7 @@ describe("AuditController", () => {
     const repoDir = mkdtempSync(join(tmpdir(), "audit-race-"));
     try {
       const engine = new WasmGitEngine({
-        repoDir,
-        pluginDir: join(projectRoot, "node_modules", "wasm-git"),
+        storage: createNodeFsStorage(repoDir),
       });
       await engine.init();
 
@@ -697,11 +785,9 @@ describe("WasmGitEngine modular ref store & updateAuthor", () => {
     const repoDir = mkdtempSync(join(tmpdir(), "audit-author-"));
     try {
       const engine = new WasmGitEngine({
-        repoDir,
-        pluginDir: join(projectRoot, "node_modules", "wasm-git"),
+        storage: createNodeFsStorage(repoDir),
         authorName: "Autor Inicial",
         authorEmail: "inicial@obsidian.local",
-        forceMemfs: true,
       });
       await engine.init();
 
@@ -756,9 +842,7 @@ describe("WasmGitEngine modular ref store & updateAuthor", () => {
 
     try {
       const engine = new WasmGitEngine({
-        repoDir,
-        pluginDir: join(projectRoot, "node_modules", "wasm-git"),
-        forceMemfs: true,
+        storage: createNodeFsStorage(repoDir),
       });
       await engine.init();
 
@@ -794,8 +878,7 @@ describe("Double native undo after parent fallback & sanitizeSettings & CM6 exte
     const repoDir = mkdtempSync(join(tmpdir(), "audit-double-undo-"));
     try {
       const engine = new WasmGitEngine({
-        repoDir,
-        pluginDir: join(projectRoot, "node_modules", "wasm-git"),
+        storage: createNodeFsStorage(repoDir),
       });
       await engine.init();
 
@@ -1023,8 +1106,7 @@ describe("commit-message & presenter & message sealing", () => {
     const repoDir = mkdtempSync(join(tmpdir(), "audit-seal-msg-"));
     try {
       const engine = new WasmGitEngine({
-        repoDir,
-        pluginDir: join(projectRoot, "node_modules", "wasm-git"),
+        storage: createNodeFsStorage(repoDir),
       });
       await engine.init();
 

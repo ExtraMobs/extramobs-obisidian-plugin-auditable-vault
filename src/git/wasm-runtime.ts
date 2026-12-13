@@ -1,16 +1,13 @@
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
 import initGit, { type WasmGitModule } from "wasm-git/lg2.js";
 import embeddedWasmBinary from "wasm-git/lg2.wasm";
 import type { MemfsDiskSync } from "./memfs-disk-sync";
+import type { IBinaryStorageAdapter } from "./storage-adapter";
 
 export interface WasmRuntimeOptions {
-  repoDir: string;
-  pluginDir?: string;
+  storage: IBinaryStorageAdapter;
   repoMount: string;
   authorName: string;
   authorEmail: string;
-  forceMemfs: boolean;
 }
 
 const MAX_CALLS_BEFORE_RECYCLE = 60;
@@ -21,15 +18,14 @@ function sanitizeGitConfigValue(value: string, fallback: string): string {
 }
 
 /**
- * Gerencia o ciclo de vida da instância WebAssembly do `wasm-git`,
- * incluindo boot com `instantiateWasm`, detecção NODEFS/MEMFS,
- * configuração de autor e reciclagem periódica em RAM para evitar vazamento de stack.
+ * Gerencia o ciclo de vida da instância WebAssembly do `wasm-git` em MEMFS
+ * (100% compatível com Desktop e Mobile), com reciclagem periódica em RAM
+ * para evitar vazamento de stack.
  */
 export class WasmGitRuntime {
   private lg: WasmGitModule | null = null;
   private wasmBytes: Uint8Array | null = null;
   private callMainCount = 0;
-  private memfsSyncMode = false;
   private authorName: string;
   private authorEmail: string;
 
@@ -41,23 +37,12 @@ export class WasmGitRuntime {
     this.authorEmail = sanitizeGitConfigValue(options.authorEmail, "audit@obsidian.local");
   }
 
-  get isMemfsSync(): boolean {
-    return this.memfsSyncMode;
-  }
-
   async init(): Promise<void> {
-    mkdirSync(this.options.repoDir, { recursive: true });
-    if (embeddedWasmBinary && embeddedWasmBinary.byteLength > 0) {
-      this.wasmBytes = embeddedWasmBinary;
-    } else if (this.options.pluginDir) {
-      const wasmPath = join(this.options.pluginDir, "lg2.wasm");
-      if (!existsSync(wasmPath)) {
-        throw new Error(`Arquivo lg2.wasm não encontrado em: ${wasmPath}`);
-      }
-      this.wasmBytes = readFileSync(wasmPath);
-    } else {
-      throw new Error("Binário lg2.wasm indisponível.");
+    await this.options.storage.mkdir("");
+    if (!embeddedWasmBinary || embeddedWasmBinary.byteLength === 0) {
+      throw new Error("Binário lg2.wasm embutido indisponível.");
     }
+    this.wasmBytes = embeddedWasmBinary;
     await this.bootInstance(false);
   }
 
@@ -67,9 +52,7 @@ export class WasmGitRuntime {
     }
 
     const memorySnapshot =
-      reuseMemorySnapshot && this.memfsSyncMode && this.lg
-        ? this.diskSync.snapshotVfsGitDir(this.lg.FS)
-        : null;
+      reuseMemorySnapshot && this.lg ? this.diskSync.snapshotVfsGitDir(this.lg.FS) : null;
 
     const wasmBytes = this.wasmBytes;
 
@@ -89,26 +72,13 @@ export class WasmGitRuntime {
     this.writeGitConfig(FS);
     this.ensureVfsDir(FS, this.options.repoMount);
 
-    if (!this.options.forceMemfs) {
-      try {
-        FS.mount(FS.filesystems.NODEFS, { root: this.options.repoDir }, this.options.repoMount);
-        this.memfsSyncMode = false;
-      } catch {
-        this.memfsSyncMode = true;
-      }
-    } else {
-      this.memfsSyncMode = true;
-    }
-
     FS.chdir(this.options.repoMount);
     this.callMainCount = 0;
 
-    if (this.memfsSyncMode) {
-      if (memorySnapshot) {
-        this.diskSync.restoreSnapshotToVfs(FS, memorySnapshot);
-      } else if (existsSync(join(this.options.repoDir, ".git"))) {
-        await this.diskSync.hydrateFromDiskAsync(FS);
-      }
+    if (memorySnapshot) {
+      this.diskSync.restoreSnapshotToVfs(FS, memorySnapshot);
+    } else if (await this.options.storage.exists(".git")) {
+      await this.diskSync.hydrateFromDiskAsync(FS);
     }
   }
 
@@ -139,7 +109,7 @@ export class WasmGitRuntime {
     onBeforeRetry?: () => void
   ): Promise<T> {
     if (this.callMainCount >= MAX_CALLS_BEFORE_RECYCLE) {
-      if (this.memfsSyncMode && this.lg) {
+      if (this.lg) {
         await this.diskSync.flushGitDirToDiskAsync(this.lg.FS);
       }
       await this.bootInstance(true);
@@ -158,7 +128,7 @@ export class WasmGitRuntime {
   }
 
   async flushToDiskIfNeeded(): Promise<void> {
-    if (this.memfsSyncMode && this.lg) {
+    if (this.lg) {
       await this.diskSync.flushGitDirToDiskAsync(this.lg.FS);
     }
   }

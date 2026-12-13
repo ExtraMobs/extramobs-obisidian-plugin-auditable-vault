@@ -5,7 +5,7 @@ Plugin de arquivamento e auditoria robusto para o Obsidian com versionamento int
 
 ### Arquitetura acordada
 - **Motor Git**: `wasm-git` (`libgit2` em WebAssembly, sem depender do executável `git` do sistema).
-- **Plataforma**: Desktop-first (`isDesktopOnly: true`), com a camada de armazenamento/Git isolada atrás de uma interface abstrata (`IGitAuditEngine`) para viabilizar suporte a Mobile no futuro.
+- **Plataforma**: Multiplataforma — Desktop e Mobile (`isDesktopOnly: false`), usando `this.app.vault.adapter` (`ObsidianVaultStorageAdapter`), `fflate` e `wasm-git` embutido em `MEMFS` sem dependências de Node.js em `src/`.
 - **Repositório único oculto**: `.obsidian/plugins/<id>/audit-repo/` (não interfere em um eventual `.git` do vault).
 - **Isolamento por arquivo (branch órfã)**: cada nota `.md` possui sua própria árvore de histórico como branch órfã, contendo o caminho relativo real do arquivo dentro do commit.
 - **Nomenclatura de branches**: `<caminho-relativo-sanitizado>/<numero-sequencial-de-bifurcacao>` (ex.: `Pasta/Nota.md/1`, `Pasta/Nota.md/2`, ...).
@@ -21,7 +21,7 @@ Plugin de arquivamento e auditoria robusto para o Obsidian com versionamento int
 ## Estrutura do projeto
 - `src/main.ts`: ponto de entrada do plugin (ciclo de vida `onload`/`onunload`, hooks do workspace, comandos).
 - `src/core/`: primitivas reutilizáveis (`async-queue.ts`).
-- `src/git/`: camada de abstração Git segregada por responsabilidade (`types.ts`, `branch-naming.ts`, `commit-message.ts`, `memfs-disk-sync.ts`, `wasm-runtime.ts`, `git-object-reader.ts`, `git-ref-store.ts`, `wasm-git-engine.ts`).
+- `src/git/`: camada de abstração Git segregada por responsabilidade (`types.ts`, `storage-adapter.ts`, `branch-naming.ts`, `commit-message.ts`, `memfs-disk-sync.ts`, `wasm-runtime.ts`, `git-object-reader.ts`, `git-ref-store.ts`, `wasm-git-engine.ts`).
 - `src/audit/`: orquestração do versionamento reativo (`draft-queue.ts`, `audit-controller.ts`).
 - `src/editor/`: extensão reativa do CodeMirror 6 (`cm6-audit-extension.ts`).
 - `src/ui/`: modal de histórico e renderizadores dedicados (`audit-modal.ts`, `linear-timeline.ts`, `commit-graph.ts`, `commit-presenter.ts`, `graph-svg-renderer.ts`, `diff-preview-renderer.ts`, `text-diff.ts`).
@@ -44,7 +44,7 @@ Plugin de arquivamento e auditoria robusto para o Obsidian com versionamento int
 ## Requisitos de publicação (`obsidian-releases`)
 - **Dependências autocontidas e cadeia auditável**: o instalador oficial do Obsidian e o BRAT baixam apenas `main.js`, `manifest.json` e `styles.css` da Release. Ativos binários como `lg2.wasm` devem ser embutidos no bundle em tempo de build a partir de dependências auditáveis em `package.json`/`package-lock.json` (ou submódulo Git quando aplicável), nunca baixados em runtime.
 - **Políticas de segurança e transparência**: código aberto sem ofuscação, sem telemetria client-side, sem anúncios e sem auto-update externo; chamadas de rede (se vierem a existir) devem ser declaradas no `README.md`.
-- **Metadados (`manifest.json`)**: `id` em `kebab-case`, `name` e `description` sem `"Obsidian"` ou `"Plugin"`, `description` com menos de 250 caracteres começando com verbo e terminando com ponto, `isDesktopOnly: true` enquanto usar APIs Node (`fs`, `path`, `zlib`).
+- **Metadados (`manifest.json`)**: `id` em `kebab-case`, `name` e `description` sem `"Obsidian"` ou `"Plugin"`, `description` com menos de 250 caracteres começando com verbo e terminando com ponto, `isDesktopOnly: false` (compatível com Desktop e Mobile).
 - **Higiene de código**: usar `this.app` (nunca `window.app`), helpers DOM seguros (`createEl`/`createDiv`/`setText`, nunca `innerHTML`), evitar `console.log` em produção e manter Sentence case na UI.
 - **Releases e Changelog**: tags no GitHub **sem** prefixo `v` (ex.: `0.0.1`), anexando `main.js`, `manifest.json` e `styles.css`; manter `versions.json` sincronizado; as notas da GitHub Release alimentam o changelog exibido no Obsidian.
 - **Arquivos obrigatórios na raiz**: `README.md`, `LICENSE` (MIT), `manifest.json` e `versions.json`.
