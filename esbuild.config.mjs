@@ -40,6 +40,7 @@ const context = await esbuild.context({
     ...builtinModules.map((m) => `node:${m}`),
   ],
   format: "cjs",
+  platform: "browser",
   target: "es2022",
   define: {
     "import.meta.url": "import_meta_url",
@@ -47,9 +48,6 @@ const context = await esbuild.context({
   logLevel: "info",
   sourcemap: prod ? false : "inline",
   treeShaking: true,
-  loader: {
-    ".wasm": "binary",
-  },
   outfile: "main.js",
   minify: prod,
   plugins: [

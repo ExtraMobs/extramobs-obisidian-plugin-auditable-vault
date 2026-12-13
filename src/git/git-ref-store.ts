@@ -3,9 +3,8 @@ import {
   formatEditBranchName,
   sanitizePathForRef,
 } from "./branch-naming";
-import type { MemfsDiskSync } from "./memfs-disk-sync";
+import { joinPosix, type IBinaryStorageAdapter } from "./storage-adapter";
 import type { AuditBranch } from "./types";
-import type { WasmGitRuntime } from "./wasm-runtime";
 
 export interface EditBranchEntry {
   editBranch: string;
@@ -14,37 +13,43 @@ export interface EditBranchEntry {
   tipSha: string;
 }
 
+const UTF8_ENCODER = new TextEncoder();
+const UTF8_DECODER = new TextDecoder("utf-8");
+
 /**
  * Gerencia refs Git (`HEAD`, `refs/heads/<path>/<seq>` e `refs/heads/edit_<path>/<seq>`)
- * com leitura direta O(branches da nota) e exclusão atômica em disco após o commit.
+ * diretamente em disco via `IBinaryStorageAdapter` (Desktop e Mobile).
  */
 export class GitRefStore {
-  private readonly pendingDiskDeletions = new Set<string>();
+  constructor(private readonly storage: IBinaryStorageAdapter) {}
 
-  constructor(
-    private readonly runtime: WasmGitRuntime,
-    private readonly diskSync: MemfsDiskSync,
-    private readonly repoMount: string
-  ) {}
+  async tryResolveBranchTip(branchName: string): Promise<string | null> {
+    const refPath = joinPosix(".git/refs/heads", branchName);
+    if (!(await this.storage.exists(refPath))) return null;
 
-  resolveBranchTip(branchName: string): string {
-    const FS = this.runtime.requireModule().FS;
-    const refPath = `${this.repoMount}/.git/refs/heads/${branchName}`;
     try {
-      const sha = FS.readFile(refPath, { encoding: "utf8" }).trim();
-      if (/^[0-9a-f]{40}$/i.test(sha)) return sha;
+      const bytes = await this.storage.readBinary(refPath);
+      const sha = UTF8_DECODER.decode(bytes).trim().toLowerCase();
+      return /^[0-9a-f]{40}$/.test(sha) ? sha : null;
     } catch {
-      // fallback to rev-parse
+      return null;
     }
-    return this.runtime.exec(["rev-parse", `refs/heads/${branchName}`]).trim();
   }
 
-  listBranches(vaultPath: string): AuditBranch[] {
+  async resolveBranchTip(branchName: string): Promise<string> {
+    const sha = await this.tryResolveBranchTip(branchName);
+    if (!sha) {
+      throw new Error(`Branch não encontrada ou inválida: ${branchName}`);
+    }
+    return sha;
+  }
+
+  async listBranches(vaultPath: string): Promise<AuditBranch[]> {
     const pathKey = sanitizePathForRef(vaultPath);
-    const branchesDir = `${this.repoMount}/.git/refs/heads/${pathKey}`;
+    const branchesDir = joinPosix(".git/refs/heads", pathKey);
     const branches: AuditBranch[] = [];
 
-    for (const { seq, sha } of this.readSequenceRefsInDir(branchesDir)) {
+    for (const { seq, sha } of await this.readSequenceRefsInDir(branchesDir)) {
       branches.push({
         name: formatBranchName(vaultPath, seq),
         pathKey,
@@ -56,12 +61,12 @@ export class GitRefStore {
     return branches.sort((a, b) => a.sequence - b.sequence);
   }
 
-  findEditBranches(vaultPath: string): EditBranchEntry[] {
+  async findEditBranches(vaultPath: string): Promise<EditBranchEntry[]> {
     const pathKey = sanitizePathForRef(vaultPath);
-    const editDir = `${this.repoMount}/.git/refs/heads/${formatEditBranchName(pathKey)}`;
+    const editDir = joinPosix(".git/refs/heads", formatEditBranchName(pathKey));
     const result: EditBranchEntry[] = [];
 
-    for (const { seq, sha } of this.readSequenceRefsInDir(editDir)) {
+    for (const { seq, sha } of await this.readSequenceRefsInDir(editDir)) {
       const targetBranch = `${pathKey}/${seq}`;
       result.push({
         editBranch: formatEditBranchName(targetBranch),
@@ -75,131 +80,107 @@ export class GitRefStore {
   }
 
   /**
-   * Varre todas as refs em `.git/refs/heads/` para coleta de lixo segura
-   * (preservando branches ativas, `edit_*` e `deleted-*`).
+   * Lista todas as refs em `.git/refs/heads/` como mapa ordenado `refs/heads/... -> sha`.
    */
-  readAllHeadRefShas(): string[] {
-    const FS = this.runtime.requireModule().FS;
-    const headsDir = `${this.repoMount}/.git/refs/heads`;
-    const shas = new Set<string>();
+  async listAllHeadRefs(): Promise<Record<string, string>> {
+    const collected: Array<[string, string]> = [];
 
-    const walk = (vfsDir: string) => {
-      let entries: string[] = [];
-      try {
-        entries = FS.readdir(vfsDir);
-      } catch {
-        return;
-      }
-      for (const entry of entries) {
-        if (entry === "." || entry === "..") continue;
-        const vfsPath = `${vfsDir}/${entry}`;
+    const walk = async (relDir: string): Promise<void> => {
+      const listed = await this.storage.list(relDir);
+      for (const fileRel of listed.files) {
         try {
-          const st = FS.stat(vfsPath);
-          if (FS.isDir(st.mode)) {
-            walk(vfsPath);
-          } else {
-            const sha = FS.readFile(vfsPath, { encoding: "utf8" }).trim();
-            if (/^[0-9a-f]{40}$/i.test(sha)) {
-              shas.add(sha);
-            }
+          const bytes = await this.storage.readBinary(fileRel);
+          const sha = UTF8_DECODER.decode(bytes).trim().toLowerCase();
+          if (/^[0-9a-f]{40}$/.test(sha)) {
+            const refName = fileRel.replace(/^\.git\//, "");
+            collected.push([refName, sha]);
           }
         } catch {
           // ignore unreadable ref
         }
       }
+      for (const folderRel of listed.folders) {
+        await walk(folderRel);
+      }
     };
 
-    walk(headsDir);
-    return Array.from(shas);
+    await walk(".git/refs/heads");
+    collected.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    return Object.fromEntries(collected);
   }
 
-  clearIndex(): void {
-    const FS = this.runtime.requireModule().FS;
+  /**
+   * Retorna os SHAs únicos de todas as refs em `.git/refs/heads/` para coleta de lixo segura.
+   */
+  async readAllHeadRefShas(): Promise<string[]> {
+    const refs = await this.listAllHeadRefs();
+    return Array.from(new Set(Object.values(refs)));
+  }
+
+  async readHeadTarget(): Promise<string> {
+    if (!(await this.storage.exists(".git/HEAD"))) {
+      return "refs/heads/main";
+    }
     try {
-      FS.unlink(`${this.repoMount}/.git/index`);
+      const text = UTF8_DECODER.decode(await this.storage.readBinary(".git/HEAD")).trim();
+      return text.startsWith("ref: ") ? text.slice(5).trim() : text;
     } catch {
-      // index may not exist yet
+      return "refs/heads/main";
     }
   }
 
-  setOrphanHead(branchName: string): void {
-    this.clearIndex();
-    this.pointHeadToBranch(branchName);
+  async setOrphanHead(branchName: string): Promise<void> {
+    await this.pointHeadToBranch(branchName);
   }
 
-  pointHeadToBranch(branchName: string): void {
-    const FS = this.runtime.requireModule().FS;
-    FS.writeFile(`${this.repoMount}/.git/HEAD`, `ref: refs/heads/${branchName}\n`);
+  async pointHeadToBranch(branchName: string): Promise<void> {
+    await this.storage.writeBinary(
+      ".git/HEAD",
+      UTF8_ENCODER.encode(`ref: refs/heads/${branchName}\n`)
+    );
   }
 
-  createBranchAt(branchName: string, commitSha: string): void {
-    this.pendingDiskDeletions.delete(branchName);
-    const FS = this.runtime.requireModule().FS;
-    const refPath = `${this.repoMount}/.git/refs/heads/${branchName}`;
-    const dir = refPath.slice(0, refPath.lastIndexOf("/"));
-    FS.mkdirTree(dir);
-    FS.writeFile(refPath, `${commitSha.trim()}\n`);
+  async createBranchAt(branchName: string, commitSha: string): Promise<void> {
+    const refPath = joinPosix(".git/refs/heads", branchName);
+    await this.storage.writeBinary(refPath, UTF8_ENCODER.encode(`${commitSha.trim().toLowerCase()}\n`));
   }
 
-  deleteBranchRef(branchName: string): void {
-    const FS = this.runtime.requireModule().FS;
-    const vfsRefPath = `${this.repoMount}/.git/refs/heads/${branchName}`;
-    try {
-      FS.unlink(vfsRefPath);
-    } catch {
-      // ref pode não existir
-    }
-
-    this.pendingDiskDeletions.add(branchName);
+  async deleteBranchRef(branchName: string): Promise<void> {
+    const refPath = joinPosix(".git/refs/heads", branchName);
+    await this.storage.remove(refPath);
   }
 
-  async commitDiskDeletions(): Promise<void> {
-    if (this.pendingDiskDeletions.size === 0) return;
-    for (const branchName of this.pendingDiskDeletions) {
-      await this.diskSync.removeDiskRefAsync(branchName);
-    }
-    this.pendingDiskDeletions.clear();
-  }
-
-  discardPendingDiskDeletions(): void {
-    this.pendingDiskDeletions.clear();
-  }
-
-  setEditPointer(vaultPath: string, branchName: string, commitSha: string): void {
+  async setEditPointer(vaultPath: string, branchName: string, commitSha: string): Promise<void> {
     const targetEditBranch = formatEditBranchName(branchName);
-    for (const existing of this.findEditBranches(vaultPath)) {
+    for (const existing of await this.findEditBranches(vaultPath)) {
       if (existing.editBranch !== targetEditBranch) {
-        this.deleteBranchRef(existing.editBranch);
+        await this.deleteBranchRef(existing.editBranch);
       }
     }
-    this.createBranchAt(targetEditBranch, commitSha);
+    await this.createBranchAt(targetEditBranch, commitSha);
   }
 
-  clearEditPointer(vaultPath: string): void {
-    for (const existing of this.findEditBranches(vaultPath)) {
-      this.deleteBranchRef(existing.editBranch);
+  async clearEditPointer(vaultPath: string): Promise<void> {
+    for (const existing of await this.findEditBranches(vaultPath)) {
+      await this.deleteBranchRef(existing.editBranch);
     }
   }
 
-  private readSequenceRefsInDir(vfsDir: string): Array<{ seq: number; sha: string }> {
-    const FS = this.runtime.requireModule().FS;
-    let entries: string[] = [];
-    try {
-      entries = FS.readdir(vfsDir);
-    } catch {
-      return [];
-    }
-
+  private async readSequenceRefsInDir(
+    relDir: string
+  ): Promise<Array<{ seq: number; sha: string }>> {
+    const listed = await this.storage.list(relDir);
     const refs: Array<{ seq: number; sha: string }> = [];
-    for (const entry of entries) {
-      if (!/^\d+$/.test(entry)) continue;
-      const vfsPath = `${vfsDir}/${entry}`;
+
+    for (const relFile of listed.files) {
+      const name = relFile.split("/").pop() ?? "";
+      if (!/^\d+$/.test(name)) continue;
+
       try {
-        const st = FS.stat(vfsPath);
-        if (FS.isDir(st.mode)) continue;
-        const sha = FS.readFile(vfsPath, { encoding: "utf8" }).trim();
-        if (/^[0-9a-f]{40}$/i.test(sha)) {
-          refs.push({ seq: Number.parseInt(entry, 10), sha });
+        const bytes = await this.storage.readBinary(relFile);
+        const sha = UTF8_DECODER.decode(bytes).trim().toLowerCase();
+        if (/^[0-9a-f]{40}$/.test(sha)) {
+          refs.push({ seq: Number.parseInt(name, 10), sha });
         }
       } catch {
         // ignore unreadable ref

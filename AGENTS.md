@@ -4,14 +4,15 @@
 Plugin de arquivamento e auditoria robusto para o Obsidian com versionamento inteligente baseado em Git.
 
 ### Arquitetura acordada
-- **Motor Git**: `wasm-git` (`libgit2` em WebAssembly, sem depender do executável `git` do sistema).
-- **Plataforma**: Multiplataforma — Desktop e Mobile (`isDesktopOnly: false`), usando `this.app.vault.adapter` (`ObsidianVaultStorageAdapter`), `fflate` e `wasm-git` embutido em `MEMFS` sem dependências de Node.js em `src/`.
+- **Motor Git**: `DiskGitEngine` em TypeScript puro (100% em disco, sem `wasm-git` e sem espelho em RAM/`MEMFS`), gravando `.git/objects/` e `.git/refs/heads/` diretamente via `IBinaryStorageAdapter` + `fflate` + Web Crypto (`SHA-1`).
+- **Plataforma**: Multiplataforma — Desktop e Mobile (`isDesktopOnly: false`), usando `this.app.vault.adapter` (`ObsidianVaultStorageAdapter`), `fflate`, `multiformats` e `@ipld/dag-cbor` sem dependências de Node.js em `src/`.
+- **Camada IPLD com Armazenamento Único (`src/ipld/`)**: compartilha exatamente os mesmos objetos em `.git/objects/` usando o codec oficial `git-raw` (`0x78`) + bloco raiz determinístico `RepoRoot` (`dag-cbor`, `0x71`) em `.git/ipld/ROOT_CID`, com `GitIpldBlockstore` (interface Helia), exportação/importação **CAR v1** (full e delta), merge seguro de refs divergentes e Git Remote Helper (`tools/git-remote-extramobs-ipld.mjs`).
 - **Repositório único oculto**: `.obsidian/plugins/<id>/audit-repo/` (não interfere em um eventual `.git` do vault).
 - **Isolamento por arquivo (branch órfã)**: cada nota `.md` possui sua própria árvore de histórico como branch órfã, contendo o caminho relativo real do arquivo dentro do commit.
 - **Nomenclatura de branches**: `<caminho-relativo-sanitizado>/<numero-sequencial-de-bifurcacao>` (ex.: `Pasta/Nota.md/1`, `Pasta/Nota.md/2`, ...).
 - **Ponteiro de edição como branch**: cada arquivo rastreado mantém uma branch `edit_<nome_da_branch>` (ex.: `edit_Pasta/Nota.md/1`) apontando para o commit ativo atual em commit, amend, `Ctrl+Z`, `Ctrl+Y`, checkout e bifurcação, permitindo recuperar o ponteiro diretamente do Git.
 - **Gatilho de versionamento**: 100% reativo — fila sequencial com *coalescing* e `--amend` em tempo real a cada edição enquanto o grupo de undo do editor CodeMirror 6 estiver aberto; ao fechar o grupo (`undoDepth` aumenta, troca de nota, `blur`, `onunload` ou `Ctrl+Z`), o commit é selado sem uso de timers.
-- **Sync incremental em disco**: no modo fallback `MEMFS <-> disco`, objetos Git imutáveis já gravados não são reescritos a cada `amend`.
+- **Gravação direta em disco**: objetos Git imutáveis já gravados não são reescritos e não ficam espelhados em RAM.
 - **`Ctrl+Z` / `Ctrl+Y` e bifurcação**: o plugin **não substitui** os atalhos nativos do editor (preservando cursor e seleção originais do CodeMirror 6); ele observa reativamente as transações `undo`/`redo` nativas para sincronizar o ponteiro `activeCommitSha` e `edit_<nome_da_branch>`. As branches de ponta anteriores permanecem intactas (protegidas contra reflog/GC) e qualquer nova edição a partir de um commit anterior cria automaticamente uma nova branch de ponta `<caminho>/<N+1>`. O modal de histórico é acessível via atalho mapeável (`Ctrl+Shift+H`) ou menu de contexto na aba do arquivo (`file-menu`), oferecendo Checkout para qualquer ponto.
 - **Renomeação, movimentação e exclusão (auditoria imutável)**:
   - Renomear/mover: as branches antigas permanecem congeladas; cria-se uma nova branch no novo caminho tendo o último commit do caminho antigo como pai.
@@ -21,7 +22,9 @@ Plugin de arquivamento e auditoria robusto para o Obsidian com versionamento int
 ## Estrutura do projeto
 - `src/main.ts`: ponto de entrada do plugin (ciclo de vida `onload`/`onunload`, hooks do workspace, comandos).
 - `src/core/`: primitivas reutilizáveis (`async-queue.ts`).
-- `src/git/`: camada de abstração Git segregada por responsabilidade (`types.ts`, `storage-adapter.ts`, `branch-naming.ts`, `commit-message.ts`, `memfs-disk-sync.ts`, `wasm-runtime.ts`, `git-object-reader.ts`, `git-ref-store.ts`, `wasm-git-engine.ts`).
+- `src/git/`: motor Git 100% em disco (`types.ts`, `storage-adapter.ts`, `branch-naming.ts`, `commit-message.ts`, `git-object-store.ts`, `git-ref-store.ts`, `disk-git-engine.ts`).
+- `src/ipld/`: camada IPLD com armazenamento único (`git-cid.ts`, `git-ipld-blockstore.ts`, `repo-root.ts`, `car-codec.ts`, `ipld-repo-bridge.ts`).
+- `tools/`: utilitários CLI externos (`git-remote-extramobs-ipld.mjs` para protocolo `extramobs-ipld://`).
 - `src/audit/`: orquestração do versionamento reativo (`draft-queue.ts`, `audit-controller.ts`).
 - `src/editor/`: extensão reativa do CodeMirror 6 (`cm6-audit-extension.ts`).
 - `src/ui/`: modal de histórico e renderizadores dedicados (`audit-modal.ts`, `linear-timeline.ts`, `commit-graph.ts`, `commit-presenter.ts`, `graph-svg-renderer.ts`, `diff-preview-renderer.ts`, `text-diff.ts`).
@@ -29,7 +32,7 @@ Plugin de arquivamento e auditoria robusto para o Obsidian com versionamento int
 - `ARCHITECTURE_AUDIT.md`: análise de pendências, correções e investigações futuras.
 - `styles.css`: estilos customizados do plugin.
 - `manifest.json`: metadados do plugin (`id`, `name`, `version`, `minAppVersion`, `isDesktopOnly`).
-- `esbuild.config.mjs`: configuração de build (`main.js` autocontido com `lg2.wasm` embutido) e sincronização automática com o `test-vault/`.
+- `esbuild.config.mjs`: configuração de build (`main.js` autocontido em `platform: "browser"`) e sincronização automática com o `test-vault/`.
 - `test-vault/`: vault local de testes para validar o plugin no Obsidian.
 - `progress.md`: registro cronológico de cada passo concluído com timestamp progressivo.
 

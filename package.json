@@ -1,6 +1,6 @@
 {
   "name": "extramobs-auditable-vault",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "description": "Track note history in a hidden Git repository with reactive versioning, branching, and inline diffs.",
   "main": "main.js",
   "scripts": {
@@ -25,7 +25,8 @@
     "typescript": "^7.0.2"
   },
   "dependencies": {
+    "@ipld/dag-cbor": "^11.0.0",
     "fflate": "^0.8.4",
-    "wasm-git": "^0.0.17"
+    "multiformats": "^14.0.8"
   }
 }

@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
@@ -107,7 +108,9 @@ const projectRoot = resolve(".");
 
 let testBundleDir;
 let branchNaming;
-let WasmGitEngine;
+let DiskGitEngine;
+let gitCid;
+let CID;
 let AuditController;
 let buildCommitGraph;
 let buildLinearTimeline;
@@ -152,7 +155,9 @@ export class App {}
     entryFile,
     `
 export * as branchNaming from ${JSON.stringify(join(projectRoot, "src/git/branch-naming.ts"))};
-export { WasmGitEngine } from ${JSON.stringify(join(projectRoot, "src/git/wasm-git-engine.ts"))};
+export { DiskGitEngine } from ${JSON.stringify(join(projectRoot, "src/git/disk-git-engine.ts"))};
+export * as gitCid from ${JSON.stringify(join(projectRoot, "src/ipld/git-cid.ts"))};
+export { CID } from "multiformats/cid";
 export { AuditController } from ${JSON.stringify(join(projectRoot, "src/audit/audit-controller.ts"))};
 export { DraftQueue } from ${JSON.stringify(join(projectRoot, "src/audit/draft-queue.ts"))};
 export { AsyncSerialQueue } from ${JSON.stringify(join(projectRoot, "src/core/async-queue.ts"))};
@@ -191,7 +196,9 @@ export { computeLineDiff, computeDiffStats } from ${JSON.stringify(join(projectR
 
   const loaded = require(outFile);
   branchNaming = loaded.branchNaming;
-  WasmGitEngine = loaded.WasmGitEngine;
+  DiskGitEngine = loaded.DiskGitEngine;
+  gitCid = loaded.gitCid;
+  CID = loaded.CID;
   AuditController = loaded.AuditController;
   buildCommitGraph = loaded.buildCommitGraph;
   buildLinearTimeline = loaded.buildLinearTimeline;
@@ -238,12 +245,12 @@ describe("branch-naming", () => {
 });
 
 for (const mode of ["nodefs-adapter", "mobile-in-memory"]) {
-  describe(`WasmGitEngine (${mode})`, () => {
+  describe(`DiskGitEngine (${mode})`, () => {
     it("isolates orphan branches, supports bifurcation, rename, delete, and persistence", async () => {
       const repoDir = mode === "nodefs-adapter" ? mkdtempSync(join(tmpdir(), "audit-repo-")) : null;
       const sharedStorage = mode === "nodefs-adapter" ? createNodeFsStorage(repoDir) : createInMemoryStorage();
       try {
-        const engine = new WasmGitEngine({
+        const engine = new DiskGitEngine({
           storage: sharedStorage,
         });
         await engine.init();
@@ -308,7 +315,7 @@ for (const mode of ["nodefs-adapter", "mobile-in-memory"]) {
 
         // 5. Persistência após dispose + re-init
         await engine.dispose();
-        const engine2 = new WasmGitEngine({
+        const engine2 = new DiskGitEngine({
           storage: sharedStorage,
         });
         await engine2.init();
@@ -327,7 +334,7 @@ for (const mode of ["nodefs-adapter", "mobile-in-memory"]) {
       const repoDir = mode === "nodefs-adapter" ? mkdtempSync(join(tmpdir(), "audit-stress-")) : null;
       const storage = mode === "nodefs-adapter" ? createNodeFsStorage(repoDir) : createInMemoryStorage();
       try {
-        const engine = new WasmGitEngine({
+        const engine = new DiskGitEngine({
           storage,
         });
         await engine.init();
@@ -355,7 +362,7 @@ describe("AuditController", () => {
   it("handles flush-before-undo, redo, and bifurcation on edit after undo", async () => {
     const repoDir = mkdtempSync(join(tmpdir(), "audit-ctrl-"));
     try {
-      const engine = new WasmGitEngine({
+      const engine = new DiskGitEngine({
         storage: createNodeFsStorage(repoDir),
       });
       await engine.init();
@@ -423,7 +430,7 @@ describe("AuditController", () => {
   it("coalesces rapid live edits with amend within open group and seals on closeEditGroup", async () => {
     const repoDir = mkdtempSync(join(tmpdir(), "audit-live-"));
     try {
-      const engine = new WasmGitEngine({
+      const engine = new DiskGitEngine({
         storage: createNodeFsStorage(repoDir),
       });
       await engine.init();
@@ -516,7 +523,7 @@ describe("AuditController", () => {
   it("syncs reactively on native CM6 undo/redo and bifurcates on subsequent edit", async () => {
     const repoDir = mkdtempSync(join(tmpdir(), "audit-native-undo-"));
     try {
-      const engine = new WasmGitEngine({
+      const engine = new DiskGitEngine({
         storage: createNodeFsStorage(repoDir),
       });
       await engine.init();
@@ -567,7 +574,7 @@ describe("AuditController", () => {
   it("avoids liveCoalesceMs race on group boundary, rapid native undo, and fallback parent step-back", async () => {
     const repoDir = mkdtempSync(join(tmpdir(), "audit-race-"));
     try {
-      const engine = new WasmGitEngine({
+      const engine = new DiskGitEngine({
         storage: createNodeFsStorage(repoDir),
       });
       await engine.init();
@@ -780,11 +787,11 @@ describe("AsyncSerialQueue & DraftQueue", () => {
   });
 });
 
-describe("WasmGitEngine modular ref store & updateAuthor", () => {
+describe("DiskGitEngine modular ref store & updateAuthor", () => {
   it("isolates branches across nested folders and updates commit author live", async () => {
     const repoDir = mkdtempSync(join(tmpdir(), "audit-author-"));
     try {
-      const engine = new WasmGitEngine({
+      const engine = new DiskGitEngine({
         storage: createNodeFsStorage(repoDir),
         authorName: "Autor Inicial",
         authorEmail: "inicial@obsidian.local",
@@ -841,7 +848,7 @@ describe("WasmGitEngine modular ref store & updateAuthor", () => {
     };
 
     try {
-      const engine = new WasmGitEngine({
+      const engine = new DiskGitEngine({
         storage: createNodeFsStorage(repoDir),
       });
       await engine.init();
@@ -877,7 +884,7 @@ describe("Double native undo after parent fallback & sanitizeSettings & CM6 exte
   it("does not skip a commit on double Ctrl+Z after immediate-parent fallback", async () => {
     const repoDir = mkdtempSync(join(tmpdir(), "audit-double-undo-"));
     try {
-      const engine = new WasmGitEngine({
+      const engine = new DiskGitEngine({
         storage: createNodeFsStorage(repoDir),
       });
       await engine.init();
@@ -1105,7 +1112,7 @@ describe("commit-message & presenter & message sealing", () => {
   it("seals open group commit message via --amend when closed without text changes", async () => {
     const repoDir = mkdtempSync(join(tmpdir(), "audit-seal-msg-"));
     try {
-      const engine = new WasmGitEngine({
+      const engine = new DiskGitEngine({
         storage: createNodeFsStorage(repoDir),
       });
       await engine.init();
@@ -1130,6 +1137,141 @@ describe("commit-message & presenter & message sealing", () => {
       await engine.dispose();
     } finally {
       rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("v0.0.2 IPLD layer, single storage, CAR v1, Git CLI & multi-machine sync", () => {
+  it("passes git fsck --full, keeps single storage without duplication, and produces deterministic ROOT_CID", async () => {
+    const repoA = mkdtempSync(join(tmpdir(), "audit-ipld-a-"));
+    const repoB = mkdtempSync(join(tmpdir(), "audit-ipld-b-"));
+    try {
+      const storageA = createNodeFsStorage(repoA);
+      const engineA = new DiskGitEngine({ storage: storageA });
+      await engineA.init();
+
+      const c1 = await engineA.commitFile("Pasta/Nota.md", "linha 1\n", "init: Pasta/Nota.md\n\nnote_created");
+      const c2 = await engineA.commitFile(
+        "Pasta/Nota.md",
+        "linha 1\nlinha 2\n",
+        "edit\n\nundo_group",
+        c1.commitSha
+      );
+      await engineA.setEditPointer("Pasta/Nota.md", c2.branchName, c2.commitSha);
+
+      // 1. Git CLI real valida todos os objetos e refs gerados pelo DiskGitEngine
+      const fsckOut = execFileSync("git", ["fsck", "--full", "--strict"], {
+        cwd: repoA,
+        encoding: "utf8",
+      });
+      assert.equal(fsckOut.trim(), "");
+
+      const revCount = execFileSync("git", ["rev-list", "--all", "--count"], {
+        cwd: repoA,
+        encoding: "utf8",
+      }).trim();
+      assert.equal(revCount, "2");
+
+      // 2. Armazenamento único: .git/ipld/blocks/ contém apenas 1 arquivo (o RepoRoot dag-cbor)
+      const ipldBlocks = await storageA.list(".git/ipld/blocks");
+      assert.equal(ipldBlocks.files.length, 1);
+
+      // 3. Conversão 1-para-1 Git SHA <-> CID git-raw (0x78) e leitura direta via Blockstore
+      const cid2 = gitCid.gitShaToCid(c2.commitSha);
+      assert.equal(cid2.code, gitCid.GIT_RAW_CODEC);
+      assert.equal(gitCid.cidToGitSha(cid2), c2.commitSha);
+
+      const bridgeA = engineA.getIpldBridge();
+      const rawCommitBytes = await bridgeA.getBlockstore().get(cid2);
+      assert.ok(rawCommitBytes.byteLength > 0);
+      assert.ok(gitCid.extractGitObjectLinks(rawCommitBytes).length >= 2);
+
+      // 4. Round-trip CAR v1 completo para repoB vazio -> mesmo ROOT_CID determinístico
+      const fullCar = await engineA.exportCar();
+      const storageB = createNodeFsStorage(repoB);
+      const engineB = new DiskGitEngine({ storage: storageB });
+      await engineB.init();
+
+      const importRes = await engineB.importCar(fullCar);
+      const rootA = await engineA.getRootCidString();
+      const rootB = await engineB.getRootCidString();
+      assert.ok(rootA);
+      assert.equal(importRes.rootCid.toString(), rootA);
+      assert.equal(rootB, rootA);
+
+      const restoredContent = await engineB.readFileAtCommit("Pasta/Nota.md", c2.commitSha);
+      assert.equal(restoredContent, "linha 1\nlinha 2\n");
+
+      const fsckB = execFileSync("git", ["fsck", "--full", "--strict"], {
+        cwd: repoB,
+        encoding: "utf8",
+      });
+      assert.equal(fsckB.trim(), "");
+
+      // 5. Delta CAR incremental após novo commit em A (usando CIDs conhecidos por B)
+      const knownByB = await engineB.getIpldBridge().collectReachableCids(CID.parse(rootB));
+      const c3 = await engineA.commitFile(
+        "Pasta/Nota.md",
+        "linha 1\nlinha 2\nlinha 3\n",
+        "edit\n\nundo_group",
+        c2.commitSha
+      );
+      const deltaCar = await engineA.exportCar(knownByB);
+      assert.ok(deltaCar.byteLength < fullCar.byteLength);
+
+      const deltaRes = await engineB.importCar(deltaCar);
+      assert.equal(deltaRes.mergedRefs.fastForwarded.includes("refs/heads/Pasta/Nota.md/1"), true);
+      assert.equal(await engineB.readFileAtCommit("Pasta/Nota.md", c3.commitSha), "linha 1\nlinha 2\nlinha 3\n");
+
+      await engineA.dispose();
+      await engineB.dispose();
+    } finally {
+      rmSync(repoA, { recursive: true, force: true });
+      rmSync(repoB, { recursive: true, force: true });
+    }
+  });
+
+  it("merges concurrent offline edits across two machines by creating a safe bifurcation", async () => {
+    const repoA = mkdtempSync(join(tmpdir(), "audit-merge-a-"));
+    const repoB = mkdtempSync(join(tmpdir(), "audit-merge-b-"));
+    try {
+      const engineA = new DiskGitEngine({ storage: createNodeFsStorage(repoA) });
+      await engineA.init();
+      const base = await engineA.commitFile("Sync.md", "base\n", "init: Sync.md\n\nnote_created");
+      const baseCar = await engineA.exportCar();
+      const baseRoot = await engineA.getRootCidString();
+      const knownBase = await engineA.getIpldBridge().collectReachableCids(CID.parse(baseRoot));
+
+      const engineB = new DiskGitEngine({ storage: createNodeFsStorage(repoB) });
+      await engineB.init();
+      await engineB.importCar(baseCar);
+
+      // Edição offline concorrente nas duas máquinas a partir do mesmo commit pai
+      const editA = await engineA.commitFile("Sync.md", "base\nedicao A\n", "edit\n\nundo_group", base.commitSha);
+      const editB = await engineB.commitFile("Sync.md", "base\nedicao B\n", "edit\n\nundo_group", base.commitSha);
+
+      const deltaB = await engineB.exportCar(knownBase);
+      const mergeResult = await engineA.importCar(deltaB);
+
+      assert.equal(mergeResult.mergedRefs.bifurcated.length, 1);
+      assert.equal(mergeResult.mergedRefs.bifurcated[0].createdBranch, "Sync.md/2");
+
+      const branches = await engineA.listBranches("Sync.md");
+      assert.equal(branches.length, 2);
+      assert.equal(await engineA.readFileAtCommit("Sync.md", editA.commitSha), "base\nedicao A\n");
+      assert.equal(await engineA.readFileAtCommit("Sync.md", editB.commitSha), "base\nedicao B\n");
+
+      const fsckOut = execFileSync("git", ["fsck", "--full", "--strict"], {
+        cwd: repoA,
+        encoding: "utf8",
+      });
+      assert.equal(fsckOut.trim(), "");
+
+      await engineA.dispose();
+      await engineB.dispose();
+    } finally {
+      rmSync(repoA, { recursive: true, force: true });
+      rmSync(repoB, { recursive: true, force: true });
     }
   });
 });

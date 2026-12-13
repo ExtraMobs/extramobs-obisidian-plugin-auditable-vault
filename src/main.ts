@@ -3,9 +3,10 @@ import { MarkdownView, Notice, Plugin, TFile } from "obsidian";
 import { AuditController, type PersistedAuditState } from "./audit/audit-controller";
 import { createAuditEditorExtension, replaceEditorContent } from "./editor/cm6-audit-extension";
 import { formatCommitMessage } from "./git/commit-message";
+import { DiskGitEngine } from "./git/disk-git-engine";
 import { ObsidianVaultStorageAdapter } from "./git/storage-adapter";
 import type { IGitAuditEngine } from "./git/types";
-import { WasmGitEngine } from "./git/wasm-git-engine";
+import type { IpldRepoBridge } from "./ipld/ipld-repo-bridge";
 import {
   type AuditPluginSettings,
   type AuditSettingsHost,
@@ -24,8 +25,13 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
   settings: AuditPluginSettings = { ...DEFAULT_SETTINGS };
   private auditState: PersistedAuditState = { cursors: {} };
   private engine: IGitAuditEngine | null = null;
+  private ipldBridge: IpldRepoBridge | null = null;
   private controller: AuditController | null = null;
   private lastActiveMdPath: string | null = null;
+
+  getIpldBridge(): IpldRepoBridge | null {
+    return this.ipldBridge;
+  }
 
   async onload(): Promise<void> {
     await this.loadPluginData();
@@ -33,7 +39,7 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
     const repoDir = `${this.app.vault.configDir}/plugins/${this.manifest.id}/audit-repo`;
     const storage = new ObsidianVaultStorageAdapter(this.app.vault.adapter, repoDir);
 
-    const engine = new WasmGitEngine({
+    const engine = new DiskGitEngine({
       storage,
       authorName: this.settings.authorName,
       authorEmail: this.settings.authorEmail,
@@ -42,12 +48,13 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
     try {
       await engine.init();
     } catch (err) {
-      console.error("Falha ao inicializar WasmGitEngine:", err);
+      console.error("Falha ao inicializar DiskGitEngine:", err);
       new Notice("Audit Plugin: erro ao inicializar motor Git (veja o console).");
       return;
     }
 
     this.engine = engine;
+    this.ipldBridge = engine.getIpldBridge();
     this.controller = new AuditController(engine, this.auditState, async (state) => {
       this.auditState = state;
       await this.savePluginData();
@@ -69,6 +76,7 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
     await this.flushActiveEditor(formatCommitMessage("edit", "unload"));
     await this.engine?.dispose();
     this.engine = null;
+    this.ipldBridge = null;
     this.controller = null;
   }
 
@@ -145,6 +153,14 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
       hotkeys: [{ modifiers: ["Mod", "Shift"], key: "h" }],
       callback: () => {
         void this.openAuditModal();
+      },
+    });
+
+    this.addCommand({
+      id: "copy-ipld-root-cid",
+      name: "Copiar CID raiz IPLD do repositório",
+      callback: () => {
+        void this.copyIpldRootCid();
       },
     });
 
@@ -248,6 +264,27 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
     if (this.lastActiveMdPath === oldPath) {
       this.lastActiveMdPath = file.path;
     }
+  }
+
+  private async copyIpldRootCid(): Promise<void> {
+    if (!this.ipldBridge) {
+      new Notice("Repositório IPLD ainda não inicializado.");
+      return;
+    }
+
+    const cid = (await this.ipldBridge.getRootCid()) ?? (await this.ipldBridge.syncRoot());
+    const cidStr = cid.toString();
+
+    try {
+      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(cidStr);
+        new Notice(`CID raiz IPLD copiado: ${cidStr}`);
+        return;
+      }
+    } catch {
+      // fallback to notice only
+    }
+    new Notice(`CID raiz IPLD: ${cidStr}`);
   }
 
   private async openAuditModal(targetFile?: TFile): Promise<void> {
