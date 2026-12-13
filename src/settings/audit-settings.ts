@@ -178,15 +178,15 @@ export class AuditSettingTab extends PluginSettingTab {
   }
 
   private renderSyncChainSection(containerEl: HTMLElement): void {
-    containerEl.createEl("h3", { text: "Sync Chain (P2P / Helia)" });
+    containerEl.createEl("h3", { text: "Sincronização" });
 
     const sync = this.host.settings.syncChain;
     const status = this.host.getSyncChainStatus?.() ?? "disconnected";
 
     new Setting(containerEl)
-      .setName("Ativar Sync Chain P2P (opcional)")
+      .setName("Ativar sincronização (opcional)")
       .setDesc(
-        `Sincroniza o grafo IPLD entre dispositivos via Helia/GossipSub com assinatura híbrida Ed25519 + ML-DSA-65. Status atual: ${status}.`
+        `Sincroniza suas notas e histórico em cadeia P2P via Helia/GossipSub com assinatura híbrida Ed25519 + ML-DSA-65. Status atual: ${status}.`
       )
       .addToggle((toggle) =>
         toggle.setValue(sync.enabled).onChange(async (value) => {
@@ -216,7 +216,7 @@ export class AuditSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName("Tópico da cadeia")
-      .setDesc("Identificador escolhido por você para o tópico GossipSub da sua Sync Chain.")
+      .setDesc("Identificador escolhido por você para o canal da sua cadeia de sincronização.")
       .addText((text) =>
         text
           .setPlaceholder("meu-vault-pessoal")
@@ -347,7 +347,9 @@ export class AuditSettingTab extends PluginSettingTab {
             this.inviteInput = "";
             this.display();
           } catch (err) {
-            new Notice(err instanceof Error ? err.message : "Erro ao entrar na Sync Chain.");
+            new Notice(
+              err instanceof Error ? err.message : "Erro ao entrar na cadeia de sincronização."
+            );
           }
         })
       );

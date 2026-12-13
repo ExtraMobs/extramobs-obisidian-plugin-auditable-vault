@@ -96,7 +96,7 @@ export class SyncChainManager {
   ): Promise<SerializedChainCredentials> {
     const cleanTopic = config.topic.trim();
     if (!cleanTopic) {
-      throw new Error("Informe o tópico da Sync Chain.");
+      throw new Error("Informe o tópico da cadeia de sincronização.");
     }
 
     let auth: HybridChainAuth;
@@ -105,7 +105,7 @@ export class SyncChainManager {
     } else if (authInput.password) {
       auth = await HybridChainAuth.fromPassword(authInput.password, cleanTopic);
     } else {
-      throw new Error("Informe a senha da Sync Chain para conectar.");
+      throw new Error("Informe a senha da cadeia para conectar.");
     }
 
     this.auth = auth;
@@ -186,7 +186,7 @@ export class SyncChainManager {
 
   async getInviteCode(): Promise<string> {
     if (!this.config) {
-      throw new Error("Configure o tópico da Sync Chain antes de gerar um convite.");
+      throw new Error("Configure o tópico da cadeia antes de gerar um convite.");
     }
     const rootCid = await this.engine.getRootCidString();
     const invite: SyncChainInvite = {
@@ -214,7 +214,7 @@ export class SyncChainManager {
       typeof decoded.ipnsKey !== "string" ||
       typeof decoded.deviceName !== "string"
     ) {
-      throw new Error("Código de convite da Sync Chain inválido.");
+      throw new Error("Código de convite da cadeia de sincronização inválido.");
     }
     return {
       version: 1,
@@ -235,7 +235,7 @@ export class SyncChainManager {
     senderMeta?: { senderIpns?: string; deviceName?: string }
   ): Promise<SyncAppliedEvent | null> {
     if (!this.auth) {
-      throw new Error("Sync Chain não autenticada.");
+      throw new Error("Sincronização não autenticada.");
     }
 
     const remoteCid = CID.parse(remoteCidString.trim());

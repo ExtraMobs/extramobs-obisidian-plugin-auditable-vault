@@ -106,11 +106,11 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
             ? ` (${mat.conflicts.length} conflito(s) no histórico Ctrl+Shift+H)`
             : "";
         new Notice(
-          `Sync Chain (${evt.deviceName}): ${mat.createdCount} criada(s), ${mat.updatedCount} atualizada(s)${conflictHint}.`
+          `Sincronização (${evt.deviceName}): ${mat.createdCount} criada(s), ${mat.updatedCount} atualizada(s)${conflictHint}.`
         );
       },
       onSecurityRejection: (reason) => {
-        console.warn("Sync Chain rejeitou pacote inválido:", reason);
+        console.warn("Sincronização rejeitou pacote inválido:", reason);
       },
     });
 
@@ -189,7 +189,7 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
       sc.savedCredentials = creds;
       await this.savePluginData();
     }
-    new Notice(`Sync Chain conectada no tópico "${sc.topic}".`);
+    new Notice(`Sincronização conectada na cadeia "${sc.topic}".`);
   }
 
   async disconnectSyncChain(): Promise<void> {
@@ -198,18 +198,18 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
 
   async syncChainNow(): Promise<void> {
     if (!this.syncManager || this.syncManager.getStatus() !== "connected") {
-      new Notice("Conecte a Sync Chain nas configurações primeiro.");
+      new Notice("Conecte a sincronização nas configurações primeiro.");
       return;
     }
     await this.flushActiveEditor(formatCommitMessage("edit", "group_closed"));
     const cid = await this.syncManager.syncNow();
-    new Notice(cid ? `Sync Chain publicada: ${cid}` : "Sync Chain sincronizada.");
+    new Notice(cid ? `Sincronização publicada: ${cid}` : "Sincronização concluída.");
   }
 
   async copySyncChainInvite(): Promise<void> {
     if (!this.syncManager) return;
     if (!this.settings.syncChain.topic) {
-      new Notice("Configure o tópico da Sync Chain antes de gerar um convite.");
+      new Notice("Configure o tópico da cadeia antes de gerar um convite.");
       return;
     }
     // Garante config no manager mesmo antes de conectar
@@ -232,7 +232,7 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
 
     if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
       await navigator.clipboard.writeText(invite);
-      new Notice("Convite da Sync Chain copiado para a área de transferência.");
+      new Notice("Convite da cadeia de sincronização copiado para a área de transferência.");
     } else {
       new Notice(invite);
     }
@@ -258,7 +258,7 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
         deviceName: invite.deviceName,
       });
     }
-    new Notice(`Conectado à Sync Chain "${invite.topic}" com ${invite.deviceName}.`);
+    new Notice(`Conectado à cadeia "${invite.topic}" com ${invite.deviceName}.`);
   }
 
   async clearSavedSyncCredentials(): Promise<void> {
@@ -360,7 +360,7 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
 
     this.addCommand({
       id: "sync-chain-now",
-      name: "Sincronizar cadeia P2P agora",
+      name: "Sincronizar agora",
       callback: () => {
         void this.syncChainNow();
       },
@@ -368,7 +368,7 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
 
     this.addCommand({
       id: "copy-sync-chain-invite",
-      name: "Copiar convite da Sync Chain",
+      name: "Copiar convite da cadeia de sincronização",
       callback: () => {
         void this.copySyncChainInvite();
       },
