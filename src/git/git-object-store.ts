@@ -269,6 +269,21 @@ export class GitObjectStore {
     return this.findFirstMarkdownBlobInTree(rootTreeSha);
   }
 
+  /**
+   * Lê a nota `.md` presente em um commit junto com seu caminho relativo real no vault.
+   */
+  async readSingleMarkdownFileAtCommit(
+    commitSha: string
+  ): Promise<{ vaultPath: string; content: string } | null> {
+    const commitText = await this.readCommitText(commitSha);
+    if (!commitText) return null;
+
+    const treeMatch = commitText.match(/^tree\s+([0-9a-f]{40})/m);
+    if (!treeMatch) return null;
+
+    return this.findFirstMarkdownWithPath(treeMatch[1], "");
+  }
+
   async getParentCommit(commitSha: string): Promise<string | null> {
     const parents = await this.getCommitParents(commitSha);
     return parents.length > 0 ? parents[0] : null;
@@ -458,12 +473,24 @@ export class GitObjectStore {
   }
 
   private async findFirstMarkdownBlobInTree(treeSha: string): Promise<string | null> {
+    const found = await this.findFirstMarkdownWithPath(treeSha, "");
+    return found ? found.content : null;
+  }
+
+  private async findFirstMarkdownWithPath(
+    treeSha: string,
+    prefix: string
+  ): Promise<{ vaultPath: string; content: string } | null> {
     for (const entry of await this.readTreeEntries(treeSha)) {
+      const nextPath = prefix ? `${prefix}/${entry.name}` : entry.name;
       if (entry.kind === "blob" && entry.name.toLowerCase().endsWith(".md")) {
-        return this.readBlob(entry.sha);
+        const content = await this.readBlob(entry.sha);
+        if (content !== null) {
+          return { vaultPath: nextPath, content };
+        }
       }
       if (entry.kind === "tree") {
-        const nested = await this.findFirstMarkdownBlobInTree(entry.sha);
+        const nested = await this.findFirstMarkdownWithPath(entry.sha, nextPath);
         if (nested !== null) return nested;
       }
     }

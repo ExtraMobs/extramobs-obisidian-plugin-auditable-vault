@@ -194,10 +194,20 @@ export class IpldRepoBridge {
 
       const editPath = parseEditPathKey(refName);
       if (editPath) {
+        const localEditSha = localRefs[refName];
         if (!existingEditPaths.has(editPath)) {
           await this.refs.createBranchAt(branchName, remoteSha);
           existingEditPaths.add(editPath);
+          localRefs[refName] = remoteSha;
           result.created.push(refName);
+        } else if (
+          localEditSha &&
+          localEditSha !== remoteSha &&
+          (await this.objects.isAncestor(localEditSha, remoteSha))
+        ) {
+          await this.refs.createBranchAt(branchName, remoteSha);
+          localRefs[refName] = remoteSha;
+          result.fastForwarded.push(refName);
         } else {
           result.unchanged.push(refName);
         }

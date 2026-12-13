@@ -1,6 +1,7 @@
 import { AsyncSerialQueue } from "../core/async-queue";
 import { IpldRepoBridge, type ImportCarResult } from "../ipld/ipld-repo-bridge";
 import {
+  EDIT_BRANCH_PREFIX,
   formatArchivedBranchName,
   formatBranchName,
   formatDeleteTimestamp,
@@ -24,6 +25,13 @@ export interface DiskGitEngineOptions {
   storage: IBinaryStorageAdapter;
   authorName?: string;
   authorEmail?: string;
+}
+
+export interface MaterializedVaultFile {
+  vaultPath: string;
+  content: string;
+  branchName: string;
+  commitSha: string;
 }
 
 const UTF8_ENCODER = new TextEncoder();
@@ -120,6 +128,63 @@ export class DiskGitEngine implements IGitAuditEngine {
     return this.queue.enqueue(async () => {
       await this.ensureGitSkeleton();
       return this.ipld.importCar(carBytes);
+    });
+  }
+
+  /**
+   * Coleta o conteúdo atual das notas ativas (não deletadas) a partir do repositório Git,
+   * priorizando o ponteiro `edit_` quando existir e, caso contrário, a maior sequência da nota.
+   */
+  async collectActiveVaultFiles(): Promise<MaterializedVaultFile[]> {
+    return this.queue.enqueue(async () => {
+      const allRefs = await this.refs.listAllHeadRefs();
+      const editByPathKey = new Map<string, { branchName: string; sha: string }>();
+      const latestByPathKey = new Map<string, { seq: number; branchName: string; sha: string }>();
+
+      for (const [refName, sha] of Object.entries(allRefs)) {
+        if (!refName.startsWith("refs/heads/")) continue;
+        const branch = refName.slice("refs/heads/".length);
+        if (branch.startsWith("deleted-")) continue;
+
+        if (branch.startsWith(EDIT_BRANCH_PREFIX)) {
+          const targetBranch = branch.slice(EDIT_BRANCH_PREFIX.length);
+          const slashIdx = targetBranch.lastIndexOf("/");
+          if (slashIdx <= 0) continue;
+          const pathKey = targetBranch.slice(0, slashIdx);
+          editByPathKey.set(pathKey, { branchName: targetBranch, sha });
+          continue;
+        }
+
+        const slashIdx = branch.lastIndexOf("/");
+        if (slashIdx <= 0) continue;
+        const seqStr = branch.slice(slashIdx + 1);
+        if (!/^\d+$/.test(seqStr)) continue;
+
+        const pathKey = branch.slice(0, slashIdx);
+        const seq = Number.parseInt(seqStr, 10);
+        const prev = latestByPathKey.get(pathKey);
+        if (!prev || seq > prev.seq) {
+          latestByPathKey.set(pathKey, { seq, branchName: branch, sha });
+        }
+      }
+
+      const files: MaterializedVaultFile[] = [];
+      for (const [pathKey, latest] of latestByPathKey.entries()) {
+        const active = editByPathKey.get(pathKey);
+        const branchName = active ? active.branchName : latest.branchName;
+        const commitSha = active ? active.sha : latest.sha;
+        const resolved = await this.objects.readSingleMarkdownFileAtCommit(commitSha);
+        if (!resolved) continue;
+
+        files.push({
+          vaultPath: resolved.vaultPath,
+          content: resolved.content,
+          branchName,
+          commitSha,
+        });
+      }
+
+      return files;
     });
   }
 

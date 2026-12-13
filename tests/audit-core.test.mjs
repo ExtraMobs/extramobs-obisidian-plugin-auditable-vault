@@ -1216,12 +1216,18 @@ describe("v0.0.2 IPLD layer, single storage, CAR v1, Git CLI & multi-machine syn
         "edit\n\nundo_group",
         c2.commitSha
       );
+      await engineA.setEditPointer("Pasta/Nota.md", c3.branchName, c3.commitSha);
       const deltaCar = await engineA.exportCar(knownByB);
       assert.ok(deltaCar.byteLength < fullCar.byteLength);
 
       const deltaRes = await engineB.importCar(deltaCar);
       assert.equal(deltaRes.mergedRefs.fastForwarded.includes("refs/heads/Pasta/Nota.md/1"), true);
       assert.equal(await engineB.readFileAtCommit("Pasta/Nota.md", c3.commitSha), "linha 1\nlinha 2\nlinha 3\n");
+
+      const activeFilesB = await engineB.collectActiveVaultFiles();
+      assert.equal(activeFilesB.length, 1);
+      assert.equal(activeFilesB[0].vaultPath, "Pasta/Nota.md");
+      assert.equal(activeFilesB[0].content, "linha 1\nlinha 2\nlinha 3\n");
 
       await engineA.dispose();
       await engineB.dispose();

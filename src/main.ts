@@ -1,10 +1,10 @@
 import type { EditorView } from "@codemirror/view";
-import { MarkdownView, Notice, Plugin, TFile } from "obsidian";
+import { App, FuzzySuggestModal, MarkdownView, Notice, Plugin, TFile } from "obsidian";
 import { AuditController, type PersistedAuditState } from "./audit/audit-controller";
 import { createAuditEditorExtension, replaceEditorContent } from "./editor/cm6-audit-extension";
 import { formatCommitMessage } from "./git/commit-message";
 import { DiskGitEngine } from "./git/disk-git-engine";
-import { ObsidianVaultStorageAdapter } from "./git/storage-adapter";
+import { dirnamePosix, ObsidianVaultStorageAdapter } from "./git/storage-adapter";
 import type { IGitAuditEngine } from "./git/types";
 import type { IpldRepoBridge } from "./ipld/ipld-repo-bridge";
 import {
@@ -21,10 +21,36 @@ function isMarkdownFile(file: unknown): file is TFile {
   return file instanceof TFile && file.extension.toLowerCase() === "md";
 }
 
+const DEFAULT_CAR_EXPORT_PATH = "auditable-vault-export.car";
+
+class CarFileSuggestModal extends FuzzySuggestModal<string> {
+  constructor(
+    app: App,
+    private readonly paths: string[],
+    private readonly onChoose: (path: string) => void
+  ) {
+    super(app);
+    this.setPlaceholder("Escolha o pacote IPLD (.car) para importar");
+  }
+
+  getItems(): string[] {
+    return this.paths;
+  }
+
+  getItemText(item: string): string {
+    return item;
+  }
+
+  onChooseItem(item: string): void {
+    this.onChoose(item);
+  }
+}
+
 export default class ObsidianAuditPlugin extends Plugin implements AuditSettingsHost {
   settings: AuditPluginSettings = { ...DEFAULT_SETTINGS };
   private auditState: PersistedAuditState = { cursors: {} };
   private engine: IGitAuditEngine | null = null;
+  private diskEngine: DiskGitEngine | null = null;
   private ipldBridge: IpldRepoBridge | null = null;
   private controller: AuditController | null = null;
   private lastActiveMdPath: string | null = null;
@@ -54,6 +80,7 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
     }
 
     this.engine = engine;
+    this.diskEngine = engine;
     this.ipldBridge = engine.getIpldBridge();
     this.controller = new AuditController(engine, this.auditState, async (state) => {
       this.auditState = state;
@@ -76,6 +103,7 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
     await this.flushActiveEditor(formatCommitMessage("edit", "unload"));
     await this.engine?.dispose();
     this.engine = null;
+    this.diskEngine = null;
     this.ipldBridge = null;
     this.controller = null;
   }
@@ -161,6 +189,22 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
       name: "Copiar CID raiz IPLD do repositório",
       callback: () => {
         void this.copyIpldRootCid();
+      },
+    });
+
+    this.addCommand({
+      id: "export-ipld-car",
+      name: "Exportar pacote IPLD (.car) para sincronização",
+      callback: () => {
+        void this.exportIpldCar();
+      },
+    });
+
+    this.addCommand({
+      id: "import-ipld-car",
+      name: "Importar pacote IPLD (.car) e restaurar notas",
+      callback: () => {
+        void this.promptAndImportIpldCar();
       },
     });
 
@@ -285,6 +329,118 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
       // fallback to notice only
     }
     new Notice(`CID raiz IPLD: ${cidStr}`);
+  }
+
+  private async exportIpldCar(): Promise<void> {
+    if (!this.diskEngine) {
+      new Notice("Motor Git/IPLD ainda não inicializado.");
+      return;
+    }
+
+    await this.flushActiveEditor(formatCommitMessage("edit", "group_closed"));
+    const carBytes = await this.diskEngine.exportCar();
+    const arrayBuffer = carBytes.buffer.slice(
+      carBytes.byteOffset,
+      carBytes.byteOffset + carBytes.byteLength
+    ) as ArrayBuffer;
+    await this.app.vault.adapter.writeBinary(DEFAULT_CAR_EXPORT_PATH, arrayBuffer);
+
+    const rootCid = await this.diskEngine.getRootCidString();
+    const kb = Math.max(1, Math.round(carBytes.byteLength / 1024));
+    new Notice(
+      `Pacote IPLD exportado (${kb} KB) em ${DEFAULT_CAR_EXPORT_PATH}${rootCid ? ` | CID: ${rootCid}` : ""}`
+    );
+  }
+
+  private async promptAndImportIpldCar(): Promise<void> {
+    if (!this.diskEngine || !this.controller) {
+      new Notice("Motor Git/IPLD ainda não inicializado.");
+      return;
+    }
+
+    const found = new Set<string>(
+      this.app.vault
+        .getFiles()
+        .filter((f) => f.extension.toLowerCase() === "car")
+        .map((f) => f.path)
+    );
+    if (await this.app.vault.adapter.exists(DEFAULT_CAR_EXPORT_PATH)) {
+      found.add(DEFAULT_CAR_EXPORT_PATH);
+    }
+
+    const paths = Array.from(found).sort();
+    if (paths.length === 0) {
+      new Notice(
+        `Nenhum arquivo .car encontrado. Copie ${DEFAULT_CAR_EXPORT_PATH} para a raiz do vault.`
+      );
+      return;
+    }
+
+    if (paths.length === 1) {
+      await this.runCarImport(paths[0]);
+      return;
+    }
+
+    new CarFileSuggestModal(this.app, paths, (selectedPath) => {
+      void this.runCarImport(selectedPath);
+    }).open();
+  }
+
+  private async runCarImport(carPath: string): Promise<void> {
+    if (!this.diskEngine || !this.controller) return;
+
+    try {
+      const rawBuf = await this.app.vault.adapter.readBinary(carPath);
+      const importRes = await this.diskEngine.importCar(new Uint8Array(rawBuf));
+      const activeFiles = await this.diskEngine.collectActiveVaultFiles();
+
+      let createdCount = 0;
+      let updatedCount = 0;
+
+      for (const item of activeFiles) {
+        await this.controller.withSuppressed(item.vaultPath, async () => {
+          await this.ensureVaultFoldersForFile(item.vaultPath);
+          const existing = this.app.vault.getAbstractFileByPath(item.vaultPath);
+
+          if (existing instanceof TFile) {
+            const current = await this.app.vault.read(existing);
+            if (current !== item.content) {
+              await this.app.vault.modify(existing, item.content);
+              updatedCount++;
+            }
+          } else if (!existing) {
+            await this.app.vault.create(item.vaultPath, item.content);
+            createdCount++;
+          }
+        });
+        await this.controller.ensureFileTracked(item.vaultPath, item.content);
+      }
+
+      const bifurcated = importRes.mergedRefs.bifurcated.length;
+      new Notice(
+        `CAR importado (${importRes.blocksImported} blocos novos): ${createdCount} criada(s), ${updatedCount} atualizada(s)${bifurcated > 0 ? `, ${bifurcated} bifurcação(ões)` : ""}.`
+      );
+    } catch (err) {
+      console.error("Falha ao importar pacote CAR:", err);
+      new Notice("Erro ao importar pacote IPLD (.car). Veja o console para detalhes.");
+    }
+  }
+
+  private async ensureVaultFoldersForFile(vaultPath: string): Promise<void> {
+    const dir = dirnamePosix(vaultPath);
+    if (!dir) return;
+
+    let current = "";
+    for (const part of dir.split("/").filter(Boolean)) {
+      current = current ? `${current}/${part}` : part;
+      if (!(await this.app.vault.adapter.exists(current))) {
+        try {
+          await this.app.vault.createFolder(current);
+        } catch {
+          // ignore concurrent folder creation
+        }
+      }
+    }
   }
 
   private async openAuditModal(targetFile?: TFile): Promise<void> {
