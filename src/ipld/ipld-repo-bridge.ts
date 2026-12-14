@@ -34,6 +34,7 @@ export interface ImportCarResult {
   rootCid: CID;
   blocksImported: number;
   mergedRefs: MergeRefsResult;
+  deletedPaths?: string[];
 }
 
 function parseEditPathKey(refName: string): string | null {

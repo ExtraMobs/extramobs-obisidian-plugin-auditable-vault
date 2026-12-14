@@ -4,7 +4,7 @@ import {
   normalizeVaultPath,
   parseAuditBranchName,
 } from "./branch-naming";
-import { formatCommitMessage, parseRenameTransition } from "./commit-message";
+import { formatCommitMessage, parseCommitMessage, parseRenameTransition } from "./commit-message";
 import type { GitObjectStore } from "./git-object-store";
 import type { GitRefStore } from "./git-ref-store";
 import type { AuditCommit } from "./types";
@@ -22,12 +22,17 @@ export interface BranchReconcileContext {
   }) => Promise<string>;
 }
 
+export interface BranchReconcileResult {
+  rebasedBranches: string[];
+  deletedPaths: string[];
+}
+
 /**
  * Estratégia extensível de reconciliação de branches entre dispositivos (OCP / DIP).
  * Permite substituir ou compor políticas de rebase/merge sem alterar o `DiskGitEngine`.
  */
 export interface IBranchReconcileStrategy {
-  reconcile(ctx: BranchReconcileContext): Promise<string[]>;
+  reconcile(ctx: BranchReconcileContext): Promise<string[] | BranchReconcileResult>;
 }
 
 /**
@@ -37,8 +42,10 @@ export interface IBranchReconcileStrategy {
  * 3. Cria commit de merge de 2 pais para edições divergentes mantendo a edição com maior timestamp Git
  *    (com desempate determinístico por SHA e convergência idempotente quando ambos mesclam simultaneamente).
  */
+const DELETED_PREFIX_RE = /^deleted-\d{8}-\d{6}-/;
+
 export class TimestampMergeReconciler implements IBranchReconcileStrategy {
-  async reconcile(ctx: BranchReconcileContext): Promise<string[]> {
+  async reconcile(ctx: BranchReconcileContext): Promise<BranchReconcileResult> {
     const { localIpns, objects, refs, createMergeCommit } = ctx;
     const allRefs = await refs.listAllHeadRefs();
 
@@ -50,13 +57,30 @@ export class TimestampMergeReconciler implements IBranchReconcileStrategy {
       seq: number;
     };
 
+    type DeletedEntry = {
+      sha: string;
+      ts: number;
+      deviceIpns: string | null;
+    };
+
     const byPathKey = new Map<string, BranchEntry[]>();
+    const deletedByPathKey = new Map<string, DeletedEntry[]>();
     const editByBranch = new Map<string, string>();
 
     for (const [refName, sha] of Object.entries(allRefs)) {
       if (!refName.startsWith("refs/heads/")) continue;
       const branch = refName.slice("refs/heads/".length);
-      if (branch.startsWith("deleted-")) continue;
+      if (branch.startsWith("deleted-")) {
+        const origBranch = branch.replace(DELETED_PREFIX_RE, "");
+        const parsedDel = parseAuditBranchName(origBranch);
+        if (parsedDel) {
+          const ts = await objects.getCommitTimestampSec(sha);
+          const list = deletedByPathKey.get(parsedDel.pathKey) ?? [];
+          list.push({ sha, ts, deviceIpns: parsedDel.deviceIpns });
+          deletedByPathKey.set(parsedDel.pathKey, list);
+        }
+        continue;
+      }
 
       if (branch.startsWith(EDIT_BRANCH_PREFIX)) {
         editByBranch.set(branch.slice(EDIT_BRANCH_PREFIX.length), sha);
@@ -77,8 +101,64 @@ export class TimestampMergeReconciler implements IBranchReconcileStrategy {
     }
 
     const rebased: string[] = [];
+    const deletedPaths: string[] = [];
+    const deletedPathKeys = new Set<string>();
 
-    for (const entries of byPathKey.values()) {
+    for (const [pathKey, delList] of deletedByPathKey.entries()) {
+      const activeEntries = byPathKey.get(pathKey);
+      if (!activeEntries || activeEntries.length === 0) continue;
+
+      delList.sort((a, b) => {
+        if (b.ts !== a.ts) return b.ts - a.ts;
+        return b.sha.localeCompare(a.sha);
+      });
+      const latestDel = delList[0];
+
+      const remaining: BranchEntry[] = [];
+      let removedAny = false;
+      for (const entry of activeEntries) {
+        const entrySha = editByBranch.get(entry.branchName) ?? entry.sha;
+        const isAnc = await objects.isAncestor(entrySha, latestDel.sha);
+        const entryTs = await objects.getCommitTimestampSec(entrySha);
+        if (isAnc || latestDel.ts > entryTs) {
+          await refs.deleteBranchRef(entry.branchName);
+          if (editByBranch.has(entry.branchName)) {
+            await refs.deleteBranchRef(`${EDIT_BRANCH_PREFIX}${entry.branchName}`);
+          }
+          removedAny = true;
+        } else {
+          remaining.push(entry);
+        }
+      }
+
+      if (removedAny && remaining.length === 0) {
+        deletedPathKeys.add(pathKey);
+        rebased.push(pathKey);
+        const delLog = await objects.getLogFromTip(latestDel.sha, 1);
+        const parsedMsg = delLog[0] ? parseCommitMessage(delLog[0].message) : null;
+        let vaultPath =
+          parsedMsg?.group === "delete" &&
+          parsedMsg.detail === "note_deleted" &&
+          parsedMsg.context
+            ? normalizeVaultPath(parsedMsg.context)
+            : "";
+        if (!vaultPath) {
+          const parents = await objects.getCommitParents(latestDel.sha);
+          if (parents.length > 0) {
+            const prevFile = await objects.readSingleMarkdownFileAtCommit(parents[0]);
+            if (prevFile?.vaultPath) {
+              vaultPath = normalizeVaultPath(prevFile.vaultPath);
+            }
+          }
+        }
+        if (vaultPath) {
+          deletedPaths.push(vaultPath);
+        }
+      }
+    }
+
+    for (const [pathKey, entries] of byPathKey.entries()) {
+      if (deletedPathKeys.has(pathKey)) continue;
       for (const entry of entries) {
         const editSha = editByBranch.get(entry.branchName);
         if (editSha && editSha !== entry.sha && (await objects.isAncestor(editSha, entry.sha))) {
@@ -212,7 +292,10 @@ export class TimestampMergeReconciler implements IBranchReconcileStrategy {
       }
     }
 
-    return rebased;
+    return {
+      rebasedBranches: rebased,
+      deletedPaths,
+    };
   }
 }
 

@@ -82,6 +82,28 @@ export class VaultNoteMaterializer {
     };
   }
 
+  async deleteVaultFiles(vaultPaths: string[]): Promise<number> {
+    const seen = new Set<string>();
+    let deletedCount = 0;
+
+    for (const rawPath of vaultPaths) {
+      const vaultPath = normalizeVaultPath(rawPath);
+      if (!vaultPath || seen.has(vaultPath)) continue;
+      seen.add(vaultPath);
+
+      await this.controller.withSuppressed(vaultPath, async () => {
+        const existing = this.app.vault.getAbstractFileByPath(vaultPath);
+        if (existing instanceof TFile) {
+          await this.app.vault.delete(existing);
+          deletedCount++;
+        }
+      });
+      await this.controller.clearTrackedState(vaultPath);
+    }
+
+    return deletedCount;
+  }
+
   private async materializeItem(
     item: MaterializedVaultFile,
     preferredDeviceIpns?: string | null

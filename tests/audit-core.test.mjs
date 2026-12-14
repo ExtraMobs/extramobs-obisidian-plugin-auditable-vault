@@ -2311,4 +2311,89 @@ describe("Encrypted PubSub Protocol (root_request, zero-loop convergence, file_r
     await engineA.dispose();
     await engineB.dispose();
   });
+
+  it("propagates file deletion across the chain and triggers onSelfRemoved when own IPNS is removed", async () => {
+    const ipnsA = generateLocalDeviceIpns();
+    const ipnsB = generateLocalDeviceIpns();
+    const net = createSharedMockNetwork();
+
+    const engineA = new DiskGitEngine({ storage: createInMemoryStorage(), deviceIpns: ipnsA });
+    const engineB = new DiskGitEngine({ storage: createInMemoryStorage(), deviceIpns: ipnsB });
+    await engineA.init();
+    await engineB.init();
+
+    const vaultB = new Map();
+    const mkAppB = () => ({
+      vault: {
+        adapter: { exists: async (p) => vaultB.has(p) },
+        getAbstractFileByPath: (p) => (vaultB.has(p) ? new MockTFile(p) : null),
+        read: async (file) => vaultB.get(file.path),
+        modify: async (file, content) => vaultB.set(file.path, content),
+        create: async (p, content) => {
+          vaultB.set(p, content);
+          return new MockTFile(p);
+        },
+        delete: async (file) => {
+          vaultB.delete(file.path);
+        },
+        createFolder: async () => {},
+      },
+    });
+
+    const controllerB = new AuditController(engineB, { cursors: {} }, async () => {}, 0);
+    const matB = new VaultNoteMaterializer(mkAppB(), engineB, controllerB);
+
+    let selfRemovedEvent = null;
+    let deletedPathsSeenOnB = [];
+    const managerA = new SyncChainManager(engineA, net.createTransport(engineA, "12D3KooWDA"));
+    const managerB = new SyncChainManager(engineB, net.createTransport(engineB, "12D3KooWDB"), {
+      onSyncApplied: async (evt) => {
+        if (evt.importResult.deletedPaths?.length) {
+          deletedPathsSeenOnB = evt.importResult.deletedPaths;
+          await matB.deleteVaultFiles(evt.importResult.deletedPaths);
+        }
+        await matB.materializeActiveFiles(ipnsB);
+      },
+      onSelfRemoved: (evt) => {
+        selfRemovedEvent = evt;
+      },
+    });
+
+    const salt = generateChainSaltHex();
+    await managerA.connect({ topic: "del-test", deviceIpns: ipnsA, deviceName: "PC", chainSaltHex: salt }, { password: "pw" });
+    await managerB.connect({ topic: "del-test", deviceIpns: ipnsB, deviceName: "Celular", chainSaltHex: salt }, { password: "pw" });
+
+    // 1. A cria Apagar.md e sincroniza para B
+    await engineA.commitFile("Apagar.md", "conteudo temporario", "init\n\nnote_created\nApagar.md");
+    await managerA.publishCurrentRoot();
+    for (let i = 0; i < 40 && !vaultB.has("Apagar.md"); i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.equal(vaultB.get("Apagar.md"), "conteudo temporario");
+
+    // 2. A apaga Apagar.md e publica -> B arquiva a branch ativa e apaga o .md do vault
+    await new Promise((r) => setTimeout(r, 1100));
+    await engineA.deleteFile("Apagar.md");
+    await managerA.publishCurrentRoot();
+    for (let i = 0; i < 50 && vaultB.has("Apagar.md"); i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.deepEqual(deletedPathsSeenOnB, ["Apagar.md"]);
+    assert.equal(vaultB.has("Apagar.md"), false);
+    assert.equal((await engineB.collectActiveVaultFiles(ipnsB)).length, 0);
+
+    // 3. A remove o IPNS de B -> B recebe peer_removed e dispara onSelfRemoved para sair da cadeia
+    await managerA.removePeer(ipnsB);
+    for (let i = 0; i < 40 && !selfRemovedEvent; i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.ok(selfRemovedEvent);
+    assert.equal(selfRemovedEvent.removedByIpns, ipnsA);
+    assert.equal(selfRemovedEvent.removedByDeviceName, "PC");
+
+    await managerA.disconnect();
+    await managerB.disconnect();
+    await engineA.dispose();
+    await engineB.dispose();
+  });
 });

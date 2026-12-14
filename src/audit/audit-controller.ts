@@ -408,10 +408,26 @@ export class AuditController {
       this.clearOpenGroup(vaultPath);
 
       await this.engine.deleteFile(vaultPath);
-      this.cursors.delete(vaultPath);
-      this.lastCommittedContent.delete(vaultPath);
+      this.clearTrackedStateInternal(vaultPath);
       await this.flushPersistedState();
     });
+  }
+
+  async clearTrackedState(vaultPath: string): Promise<void> {
+    const cutoffSeq = this.drafts.nextSeq();
+    this.drafts.clearStale(vaultPath, cutoffSeq);
+
+    return this.queue.enqueue(async () => {
+      this.drafts.clearStale(vaultPath, cutoffSeq);
+      this.clearTrackedStateInternal(vaultPath);
+      await this.flushPersistedState();
+    });
+  }
+
+  private clearTrackedStateInternal(vaultPath: string): void {
+    this.clearOpenGroup(vaultPath);
+    this.cursors.delete(vaultPath);
+    this.lastCommittedContent.delete(vaultPath);
   }
 
   async getFileAuditState(vaultPath: string): Promise<FileAuditState> {

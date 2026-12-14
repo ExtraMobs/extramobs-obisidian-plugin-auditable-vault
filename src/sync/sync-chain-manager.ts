@@ -72,12 +72,19 @@ export interface FileSyncAppliedEvent {
   blocksFetched: number;
 }
 
+export interface SelfRemovedEvent {
+  removedByIpns: string;
+  removedByDeviceName: string;
+  removedAt: number;
+}
+
 export interface SyncChainEvents {
   onStatusChange?: (status: SyncTransportStatus) => void;
   onSyncApplied?: (event: SyncAppliedEvent) => Promise<void> | void;
   onRootResponse?: (event: RootResponseEvent) => void;
   onFileSyncApplied?: (event: FileSyncAppliedEvent) => Promise<void> | void;
   onPeersChanged?: () => void;
+  onSelfRemoved?: (event: SelfRemovedEvent) => Promise<void> | void;
   onSecurityRejection?: (reason: string, rootCid: string) => void;
 }
 
@@ -431,6 +438,14 @@ export class SyncChainManager {
         break;
       }
       case "peer_removed": {
+        if (body.targetIpns === this.config.deviceIpns) {
+          await this.events.onSelfRemoved?.({
+            removedByIpns: body.senderIpns,
+            removedByDeviceName: body.deviceName || body.senderIpns.slice(0, 12),
+            removedAt: body.removedAt,
+          });
+          return;
+        }
         if (body.targetIpns) {
           const bridge = this.engine.getIpldBridge();
           const changed = bridge.removePeer(body.targetIpns, body.removedAt);

@@ -60,20 +60,27 @@ export class SyncOrchestrator {
     this.syncManager = new SyncChainManager(deps.engine, transport, {
       onSyncApplied: async (evt) => {
         const sc = deps.getSettings().syncChain;
+        const deletedPaths = evt.importResult.deletedPaths ?? [];
+        const deletedCount =
+          deletedPaths.length > 0 ? await deps.materializer.deleteVaultFiles(deletedPaths) : 0;
         const mat = await deps.materializer.materializeActiveFiles(sc.deviceIpns);
         const nonConflictUpdates = (mat.updatedFiles ?? []).filter(
           (f) => !mat.conflicts.includes(f.vaultPath)
         );
         await this.refreshOpenEditors(nonConflictUpdates);
         const hasVaultChanges =
-          mat.createdCount > 0 || mat.updatedCount > 0 || mat.conflicts.length > 0;
+          mat.createdCount > 0 ||
+          mat.updatedCount > 0 ||
+          deletedCount > 0 ||
+          mat.conflicts.length > 0;
         if (hasVaultChanges) {
           const conflictHint =
             mat.conflicts.length > 0
               ? ` (${mat.conflicts.length} conflito(s) no histórico Ctrl+Shift+H)`
               : "";
+          const deleteHint = deletedCount > 0 ? `, ${deletedCount} excluída(s)` : "";
           new Notice(
-            `Sincronização (${evt.deviceName}): ${mat.createdCount} criada(s), ${mat.updatedCount} atualizada(s)${conflictHint}.`
+            `Sincronização (${evt.deviceName}): ${mat.createdCount} criada(s), ${mat.updatedCount} atualizada(s)${deleteHint}${conflictHint}.`
           );
         }
         if (this.activeJoinProgress) {
@@ -109,6 +116,12 @@ export class SyncOrchestrator {
         console.warn("Sincronização rejeitou pacote inválido:", reason);
       },
       onPeersChanged: () => {
+        deps.refreshSettingsTab();
+      },
+      onSelfRemoved: async (evt) => {
+        await this.leaveChain(
+          `Este dispositivo foi removido da cadeia por ${evt.removedByDeviceName}. O repositório local foi mantido.`
+        );
         deps.refreshSettingsTab();
       },
     });
@@ -173,7 +186,7 @@ export class SyncOrchestrator {
     await this.connect(password);
   }
 
-  async leaveChain(): Promise<void> {
+  async leaveChain(customNotice?: string): Promise<void> {
     this.clearTimers();
     await this.syncManager.disconnect();
     this.sessionChainCredentials = null;
@@ -189,7 +202,10 @@ export class SyncOrchestrator {
     sc.knownPeerEndpoints = [];
     this.ipldBridge.setAuth(null);
     await this.deps.savePluginData();
-    new Notice("Dispositivo removido da cadeia de sincronização. O repositório local foi mantido.");
+    new Notice(
+      customNotice ??
+        "Dispositivo removido da cadeia de sincronização. O repositório local foi mantido."
+    );
   }
 
   async initializePassword(password: string): Promise<void> {

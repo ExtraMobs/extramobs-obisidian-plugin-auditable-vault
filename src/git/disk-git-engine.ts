@@ -12,6 +12,7 @@ import {
   parseAuditBranchName,
 } from "./branch-naming";
 import {
+  type BranchReconcileResult,
   collectFileSyncContext,
   findMatchingBranchForFileRequest,
   type IBranchReconcileStrategy,
@@ -175,10 +176,14 @@ export class DiskGitEngine implements IGitAuditEngine {
     return this.queue.enqueue(async () => {
       await this.ensureGitSkeleton();
       const res = await this.ipld.importCar(carBytes);
-      const rebased = await this.autoRebaseConflictFreeBranchesInternal();
-      if (rebased.length > 0) {
+      const reconciled = await this.autoRebaseConflictFreeBranchesInternal();
+      if (reconciled.rebasedBranches.length > 0 || reconciled.deletedPaths.length > 0) {
         const rootCid = await this.ipld.syncRoot();
-        return { ...res, rootCid };
+        return {
+          ...res,
+          rootCid,
+          deletedPaths: reconciled.deletedPaths,
+        };
       }
       return res;
     });
@@ -189,10 +194,14 @@ export class DiskGitEngine implements IGitAuditEngine {
       await this.ensureGitSkeleton();
       const { CID } = await import("multiformats/cid");
       const res = await this.ipld.applyImportedRoot(CID.parse(remoteRootCidString), blocksImported);
-      const rebased = await this.autoRebaseConflictFreeBranchesInternal();
-      if (rebased.length > 0) {
+      const reconciled = await this.autoRebaseConflictFreeBranchesInternal();
+      if (reconciled.rebasedBranches.length > 0 || reconciled.deletedPaths.length > 0) {
         const rootCid = await this.ipld.syncRoot();
-        return { ...res, rootCid };
+        return {
+          ...res,
+          rootCid,
+          deletedPaths: reconciled.deletedPaths,
+        };
       }
       return res;
     });
@@ -212,25 +221,26 @@ export class DiskGitEngine implements IGitAuditEngine {
 
   async autoRebaseConflictFreeBranches(preferredDeviceIpns?: string | null): Promise<string[]> {
     return this.queue.enqueue(async () => {
-      const rebased = await this.autoRebaseConflictFreeBranchesInternal(preferredDeviceIpns);
-      if (rebased.length > 0) {
+      const reconciled = await this.autoRebaseConflictFreeBranchesInternal(preferredDeviceIpns);
+      if (reconciled.rebasedBranches.length > 0 || reconciled.deletedPaths.length > 0) {
         await this.ipld.syncRoot();
       }
-      return rebased;
+      return reconciled.rebasedBranches;
     });
   }
 
   private async autoRebaseConflictFreeBranchesInternal(
     preferredDeviceIpns?: string | null
-  ): Promise<string[]> {
+  ): Promise<BranchReconcileResult> {
     const localIpns = preferredDeviceIpns?.trim() || this.deviceIpns;
-    return this.reconciler.reconcile({
+    const raw = await this.reconciler.reconcile({
       localIpns,
       objects: this.objects,
       refs: this.refs,
       createMergeCommit: ({ vaultPath, content, message, branchName, parentShas }) =>
         this.createAndPointBranchCommit(vaultPath, content, message, branchName, parentShas),
     });
+    return Array.isArray(raw) ? { rebasedBranches: raw, deletedPaths: [] } : raw;
   }
 
   async getFileSyncContext(vaultPath: string): Promise<FileSyncContext> {
