@@ -2,7 +2,11 @@ import { App, Notice, Plugin, PluginSettingTab, Setting } from "obsidian";
 import type { PersistedAuditState } from "../audit/audit-controller";
 import type { SerializedChainCredentials } from "../crypto/chain-auth";
 import type { SyncTransportStatus } from "../sync/sync-transport";
-import { promptChainPassword } from "../ui/chain-password-modal";
+import {
+  confirmLeaveChain,
+  promptChainPassword,
+  promptChainSetup,
+} from "../ui/chain-password-modal";
 
 export interface SyncChainSettings {
   enabled: boolean;
@@ -13,6 +17,12 @@ export interface SyncChainSettings {
   rememberCredentials: boolean;
   savedCredentials: SerializedChainCredentials | null;
   relayMultiaddrs: string[];
+}
+
+export interface SyncChainPeerView {
+  ipnsKey: string;
+  deviceName: string;
+  isCurrent: boolean;
 }
 
 export interface AuditPluginSettings {
@@ -113,11 +123,11 @@ export interface AuditSettingsHost {
   saveSettings(): Promise<void>;
   onAuthorSettingsChanged(authorName: string, authorEmail: string): Promise<void>;
   getSyncChainStatus?(): SyncTransportStatus;
+  getSyncChainPeers?(): SyncChainPeerView[];
   hasActiveSyncCredentials?(): boolean;
-  initializeSyncChainPassword?(password: string): Promise<void>;
+  activateNewSyncChain?(password: string): Promise<void>;
   connectSyncChain?(password?: string): Promise<void>;
-  disconnectSyncChain?(): Promise<void>;
-  syncChainNow?(): Promise<void>;
+  leaveSyncChain?(): Promise<void>;
   copySyncChainInvite?(): Promise<void>;
   joinSyncChainWithInvite?(inviteCode: string, password?: string): Promise<void>;
   persistSessionCredentials?(): Promise<void>;
@@ -125,8 +135,6 @@ export interface AuditSettingsHost {
 }
 
 export class AuditSettingTab extends PluginSettingTab {
-  private inviteInput = "";
-
   constructor(
     app: App,
     plugin: Plugin,
@@ -139,7 +147,18 @@ export class AuditSettingTab extends PluginSettingTab {
     const { containerEl } = this;
     containerEl.empty();
 
-    new Setting(containerEl)
+    this.renderGeneralSection(containerEl);
+    this.renderSyncSection(containerEl);
+    if (this.host.settings.syncChain.enabled) {
+      this.renderAdvancedSection(containerEl);
+    }
+  }
+
+  private renderGeneralSection(containerEl: HTMLElement): void {
+    const section = containerEl.createDiv({ cls: "audit-settings-section" });
+    section.createEl("h3", { text: "Geral", cls: "audit-settings-section-title" });
+
+    new Setting(section)
       .setName("Autor dos commits")
       .setDesc("Nome registrado nos commits de auditoria.")
       .addText((text) =>
@@ -153,7 +172,7 @@ export class AuditSettingTab extends PluginSettingTab {
         })
       );
 
-    new Setting(containerEl)
+    new Setting(section)
       .setName("E-mail do autor")
       .setDesc("E-mail registrado nos commits de auditoria.")
       .addText((text) =>
@@ -167,7 +186,7 @@ export class AuditSettingTab extends PluginSettingTab {
         })
       );
 
-    new Setting(containerEl)
+    new Setting(section)
       .setName("Notificar ao criar bifurcação")
       .setDesc("Exibe um aviso quando uma edição após Ctrl+Z cria uma nova branch de ponta.")
       .addToggle((toggle) =>
@@ -176,57 +195,78 @@ export class AuditSettingTab extends PluginSettingTab {
           await this.host.saveSettings();
         })
       );
-
-    this.renderSyncChainSection(containerEl);
   }
 
-  private renderSyncChainSection(containerEl: HTMLElement): void {
-    containerEl.createEl("h3", { text: "Sincronização" });
+  private renderSyncSection(containerEl: HTMLElement): void {
+    const section = containerEl.createDiv({ cls: "audit-settings-section" });
+    section.createEl("h3", { text: "Sincronização", cls: "audit-settings-section-title" });
 
     const sync = this.host.settings.syncChain;
     const status = this.host.getSyncChainStatus?.() ?? "disconnected";
 
-    new Setting(containerEl)
-      .setName("Ativar sincronização (opcional)")
-      .setDesc(
-        `Sincroniza suas notas e histórico em cadeia entre seus dispositivos. Status atual: ${status}.`
-      )
-      .addToggle((toggle) =>
-        toggle.setValue(sync.enabled).onChange(async (value) => {
-          if (value) {
-            const hasCreds =
-              Boolean(this.host.hasActiveSyncCredentials?.()) || Boolean(sync.savedCredentials);
-            if (!hasCreds) {
-              const pwd = await promptChainPassword(this.app, "setup");
-              if (!pwd) {
-                sync.enabled = false;
+    if (!sync.enabled) {
+      new Setting(section)
+        .setName("Sincronização em cadeia")
+        .setDesc(
+          "Sincronize suas notas e todo o histórico entre seus dispositivos de forma opcional."
+        )
+        .addButton((btn) =>
+          btn
+            .setButtonText("Ativar sincronização")
+            .setCta()
+            .onClick(async () => {
+              const result = await promptChainSetup(this.app);
+              if (!result) return;
+              try {
+                if (result.action === "create") {
+                  await this.host.activateNewSyncChain?.(result.password);
+                } else {
+                  await this.host.joinSyncChainWithInvite?.(
+                    result.inviteCode,
+                    result.password
+                  );
+                }
                 this.display();
-                return;
+              } catch (err) {
+                new Notice(
+                  err instanceof Error ? err.message : "Erro ao ativar a sincronização."
+                );
               }
-              await this.host.initializeSyncChainPassword?.(pwd);
+            })
+        );
+      return;
+    }
+
+    const statusSetting = new Setting(section)
+      .setName("Estado da cadeia")
+      .setDesc(`Sincronização ativa em cadeia (${status}).`);
+
+    if (status !== "connected") {
+      statusSetting.addButton((btn) =>
+        btn
+          .setButtonText("Desbloquear cadeia")
+          .setCta()
+          .onClick(async () => {
+            const hasCreds =
+              Boolean(this.host.hasActiveSyncCredentials?.()) ||
+              Boolean(sync.savedCredentials);
+            const pwd = hasCreds ? undefined : await promptChainPassword(this.app, "unlock");
+            if (!hasCreds && !pwd) return;
+            try {
+              await this.host.connectSyncChain?.(pwd ?? undefined);
+              this.display();
+            } catch (err) {
+              new Notice(
+                err instanceof Error ? err.message : "Erro ao conectar à cadeia."
+              );
             }
-            sync.enabled = true;
-          } else {
-            sync.enabled = false;
-            await this.host.disconnectSyncChain?.();
-          }
-          await this.host.saveSettings();
-          this.display();
-        })
+          })
       );
+    }
 
-    if (!sync.enabled) return;
-
-    const ipnsDesc = document.createDocumentFragment();
-    ipnsDesc.appendText("Exibido no histórico para identificar este aparelho — id IPNS (");
-    const ipnsCode = document.createElement("code");
-    ipnsCode.textContent = sync.deviceIpns || "gerando...";
-    ipnsDesc.appendChild(ipnsCode);
-    ipnsDesc.appendText(").");
-
-    new Setting(containerEl)
+    new Setting(section)
       .setName("Nome deste dispositivo")
-      .setDesc(ipnsDesc)
+      .setDesc("Um nome amigável para o IPNS")
       .addText((text) =>
         text
           .setPlaceholder("Ex.: Meu-PC / SM-S928B")
@@ -237,10 +277,31 @@ export class AuditSettingTab extends PluginSettingTab {
           })
       );
 
-    new Setting(containerEl)
+    new Setting(section)
+      .setName("ID IPNS")
+      .setDesc("Identificador único deste dispositivo na cadeia.")
+      .addText((text) => {
+        text.setValue(sync.deviceIpns || "");
+        text.inputEl.readOnly = true;
+        text.inputEl.addClass("audit-ipns-readonly");
+      })
+      .addExtraButton((btn) =>
+        btn
+          .setIcon("copy")
+          .setTooltip("Copiar ID IPNS")
+          .onClick(async () => {
+            if (!sync.deviceIpns) return;
+            if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+              await navigator.clipboard.writeText(sync.deviceIpns);
+              new Notice("ID IPNS copiado.");
+            }
+          })
+      );
+
+    new Setting(section)
       .setName("Lembrar credencial da cadeia neste dispositivo")
       .setDesc(
-        "Por padrão a chave derivada fica apenas em memória. Ative para reconectar sem redigitar a senha."
+        "Por padrão a chave derivada fica apenas em memória. Ative para reconectar automaticamente."
       )
       .addToggle((toggle) =>
         toggle.setValue(sync.rememberCredentials).onChange(async (value) => {
@@ -255,101 +316,68 @@ export class AuditSettingTab extends PluginSettingTab {
         })
       );
 
-    new Setting(containerEl)
-      .setName("Conectar automaticamente ao abrir o Obsidian")
-      .setDesc("Conecta à cadeia automaticamente ao abrir o cofre quando houver credencial salva.")
-      .addToggle((toggle) =>
-        toggle.setValue(sync.autoConnect).onChange(async (value) => {
-          sync.autoConnect = value;
-          await this.host.saveSettings();
-        })
-      );
-
-    new Setting(containerEl)
-      .setName("Conexão e ações da cadeia")
-      .setDesc("Gerencie a conexão, sincronize manualmente ou copie o convite para outro aparelho.")
+    new Setting(section)
+      .setName("Dispositivos na cadeia")
+      .setDesc("Adicione outro aparelho por convite ou saia da cadeia neste dispositivo.")
       .addButton((btn) =>
         btn
-          .setButtonText(status === "connected" ? "Desconectar" : "Conectar")
+          .setButtonText("Adicionar dispositivo por convite")
           .setCta()
           .onClick(async () => {
             try {
-              if (status === "connected") {
-                await this.host.disconnectSyncChain?.();
-              } else {
-                const hasCreds =
-                  Boolean(this.host.hasActiveSyncCredentials?.()) ||
-                  Boolean(sync.savedCredentials);
-                const pwd = hasCreds
-                  ? undefined
-                  : await promptChainPassword(this.app, "unlock");
-                if (!hasCreds && !pwd) return;
-                await this.host.connectSyncChain?.(pwd ?? undefined);
-              }
-              this.display();
+              await this.host.copySyncChainInvite?.();
             } catch (err) {
-              new Notice(
-                err instanceof Error ? err.message : "Erro ao alterar conexão de sincronização."
-              );
+              new Notice(err instanceof Error ? err.message : "Erro ao gerar convite.");
             }
           })
       )
       .addButton((btn) =>
-        btn.setButtonText("Sincronizar agora").onClick(async () => {
-          try {
-            await this.host.syncChainNow?.();
-          } catch (err) {
-            new Notice(err instanceof Error ? err.message : "Erro ao sincronizar.");
-          }
-        })
-      )
-      .addButton((btn) =>
-        btn.setButtonText("Copiar convite").onClick(async () => {
-          try {
-            await this.host.copySyncChainInvite?.();
-          } catch (err) {
-            new Notice(err instanceof Error ? err.message : "Erro ao gerar convite.");
-          }
-        })
-      );
-
-    new Setting(containerEl)
-      .setName("Entrar em cadeia existente (convite)")
-      .setDesc("Cole o código gerado no primeiro dispositivo e toque em Entrar na cadeia.")
-      .addText((text) =>
-        text
-          .setPlaceholder("extramobs-sync://...")
-          .setValue(this.inviteInput)
-          .onChange((value) => {
-            this.inviteInput = value;
+        btn
+          .setButtonText("Sair")
+          .setWarning()
+          .onClick(async () => {
+            const confirmed = await confirmLeaveChain(this.app);
+            if (!confirmed) return;
+            try {
+              await this.host.leaveSyncChain?.();
+              this.display();
+            } catch (err) {
+              new Notice(
+                err instanceof Error ? err.message : "Erro ao sair da cadeia."
+              );
+            }
           })
-      )
-      .addButton((btn) =>
-        btn.setButtonText("Entrar na cadeia").onClick(async () => {
-          if (!this.inviteInput.trim()) {
-            new Notice("Cole um código de convite primeiro.");
-            return;
-          }
-          const hasCreds =
-            Boolean(this.host.hasActiveSyncCredentials?.()) || Boolean(sync.savedCredentials);
-          const pwd = hasCreds ? undefined : await promptChainPassword(this.app, "unlock");
-          if (!hasCreds && !pwd) return;
-
-          try {
-            await this.host.joinSyncChainWithInvite?.(this.inviteInput, pwd ?? undefined);
-            this.inviteInput = "";
-            this.display();
-          } catch (err) {
-            new Notice(
-              err instanceof Error ? err.message : "Erro ao entrar na cadeia de sincronização."
-            );
-          }
-        })
       );
 
-    containerEl.createEl("h4", { text: "Avançado" });
+    const peers = this.host.getSyncChainPeers?.() ?? [];
+    const peersListEl = section.createDiv({ cls: "audit-sync-peers-list" });
+    if (peers.length === 0) {
+      peersListEl.createDiv({
+        cls: "audit-sync-peer-ipns",
+        text: "Nenhum dispositivo registrado ainda.",
+      });
+    } else {
+      for (const peer of peers) {
+        const row = peersListEl.createDiv({ cls: "audit-sync-peer-item" });
+        row.createSpan({
+          cls: "audit-sync-peer-name",
+          text: peer.isCurrent ? `${peer.deviceName} (Este dispositivo)` : peer.deviceName,
+        });
+        row.createSpan({
+          cls: "audit-sync-peer-ipns",
+          text: peer.ipnsKey,
+        });
+      }
+    }
+  }
 
-    new Setting(containerEl)
+  private renderAdvancedSection(containerEl: HTMLElement): void {
+    const section = containerEl.createDiv({ cls: "audit-settings-section" });
+    section.createEl("h4", { text: "Avançado", cls: "audit-settings-section-title" });
+
+    const sync = this.host.settings.syncChain;
+
+    new Setting(section)
       .setName("Nome do canal")
       .setDesc("Canal usado para escutar a sincronização em cadeia entre seus dispositivos.")
       .addText((text) =>
@@ -362,7 +390,7 @@ export class AuditSettingTab extends PluginSettingTab {
           })
       );
 
-    new Setting(containerEl)
+    new Setting(section)
       .setName("Servidores de apoio (relays opcionais)")
       .setDesc("Um endereço por linha. A conexão direta entre aparelhos é sempre tentada primeiro.")
       .addTextArea((area) =>

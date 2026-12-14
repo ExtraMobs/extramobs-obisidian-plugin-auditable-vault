@@ -366,3 +366,63 @@
     max-height: 76vh;
   }
 }
+
+.audit-settings-section {
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 8px;
+  padding: 14px 16px;
+  margin-bottom: 16px;
+}
+
+.audit-settings-section-title {
+  margin-top: 0;
+  margin-bottom: 10px;
+  font-size: 1.05em;
+  font-weight: 600;
+}
+
+.audit-settings-section .setting-item:last-child {
+  border-bottom: none;
+  padding-bottom: 0;
+}
+
+.audit-ipns-readonly {
+  font-family: var(--font-monospace);
+  font-size: 0.85em;
+  opacity: 0.9;
+}
+
+.audit-sync-peers-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.audit-sync-peer-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 6px;
+  background: var(--background-secondary);
+}
+
+.audit-sync-peer-name {
+  font-weight: 600;
+}
+
+.audit-sync-peer-ipns {
+  font-family: var(--font-monospace);
+  font-size: 0.8em;
+  color: var(--text-muted);
+}
+
+.audit-setup-choice-grid {
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 8px;
+  padding: 10px 14px;
+  margin-bottom: 12px;
+}
