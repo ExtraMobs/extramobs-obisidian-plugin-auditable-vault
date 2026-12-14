@@ -21,6 +21,49 @@ export interface RepoRootPeer {
   ipnsKey: string;
   deviceName: string;
   addedAt: number;
+  lastActiveAt?: number;
+  removedAt?: number;
+}
+
+export function isPeerActive(peer: RepoRootPeer): boolean {
+  const activeTs = peer.lastActiveAt ?? peer.addedAt;
+  return !peer.removedAt || activeTs > peer.removedAt;
+}
+
+export function mergePeerRecord(
+  prev: RepoRootPeer | undefined,
+  next: RepoRootPeer
+): RepoRootPeer {
+  const prevActive = prev ? (prev.lastActiveAt ?? prev.addedAt) : 0;
+  const nextActive = next.lastActiveAt ?? next.addedAt;
+  const lastActiveAt = Math.max(prevActive, nextActive);
+  const addedAt = prev ? Math.min(prev.addedAt, next.addedAt) : next.addedAt;
+  const deviceName =
+    nextActive >= prevActive && next.deviceName
+      ? next.deviceName
+      : prev?.deviceName || next.deviceName;
+
+  let removedAt: number | undefined;
+  if (typeof prev?.removedAt === "number" && typeof next.removedAt === "number") {
+    removedAt = Math.max(prev.removedAt, next.removedAt);
+  } else if (typeof prev?.removedAt === "number") {
+    removedAt = prev.removedAt;
+  } else if (typeof next.removedAt === "number") {
+    removedAt = next.removedAt;
+  }
+
+  const merged: RepoRootPeer = {
+    ipnsKey: next.ipnsKey,
+    deviceName,
+    addedAt,
+  };
+  if (typeof prev?.lastActiveAt === "number" || typeof next.lastActiveAt === "number") {
+    merged.lastActiveAt = lastActiveAt;
+  }
+  if (typeof removedAt === "number") {
+    merged.removedAt = removedAt;
+  }
+  return merged;
 }
 
 export interface IpldRepoRoot {
@@ -54,13 +97,7 @@ function normalizeSortedPeers(peers?: RepoRootPeer[]): RepoRootPeer[] {
   for (const peer of peers) {
     if (!peer.ipnsKey) continue;
     const prev = byIpns.get(peer.ipnsKey);
-    if (!prev || peer.addedAt >= prev.addedAt) {
-      byIpns.set(peer.ipnsKey, {
-        ipnsKey: peer.ipnsKey,
-        deviceName: peer.deviceName,
-        addedAt: peer.addedAt,
-      });
-    }
+    byIpns.set(peer.ipnsKey, mergePeerRecord(prev, peer));
   }
   return Array.from(byIpns.values()).sort((a, b) => a.ipnsKey.localeCompare(b.ipnsKey));
 }
@@ -142,13 +179,24 @@ export function decodeRepoRoot(bytes: Uint8Array): IpldRepoRoot {
 
   const peers = Array.isArray(decoded.peers)
     ? normalizeSortedPeers(
-        decoded.peers.filter(
-          (p): p is RepoRootPeer =>
-            Boolean(p) &&
-            typeof p.ipnsKey === "string" &&
-            typeof p.deviceName === "string" &&
-            typeof p.addedAt === "number"
-        )
+        decoded.peers
+          .filter(
+            (p): p is RepoRootPeer =>
+              Boolean(p) &&
+              typeof p.ipnsKey === "string" &&
+              typeof p.deviceName === "string" &&
+              typeof p.addedAt === "number"
+          )
+          .map((p) => {
+            const mapped: RepoRootPeer = {
+              ipnsKey: p.ipnsKey,
+              deviceName: p.deviceName,
+              addedAt: p.addedAt,
+            };
+            if (typeof p.lastActiveAt === "number") mapped.lastActiveAt = p.lastActiveAt;
+            if (typeof p.removedAt === "number") mapped.removedAt = p.removedAt;
+            return mapped;
+          })
       )
     : undefined;
 

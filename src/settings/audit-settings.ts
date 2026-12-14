@@ -31,6 +31,7 @@ export interface SyncChainPeerView {
   ipnsKey: string;
   deviceName: string;
   isCurrent: boolean;
+  lastActiveAt: number;
 }
 
 export interface AuditPluginSettings {
@@ -183,6 +184,33 @@ export interface AuditSettingsHost {
   joinSyncChainWithInvite?(inviteCode: string, password?: string): Promise<void>;
   persistSessionCredentials?(): Promise<void>;
   clearSavedSyncCredentials?(): Promise<void>;
+  removeSyncChainPeer?(ipnsKey: string): Promise<void>;
+}
+
+function formatLastActive(ts: number, isCurrent: boolean, isConnected: boolean): string {
+  if (isCurrent && isConnected) {
+    return "Ativo agora";
+  }
+  if (!ts || ts <= 0) {
+    return "Atividade desconhecida";
+  }
+  const diffMs = Math.max(0, Date.now() - ts);
+  if (diffMs < 60_000) {
+    return "Ativo agora";
+  }
+  const mins = Math.floor(diffMs / 60_000);
+  if (mins < 60) {
+    return `Última atividade: há ${mins} min`;
+  }
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) {
+    return `Última atividade: há ${hours} h`;
+  }
+  const d = new Date(ts);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `Última atividade: ${pad(d.getDate())}/${pad(d.getMonth() + 1)}/${d.getFullYear()} ${pad(
+    d.getHours()
+  )}:${pad(d.getMinutes())}`;
 }
 
 export class AuditSettingTab extends PluginSettingTab {
@@ -429,16 +457,44 @@ export class AuditSettingTab extends PluginSettingTab {
         text: "Nenhum dispositivo registrado ainda.",
       });
     } else {
+      const isConnected = status === "connected";
       for (const peer of peers) {
         const row = peersListEl.createDiv({ cls: "audit-sync-peer-item" });
-        row.createSpan({
+        const info = row.createDiv({ cls: "audit-sync-peer-info" });
+        const header = info.createDiv({ cls: "audit-sync-peer-header" });
+        header.createSpan({
           cls: "audit-sync-peer-name",
           text: peer.isCurrent ? `${peer.deviceName} (Este dispositivo)` : peer.deviceName,
         });
-        row.createSpan({
+        header.createSpan({
+          cls: "audit-sync-peer-meta",
+          text: formatLastActive(peer.lastActiveAt, peer.isCurrent, isConnected),
+        });
+        info.createSpan({
           cls: "audit-sync-peer-ipns",
           text: peer.ipnsKey,
         });
+
+        if (!peer.isCurrent) {
+          const removeBtn = row.createEl("button", {
+            cls: "audit-sync-peer-remove-btn mod-warning",
+            text: "Remover",
+          });
+          removeBtn.addEventListener("click", () => {
+            removeBtn.disabled = true;
+            void (async () => {
+              try {
+                await this.host.removeSyncChainPeer?.(peer.ipnsKey);
+                this.display();
+              } catch (err) {
+                removeBtn.disabled = false;
+                new Notice(
+                  err instanceof Error ? err.message : "Erro ao remover dispositivo da cadeia."
+                );
+              }
+            })();
+          });
+        }
       }
     }
   }

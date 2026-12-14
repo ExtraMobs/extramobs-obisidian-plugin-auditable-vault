@@ -13,6 +13,8 @@ import { decodeCarV1, encodeCarV1 } from "./car-codec";
 import { gitShaToCid } from "./git-cid";
 import { GitIpldBlockstore } from "./git-ipld-blockstore";
 import {
+  isPeerActive,
+  mergePeerRecord,
   publishRepoRoot,
   readCurrentRootCid,
   readRepoRoot,
@@ -80,9 +82,50 @@ export class IpldRepoBridge {
   registerPeer(peer: RepoRootPeer): void {
     if (!peer.ipnsKey) return;
     const prev = this.peersByIpns.get(peer.ipnsKey);
-    if (!prev || peer.addedAt >= prev.addedAt) {
-      this.peersByIpns.set(peer.ipnsKey, { ...peer });
+    this.peersByIpns.set(peer.ipnsKey, mergePeerRecord(prev, peer));
+  }
+
+  touchPeerActivity(ipnsKey: string, deviceName: string, now = Date.now()): boolean {
+    const cleanIpns = ipnsKey.trim();
+    if (!cleanIpns) return false;
+    const prev = this.peersByIpns.get(cleanIpns);
+    const wasActive = prev ? isPeerActive(prev) : false;
+    const prevActiveTs = prev ? (prev.lastActiveAt ?? prev.addedAt) : 0;
+
+    const merged = mergePeerRecord(prev, {
+      ipnsKey: cleanIpns,
+      deviceName: deviceName.trim() || prev?.deviceName || cleanIpns.slice(0, 12),
+      addedAt: prev?.addedAt ?? now,
+      lastActiveAt: now,
+    });
+    this.peersByIpns.set(cleanIpns, merged);
+
+    if (!prev || !wasActive) return true;
+    if (merged.deviceName !== prev.deviceName) return true;
+    return now - prevActiveTs >= 60_000;
+  }
+
+  removePeer(ipnsKey: string, removedAt = Date.now()): boolean {
+    const cleanIpns = ipnsKey.trim();
+    if (!cleanIpns) return false;
+    const prev = this.peersByIpns.get(cleanIpns);
+    if (prev && typeof prev.removedAt === "number" && prev.removedAt >= removedAt) {
+      return false;
     }
+
+    const updated: RepoRootPeer = prev
+      ? {
+          ...prev,
+          removedAt: Math.max(prev.removedAt ?? 0, removedAt),
+        }
+      : {
+          ipnsKey: cleanIpns,
+          deviceName: cleanIpns.slice(0, 12),
+          addedAt: removedAt,
+          removedAt,
+        };
+    this.peersByIpns.set(cleanIpns, updated);
+    return true;
   }
 
   mergePeers(remotePeers?: RepoRootPeer[]): void {
@@ -92,10 +135,14 @@ export class IpldRepoBridge {
     }
   }
 
-  getPeers(): RepoRootPeer[] {
+  getAllPeerRecords(): RepoRootPeer[] {
     return Array.from(this.peersByIpns.values()).sort((a, b) =>
       a.ipnsKey.localeCompare(b.ipnsKey)
     );
+  }
+
+  getPeers(): RepoRootPeer[] {
+    return this.getAllPeerRecords().filter((p) => isPeerActive(p));
   }
 
   getPeerDisplayName(ipnsKey: string): string | null {
@@ -138,7 +185,7 @@ export class IpldRepoBridge {
       this.refs.readHeadTarget(),
       this.refs.listAllHeadRefs(),
     ]);
-    const peers = this.getPeers();
+    const peers = this.getAllPeerRecords();
 
     // Idempotência: se o RepoRoot atual em disco já reflete exatamente o mesmo HEAD, refs, peers e assinatura válida,
     // reutiliza o mesmo CID sem re-assinar (evita apagar o .cbor que peers remotos estão baixando).
@@ -153,11 +200,18 @@ export class IpldRepoBridge {
       const existingPeers = existing.root.peers ?? [];
       const peersMatch =
         peers.length === existingPeers.length &&
-        peers.every(
-          (p, idx) =>
-            p.ipnsKey === existingPeers[idx]?.ipnsKey &&
-            p.deviceName === existingPeers[idx]?.deviceName
-        );
+        peers.every((p, idx) => {
+          const ep = existingPeers[idx];
+          if (!ep) return false;
+          const pMin = Math.floor((p.lastActiveAt ?? p.addedAt) / 60_000);
+          const epMin = Math.floor((ep.lastActiveAt ?? ep.addedAt) / 60_000);
+          return (
+            p.ipnsKey === ep.ipnsKey &&
+            p.deviceName === ep.deviceName &&
+            (p.removedAt ?? 0) === (ep.removedAt ?? 0) &&
+            pMin === epMin
+          );
+        });
 
       if (refsMatch && peersMatch) {
         if (!this.auth && !existing.root.signature) {

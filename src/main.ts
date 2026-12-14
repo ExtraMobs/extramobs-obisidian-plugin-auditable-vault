@@ -179,6 +179,9 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
       onSecurityRejection: (reason) => {
         console.warn("Sincronização rejeitou pacote inválido:", reason);
       },
+      onPeersChanged: () => {
+        this.settingTab?.display();
+      },
     });
 
     if (settingsDirty) {
@@ -258,11 +261,22 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
       ipnsKey: p.ipnsKey,
       deviceName: p.deviceName || p.ipnsKey.slice(0, 12),
       isCurrent: Boolean(localIpns) && p.ipnsKey === localIpns,
+      lastActiveAt: p.lastActiveAt ?? p.addedAt,
     }));
     return mapped.sort((a, b) => {
       if (a.isCurrent !== b.isCurrent) return a.isCurrent ? -1 : 1;
       return a.deviceName.localeCompare(b.deviceName);
     });
+  }
+
+  async removeSyncChainPeer(ipnsKey: string): Promise<void> {
+    if (this.syncManager) {
+      await this.syncManager.removePeer(ipnsKey);
+    } else if (this.ipldBridge) {
+      this.ipldBridge.removePeer(ipnsKey);
+      await this.ipldBridge.syncRoot();
+    }
+    new Notice("Dispositivo removido da cadeia.");
   }
 
   hasActiveSyncCredentials(): boolean {

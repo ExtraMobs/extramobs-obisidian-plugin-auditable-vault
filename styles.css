@@ -418,10 +418,34 @@
   background: var(--background-secondary);
 }
 
+.audit-sync-peer-info {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+
+.audit-sync-peer-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+}
+
 .audit-sync-peer-name {
   font-weight: 600;
   min-width: 0;
   overflow-wrap: anywhere;
+}
+
+.audit-sync-peer-meta {
+  font-size: 0.78em;
+  color: var(--text-muted);
+}
+
+.audit-sync-peer-remove-btn {
+  flex-shrink: 0;
 }
 
 .audit-sync-peer-ipns {

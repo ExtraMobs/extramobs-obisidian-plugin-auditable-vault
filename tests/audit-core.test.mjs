@@ -2038,9 +2038,10 @@ describe("Encrypted PubSub Protocol (root_request, zero-loop convergence, file_r
     assert.equal((await engineA.collectActiveVaultFiles(ipnsA)).length, 2);
     assert.equal((await engineB.collectActiveVaultFiles(ipnsB)).length, 2);
 
-    // Aguardar estabilização e confirmar que não há ping-pong infinito
-    const settledCount = net.publishedEnvelopes.length;
+    // Aguardar estabilização das publicações em voo e confirmar que não há ping-pong infinito
     await new Promise((r) => setTimeout(r, 80));
+    const settledCount = net.publishedEnvelopes.length;
+    await new Promise((r) => setTimeout(r, 100));
     assert.equal(net.publishedEnvelopes.length, settledCount);
     assert.ok(settledCount - countBefore <= 6);
 
@@ -2068,6 +2069,65 @@ describe("Encrypted PubSub Protocol (root_request, zero-loop convergence, file_r
       filesAAfterMove.some((f) => f.vaultPath === "Pasta/Movida.md" && f.content === "v2 celular movida"),
       true
     );
+
+    await managerA.disconnect();
+    await managerB.disconnect();
+    await engineA.dispose();
+    await engineB.dispose();
+  });
+
+  it("tracks peer lastActiveAt, propagates ghost peer removal to all devices, and allows rejoining when reactivated", async () => {
+    const ipnsA = generateLocalDeviceIpns();
+    const ipnsB = generateLocalDeviceIpns();
+    const ipnsGhost = generateLocalDeviceIpns();
+    const net = createSharedMockNetwork();
+
+    const engineA = new DiskGitEngine({ storage: createInMemoryStorage(), deviceIpns: ipnsA });
+    const engineB = new DiskGitEngine({ storage: createInMemoryStorage(), deviceIpns: ipnsB });
+    await engineA.init();
+    await engineB.init();
+
+    let peersChangedCountB = 0;
+    const managerA = new SyncChainManager(engineA, net.createTransport(engineA, "12D3KooWPA"));
+    const managerB = new SyncChainManager(engineB, net.createTransport(engineB, "12D3KooWPB"), {
+      onPeersChanged: () => {
+        peersChangedCountB++;
+      },
+    });
+
+    const salt = generateChainSaltHex();
+    await managerA.connect({ topic: "ghost-test", deviceIpns: ipnsA, deviceName: "PC", chainSaltHex: salt }, { password: "pw" });
+    await managerB.connect({ topic: "ghost-test", deviceIpns: ipnsB, deviceName: "Celular", chainSaltHex: salt }, { password: "pw" });
+
+    // Registra atividade do dispositivo B e de um IPNS fantasma na cadeia
+    const ghostTs = Date.now() - 120_000;
+    engineA.getIpldBridge().registerPeer({
+      ipnsKey: ipnsGhost,
+      deviceName: "Celular Antigo",
+      addedAt: ghostTs,
+      lastActiveAt: ghostTs,
+    });
+    await managerA.publishCurrentRoot();
+    for (let i = 0; i < 40 && !managerB.getPeers().some((p) => p.ipnsKey === ipnsGhost); i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    const ghostOnB = managerB.getPeers().find((p) => p.ipnsKey === ipnsGhost);
+    assert.ok(ghostOnB);
+    assert.equal(ghostOnB.lastActiveAt, ghostTs);
+
+    // Remover o IPNS fantasma em A propaga para B via peer_removed / RepoRoot
+    await managerA.removePeer(ipnsGhost);
+    for (let i = 0; i < 40 && managerB.getPeers().some((p) => p.ipnsKey === ipnsGhost); i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.equal(managerA.getPeers().some((p) => p.ipnsKey === ipnsGhost), false);
+    assert.equal(managerB.getPeers().some((p) => p.ipnsKey === ipnsGhost), false);
+    assert.ok(peersChangedCountB > 0);
+
+    // Se o dispositivo antigo for reativado com timestamp mais recente que removedAt, volta para a lista
+    const rejoinTs = Date.now() + 1_000;
+    engineB.getIpldBridge().touchPeerActivity(ipnsGhost, "Celular Antigo", rejoinTs);
+    assert.equal(managerB.getPeers().some((p) => p.ipnsKey === ipnsGhost), true);
 
     await managerA.disconnect();
     await managerB.disconnect();

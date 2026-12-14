@@ -8,6 +8,7 @@ import type { DiskGitEngine } from "../git/disk-git-engine";
 import { cidToGitSha } from "../ipld/git-cid";
 import type { ImportCarResult } from "../ipld/ipld-repo-bridge";
 import {
+  isPeerActive,
   repoRootRefsToShaMap,
   verifyRepoRootBytes,
   type RepoRootPeer,
@@ -77,6 +78,7 @@ export interface SyncChainEvents {
   onSyncApplied?: (event: SyncAppliedEvent) => Promise<void> | void;
   onRootResponse?: (event: RootResponseEvent) => void;
   onFileSyncApplied?: (event: FileSyncAppliedEvent) => Promise<void> | void;
+  onPeersChanged?: () => void;
   onSecurityRejection?: (reason: string, rootCid: string) => void;
 }
 
@@ -123,6 +125,13 @@ type PubSubMessageBody =
       branchName: string;
       branchCid: string;
       rootCid: string | null;
+    }
+  | {
+      type: "peer_removed";
+      targetIpns: string;
+      removedAt: number;
+      senderIpns: string;
+      deviceName: string;
     };
 
 const INVITE_PREFIX = "extramobs-sync://";
@@ -285,11 +294,11 @@ export class SyncChainManager {
     };
 
     bridge.setAuth(auth);
-    bridge.registerPeer({
-      ipnsKey: config.deviceIpns,
-      deviceName: config.deviceName || "Obsidian",
-      addedAt: Date.now(),
-    });
+    bridge.touchPeerActivity(
+      config.deviceIpns,
+      config.deviceName || "Obsidian",
+      Date.now()
+    );
     await bridge.syncRoot();
 
     this.events.onStatusChange?.("connecting");
@@ -420,6 +429,26 @@ export class SyncChainManager {
       addedAt: Date.now(),
     });
     await bridge.syncRoot();
+  }
+
+  async removePeer(targetIpns: string): Promise<void> {
+    const cleanTarget = targetIpns.trim();
+    if (!cleanTarget) return;
+    const bridge = this.engine.getIpldBridge();
+    const removedAt = Date.now();
+    bridge.removePeer(cleanTarget, removedAt);
+    await bridge.syncRoot();
+    if (this.config && this.auth && this.transport.getStatus() === "connected") {
+      await this.publishSecureMessage({
+        type: "peer_removed",
+        targetIpns: cleanTarget,
+        removedAt,
+        senderIpns: this.config.deviceIpns,
+        deviceName: this.config.deviceName || "Obsidian",
+      });
+      await this.publishCurrentRoot();
+    }
+    this.events.onPeersChanged?.();
   }
 
   async getInviteCode(): Promise<string> {
@@ -596,6 +625,16 @@ export class SyncChainManager {
     const body = await this.openEnvelope(envelope);
     if (!body || !this.config) return;
 
+    if (body.senderIpns && body.senderIpns !== this.config.deviceIpns) {
+      const bridge = this.engine.getIpldBridge();
+      bridge.touchPeerActivity(
+        body.senderIpns,
+        body.deviceName || "Obsidian",
+        envelope.timestamp || Date.now()
+      );
+      this.events.onPeersChanged?.();
+    }
+
     switch (body.type) {
       case "root_announce": {
         if (body.senderIpns === this.config.deviceIpns) return;
@@ -619,6 +658,17 @@ export class SyncChainManager {
       }
       case "file_response": {
         this.enqueueFileResponse(body);
+        break;
+      }
+      case "peer_removed": {
+        if (body.targetIpns) {
+          const bridge = this.engine.getIpldBridge();
+          const changed = bridge.removePeer(body.targetIpns, body.removedAt);
+          if (changed) {
+            await bridge.syncRoot();
+            this.events.onPeersChanged?.();
+          }
+        }
         break;
       }
     }
@@ -656,12 +706,18 @@ export class SyncChainManager {
     const remoteRefs = repoRootRefsToShaMap(verification.root);
     const localRefs = await bridge.listHeadRefs();
     const remotePeers = verification.root.peers ?? [];
-    const localPeers = bridge.getPeers();
+    const localAllPeers = bridge.getAllPeerRecords();
 
-    const localPeersByIpns = new Map(localPeers.map((p) => [p.ipnsKey, p]));
+    const localPeersByIpns = new Map(localAllPeers.map((p) => [p.ipnsKey, p]));
     let remoteHasNewPeers = remotePeers.some((rp) => {
       const lp = localPeersByIpns.get(rp.ipnsKey);
-      return !lp || (rp.addedAt > lp.addedAt && rp.deviceName !== lp.deviceName);
+      if (!lp) return true;
+      if ((rp.removedAt ?? 0) > (lp.removedAt ?? 0)) return true;
+      const rpActive = rp.lastActiveAt ?? rp.addedAt;
+      const lpActive = lp.lastActiveAt ?? lp.addedAt;
+      if (isPeerActive(rp) !== isPeerActive(lp) && rpActive > (lp.removedAt ?? 0)) return true;
+      if (rp.deviceName !== lp.deviceName && rpActive >= lpActive) return true;
+      return rpActive - lpActive >= 60_000;
     });
     if (senderMeta?.senderIpns && !localPeersByIpns.has(senderMeta.senderIpns)) {
       remoteHasNewPeers = true;
@@ -685,9 +741,18 @@ export class SyncChainManager {
 
     if (!remoteHasNewRefs && !remoteHasNewPeers) {
       if (this.config && this.transport.getStatus() === "connected" && localCid) {
-        const remoteHasUs = remotePeers.some((p) => p.ipnsKey === this.config!.deviceIpns);
+        const remotePeersByIpns = new Map(remotePeers.map((p) => [p.ipnsKey, p]));
+        const remoteHasUs = remotePeers.some(
+          (p) => p.ipnsKey === this.config!.deviceIpns && isPeerActive(p)
+        );
+        const localHasPeerDiff = localAllPeers.some((lp) => {
+          const rp = remotePeersByIpns.get(lp.ipnsKey);
+          if (!rp) return true;
+          return (lp.removedAt ?? 0) > (rp.removedAt ?? 0);
+        });
         const weHaveDiffForRemote =
           !remoteHasUs ||
+          localHasPeerDiff ||
           Object.keys(localRefs).some((refName) => remoteRefs[refName] !== localRefs[refName]);
         if (weHaveDiffForRemote && this.announcedForRemote.get(remoteCidStr) !== localCid) {
           this.announcedForRemote.set(remoteCidStr, localCid);
