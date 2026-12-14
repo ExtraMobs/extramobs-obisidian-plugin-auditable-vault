@@ -1,6 +1,7 @@
 export interface AuditCommit {
   sha: string;
   parentSha: string | null;
+  parentShas?: string[];
   message: string;
   timestamp: string;
   author: string;

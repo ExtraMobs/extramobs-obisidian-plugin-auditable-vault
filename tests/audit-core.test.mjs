@@ -2203,10 +2203,11 @@ describe("Encrypted PubSub Protocol (root_request, zero-loop convergence, file_r
     const stateB = await controllerB.getFileAuditState("Nota.md");
     assert.equal(stateA.activeCommitSha, stateB.activeCommitSha);
 
-    // 3. Edição concorrente divergente (conflito real): A e B editam v2 offline -> NÃO sobrescreve e preserva conflito
+    // 3. Edição concorrente divergente: cria commit de merge de 2 pais mantendo a edição mais recente (v3-celular)
     await managerA.disconnect();
     await managerB.disconnect();
     await controllerA.commitSnapshot("Nota.md", "v3-pc", "edit\n\ngroup_closed");
+    await new Promise((r) => setTimeout(r, 1100));
     await controllerB.commitSnapshot("Nota.md", "v3-celular", "edit\n\ngroup_closed");
     vaultA.set("Nota.md", "v3-pc");
     vaultB.set("Nota.md", "v3-celular");
@@ -2214,15 +2215,62 @@ describe("Encrypted PubSub Protocol (root_request, zero-loop convergence, file_r
     await managerA.connect({ topic: "rebase-test", deviceIpns: ipnsA, deviceName: "PC", chainSaltHex: salt }, { password: "pw" });
     await managerB.connect({ topic: "rebase-test", deviceIpns: ipnsB, deviceName: "Celular", chainSaltHex: salt }, { password: "pw" });
 
-    for (let i = 0; i < 50; i++) {
+    for (let i = 0; i < 60; i++) {
       const filesA = await engineA.collectActiveVaultFiles(ipnsA);
-      if (filesA[0]?.hasOtherDeviceVersions) break;
+      const filesB = await engineB.collectActiveVaultFiles(ipnsB);
+      if (filesA[0]?.content === "v3-celular" && filesA[0]?.commitSha === filesB[0]?.commitSha) break;
       await new Promise((r) => setTimeout(r, 15));
     }
-    const conflictFilesA = await engineA.collectActiveVaultFiles(ipnsA);
-    assert.equal(conflictFilesA[0]?.hasOtherDeviceVersions, true);
     await matA.materializeActiveFiles(ipnsA);
-    assert.equal(vaultA.get("Nota.md"), "v3-pc");
+    await matB.materializeActiveFiles(ipnsB);
+    assert.equal(vaultA.get("Nota.md"), "v3-celular");
+    assert.equal(vaultB.get("Nota.md"), "v3-celular");
+
+    const mergedStateA = await controllerA.getFileAuditState("Nota.md");
+    const mergedStateB = await controllerB.getFileAuditState("Nota.md");
+    assert.equal(mergedStateA.activeCommitSha, mergedStateB.activeCommitSha);
+    const mergeParents = await engineA.getObjectStore().getCommitParents(mergedStateA.activeCommitSha);
+    assert.equal(mergeParents.length, 2);
+
+    // Grafo de commits deve ligar ambos os pais ao commit de merge
+    const branchesAfterMerge = await engineA.listBranches("Nota.md");
+    const logsMap = new Map();
+    for (const br of branchesAfterMerge) {
+      logsMap.set(br.name, await engineA.getLog(br.name));
+    }
+    const graph = buildCommitGraph(branchesAfterMerge, logsMap, ipnsA);
+    const mergeEdges = graph.edges.filter((e) => {
+      const targetNode = graph.nodes.find((n) => n.row === e.toRow && n.lane === e.toLane);
+      return targetNode?.commit.sha === mergedStateA.activeCommitSha;
+    });
+    assert.equal(mergeEdges.length, 2);
+
+    // 4. Mesmo quando o conteúdo editado offline é idêntico, cria commit de merge unindo as duas bifurcações
+    await managerA.disconnect();
+    await managerB.disconnect();
+    await controllerA.commitSnapshot("Nota.md", "v4-igual", "edit\n\ngroup_closed");
+    await new Promise((r) => setTimeout(r, 1100));
+    await controllerB.commitSnapshot("Nota.md", "v4-igual", "edit\n\ngroup_closed");
+    const preIdenticalShaA = (await controllerA.getFileAuditState("Nota.md")).activeCommitSha;
+    const preIdenticalShaB = (await controllerB.getFileAuditState("Nota.md")).activeCommitSha;
+    assert.notEqual(preIdenticalShaA, preIdenticalShaB);
+
+    await managerA.connect({ topic: "rebase-test", deviceIpns: ipnsA, deviceName: "PC", chainSaltHex: salt }, { password: "pw" });
+    await managerB.connect({ topic: "rebase-test", deviceIpns: ipnsB, deviceName: "Celular", chainSaltHex: salt }, { password: "pw" });
+
+    for (let i = 0; i < 60; i++) {
+      const filesA = await engineA.collectActiveVaultFiles(ipnsA);
+      const filesB = await engineB.collectActiveVaultFiles(ipnsB);
+      const parentsA = filesA[0] ? await engineA.getObjectStore().getCommitParents(filesA[0].commitSha) : [];
+      if (parentsA.length === 2 && filesA[0]?.commitSha === filesB[0]?.commitSha && filesA[0]?.commitSha !== preIdenticalShaA && filesA[0]?.commitSha !== preIdenticalShaB) {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    const identicalFinalA = (await engineA.collectActiveVaultFiles(ipnsA))[0];
+    const identicalFinalB = (await engineB.collectActiveVaultFiles(ipnsB))[0];
+    assert.equal(identicalFinalA.commitSha, identicalFinalB.commitSha);
+    assert.equal((await engineA.getObjectStore().getCommitParents(identicalFinalA.commitSha)).length, 2);
 
     await managerA.disconnect();
     await managerB.disconnect();

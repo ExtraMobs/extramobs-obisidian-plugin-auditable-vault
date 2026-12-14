@@ -299,6 +299,13 @@ export class GitObjectStore {
     return parents;
   }
 
+  async getCommitTimestampSec(commitSha: string): Promise<number> {
+    const raw = await this.readCommitText(commitSha);
+    if (!raw) return 0;
+    const authorLine = raw.match(/^author\s+.+?\s+(\d+)\s+[+-]\d{4}$/m);
+    return authorLine ? Number.parseInt(authorLine[1], 10) : 0;
+  }
+
   async isAncestor(ancestorSha: string, descendantSha: string): Promise<boolean> {
     const target = ancestorSha.trim().toLowerCase();
     const start = descendantSha.trim().toLowerCase();
@@ -332,7 +339,10 @@ export class GitObjectStore {
       const raw = await this.readCommitText(currentSha);
       if (!raw) break;
 
-      const parentMatch = raw.match(/^parent\s+([0-9a-f]{40})/m);
+      const parents: string[] = [];
+      for (const match of raw.matchAll(/^parent\s+([0-9a-f]{40})/gm)) {
+        parents.push(match[1]);
+      }
       const authorLine = raw.match(/^author\s+(.+?)\s+(\d+)\s+([+-]\d{4})$/m);
       const sepIdx = raw.indexOf("\n\n");
       const message = sepIdx !== -1 ? raw.slice(sepIdx + 2).trim() : "";
@@ -347,13 +357,14 @@ export class GitObjectStore {
 
       commits.push({
         sha: currentSha,
-        parentSha: parentMatch ? parentMatch[1] : null,
+        parentSha: parents[0] ?? null,
+        parentShas: parents,
         author,
         timestamp,
         message,
       });
 
-      currentSha = parentMatch ? parentMatch[1] : "";
+      currentSha = parents[0] ?? "";
     }
 
     return commits;

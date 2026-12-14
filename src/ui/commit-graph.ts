@@ -47,6 +47,13 @@ export function getBranchColor(lane: number): string {
   return BRANCH_PALETTE[lane % BRANCH_PALETTE.length];
 }
 
+function getCommitParentShas(commit: AuditCommit): string[] {
+  if (commit.parentShas && commit.parentShas.length > 0) {
+    return commit.parentShas;
+  }
+  return commit.parentSha ? [commit.parentSha] : [];
+}
+
 export function sortBranchesPrioritizingDevice(
   branches: AuditBranch[],
   localDeviceIpns?: string | null
@@ -120,18 +127,21 @@ export function buildCommitGraph(
   const inDegree = new Map<string, number>();
 
   for (const [sha, node] of rawBySha.entries()) {
-    inDegree.set(sha, 0);
+    let parentCount = 0;
     if (!childrenBySha.has(sha)) {
       childrenBySha.set(sha, []);
     }
-    const parentSha = node.commit.parentSha;
-    if (parentSha && rawBySha.has(parentSha)) {
+    const seenParents = new Set<string>();
+    for (const parentSha of getCommitParentShas(node.commit)) {
+      if (!rawBySha.has(parentSha) || seenParents.has(parentSha)) continue;
+      seenParents.add(parentSha);
       if (!childrenBySha.has(parentSha)) {
         childrenBySha.set(parentSha, []);
       }
       childrenBySha.get(parentSha)!.push(sha);
-      inDegree.set(sha, 1);
+      parentCount++;
     }
+    inDegree.set(sha, parentCount);
   }
 
   // Fila ordenada por lane ascendente (mantém a linha principal contínua)
@@ -196,17 +206,18 @@ export function buildCommitGraph(
 
   const edges: GraphEdge[] = [];
   for (const child of nodes) {
-    const parentSha = child.commit.parentSha;
-    if (!parentSha) continue;
-    const parent = nodeBySha.get(parentSha);
-    if (!parent) continue;
+    const parents = getCommitParentShas(child.commit);
+    parents.forEach((parentSha, idx) => {
+      const parent = nodeBySha.get(parentSha);
+      if (!parent) return;
 
-    edges.push({
-      fromRow: parent.row,
-      fromLane: parent.lane,
-      toRow: child.row,
-      toLane: child.lane,
-      color: child.color,
+      edges.push({
+        fromRow: parent.row,
+        fromLane: parent.lane,
+        toRow: child.row,
+        toLane: child.lane,
+        color: idx > 0 && parent.lane !== child.lane ? parent.color : child.color,
+      });
     });
   }
 

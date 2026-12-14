@@ -273,37 +273,131 @@ export class DiskGitEngine implements IGitAuditEngine {
       const localBest = localBranches[0];
       const localEffectiveSha = editByBranch.get(localBest.branchName) ?? localBest.sha;
 
-      const remoteCandidates: string[] = [];
+      let currentLocalSha = localEffectiveSha;
+      let changed = false;
+
+      // 2. Fast-forward quando a ponta remota é descendente direta da ponta local
+      const ffCandidates: string[] = [];
       for (const entry of entries) {
         if (entry.deviceIpns === localIpns) continue;
         const remoteSha = editByBranch.get(entry.branchName) ?? entry.sha;
-        if (remoteSha === localEffectiveSha) continue;
-        if (await this.objects.isAncestor(localEffectiveSha, remoteSha)) {
-          remoteCandidates.push(remoteSha);
+        if (remoteSha === currentLocalSha) continue;
+        if (await this.objects.isAncestor(currentLocalSha, remoteSha)) {
+          ffCandidates.push(remoteSha);
         }
       }
 
-      if (remoteCandidates.length === 0) continue;
+      if (ffCandidates.length > 0) {
+        let targetSha = ffCandidates[0];
+        for (let i = 1; i < ffCandidates.length; i++) {
+          const cand = ffCandidates[i];
+          if (cand !== targetSha && (await this.objects.isAncestor(targetSha, cand))) {
+            targetSha = cand;
+          }
+        }
+        await this.refs.createBranchAt(localBest.branchName, targetSha);
+        const resolved = await this.objects.readSingleMarkdownFileAtCommit(targetSha);
+        if (resolved) {
+          await this.refs.setEditPointer(
+            resolved.vaultPath,
+            localBest.branchName,
+            targetSha,
+            localIpns
+          );
+        }
+        currentLocalSha = targetSha;
+        changed = true;
+      }
 
-      let targetSha = remoteCandidates[0];
-      for (let i = 1; i < remoteCandidates.length; i++) {
-        const cand = remoteCandidates[i];
-        if (cand !== targetSha && (await this.objects.isAncestor(targetSha, cand))) {
-          targetSha = cand;
+      // 3. Merge automático de edições divergentes entre dispositivos (mantém a mais recente
+      //    e cria commit de merge de 2 pais mesmo quando o conteúdo é idêntico)
+      const divergentEntries: Array<{ branchName: string; sha: string; ts: number }> = [];
+      for (const entry of entries) {
+        if (entry.deviceIpns === localIpns) continue;
+        const remoteSha = editByBranch.get(entry.branchName) ?? entry.sha;
+        if (remoteSha === currentLocalSha) continue;
+        const remoteIsDescendant = await this.objects.isAncestor(currentLocalSha, remoteSha);
+        const localIsDescendant = await this.objects.isAncestor(remoteSha, currentLocalSha);
+        if (!remoteIsDescendant && !localIsDescendant) {
+          const ts = await this.objects.getCommitTimestampSec(remoteSha);
+          divergentEntries.push({ branchName: entry.branchName, sha: remoteSha, ts });
         }
       }
 
-      await this.refs.createBranchAt(localBest.branchName, targetSha);
-      const resolved = await this.objects.readSingleMarkdownFileAtCommit(targetSha);
-      if (resolved) {
-        await this.refs.setEditPointer(
-          resolved.vaultPath,
+      divergentEntries.sort((a, b) => {
+        if (b.ts !== a.ts) return b.ts - a.ts;
+        return b.sha.localeCompare(a.sha);
+      });
+
+      for (const remoteEntry of divergentEntries) {
+        if (remoteEntry.sha === currentLocalSha) continue;
+        if (await this.objects.isAncestor(remoteEntry.sha, currentLocalSha)) continue;
+
+        // Se ambos já criaram um commit de merge simultaneamente para os mesmos pais,
+        // converge deterministicamente para o maior SHA sem gerar um 3º merge commit.
+        const remoteParents = await this.objects.getCommitParents(remoteEntry.sha);
+        const localParents = await this.objects.getCommitParents(currentLocalSha);
+        if (remoteParents.length >= 2 && localParents.length >= 2) {
+          let allRemoteParentsKnown = true;
+          for (const rp of remoteParents) {
+            if (!(await this.objects.isAncestor(rp, currentLocalSha))) {
+              allRemoteParentsKnown = false;
+              break;
+            }
+          }
+          if (allRemoteParentsKnown) {
+            if (remoteEntry.sha > currentLocalSha) {
+              await this.refs.createBranchAt(localBest.branchName, remoteEntry.sha);
+              const resolvedWinner = await this.objects.readSingleMarkdownFileAtCommit(
+                remoteEntry.sha
+              );
+              if (resolvedWinner) {
+                await this.refs.setEditPointer(
+                  resolvedWinner.vaultPath,
+                  localBest.branchName,
+                  remoteEntry.sha,
+                  localIpns
+                );
+              }
+              currentLocalSha = remoteEntry.sha;
+              changed = true;
+            }
+            continue;
+          }
+        }
+
+        const localTs = await this.objects.getCommitTimestampSec(currentLocalSha);
+        const remoteWins =
+          remoteEntry.ts > localTs ||
+          (remoteEntry.ts === localTs && remoteEntry.sha > currentLocalSha);
+
+        const resolvedLocal = await this.objects.readSingleMarkdownFileAtCommit(currentLocalSha);
+        const resolvedRemote = await this.objects.readSingleMarkdownFileAtCommit(remoteEntry.sha);
+        const winning = remoteWins
+          ? (resolvedRemote ?? resolvedLocal)
+          : (resolvedLocal ?? resolvedRemote);
+        if (!winning) continue;
+
+        const mergeSha = await this.createAndPointBranchCommit(
+          normalizeVaultPath(winning.vaultPath),
+          winning.content,
+          formatCommitMessage("merge", "conflict_merged", remoteEntry.branchName),
           localBest.branchName,
-          targetSha,
+          [currentLocalSha, remoteEntry.sha]
+        );
+        await this.refs.setEditPointer(
+          winning.vaultPath,
+          localBest.branchName,
+          mergeSha,
           localIpns
         );
+        currentLocalSha = mergeSha;
+        changed = true;
       }
-      rebased.push(localBest.branchName);
+
+      if (changed) {
+        rebased.push(localBest.branchName);
+      }
     }
 
     return rebased;

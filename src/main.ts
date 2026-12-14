@@ -50,6 +50,8 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
   private syncManager: SyncChainManager | null = null;
   private sessionChainCredentials: SerializedChainCredentials | null = null;
   private autoSyncTimer: number | null = null;
+  private idleSealTimer: number | null = null;
+  private idleSealPath: string | null = null;
   private lastActiveMdPath: string | null = null;
   private readonly lastFileRequestAt = new Map<string, number>();
   private lastAppResumeAt = 0;
@@ -206,6 +208,7 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
   }
 
   async onunload(): Promise<void> {
+    this.clearIdleSealTimer();
     if (this.autoSyncTimer !== null) {
       window.clearTimeout(this.autoSyncTimer);
       this.autoSyncTimer = null;
@@ -290,6 +293,7 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
   }
 
   async leaveSyncChain(): Promise<void> {
+    this.clearIdleSealTimer();
     if (this.autoSyncTimer !== null) {
       window.clearTimeout(this.autoSyncTimer);
       this.autoSyncTimer = null;
@@ -541,6 +545,7 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
               this.notifyBifurcation(branchName);
             }
           );
+          this.scheduleIdleSealAndPublish(vaultPath, 1_500);
         },
         onGroupBoundary: (vaultPath, closedContent, nextContent) => {
           void this.handleGroupBoundary(vaultPath, closedContent, nextContent);
@@ -729,6 +734,43 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
     }
   }
 
+  private clearIdleSealTimer(): void {
+    if (this.idleSealTimer !== null) {
+      window.clearTimeout(this.idleSealTimer);
+      this.idleSealTimer = null;
+    }
+    this.idleSealPath = null;
+  }
+
+  private scheduleIdleSealAndPublish(vaultPath: string, delayMs = 1_500): void {
+    if (this.idleSealTimer !== null) {
+      window.clearTimeout(this.idleSealTimer);
+    }
+    this.idleSealPath = vaultPath;
+    this.idleSealTimer = window.setTimeout(() => {
+      const targetPath = this.idleSealPath;
+      this.idleSealTimer = null;
+      this.idleSealPath = null;
+      if (!targetPath || !this.controller) return;
+      void (async () => {
+        try {
+          await this.controller?.closeEditGroup(
+            targetPath,
+            undefined,
+            formatCommitMessage("edit", "group_closed"),
+            (branchName) => this.notifyBifurcation(branchName)
+          );
+          await this.controller?.waitForIdle();
+          if (this.settings.syncChain.enabled && this.syncManager?.getStatus() === "connected") {
+            await this.syncManager.syncNow();
+          }
+        } catch {
+          // erro transitório não interrompe edição local
+        }
+      })();
+    }, delayMs);
+  }
+
   private scheduleAutoSyncPublish(delayMs = 600): void {
     if (!this.settings.syncChain.enabled || this.syncManager?.getStatus() !== "connected") {
       return;
@@ -784,7 +826,8 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
     await this.controller.recordGroupBoundary(vaultPath, closedContent, nextContent, (branchName) => {
       this.notifyBifurcation(branchName);
     });
-    this.scheduleAutoSyncPublish();
+    this.scheduleAutoSyncPublish(400);
+    this.scheduleIdleSealAndPublish(vaultPath, 1_500);
   }
 
   private async flushActiveEditor(reason: string): Promise<void> {
@@ -792,6 +835,9 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
     const file = mdView?.file;
     if (!mdView || !isMarkdownFile(file) || !this.controller) return;
 
+    if (this.idleSealPath === file.path) {
+      this.clearIdleSealTimer();
+    }
     const content = mdView.editor.getValue();
     await this.controller.ensureFileTracked(file.path, content);
     await this.controller.closeEditGroup(file.path, content, reason, (branchName) => {

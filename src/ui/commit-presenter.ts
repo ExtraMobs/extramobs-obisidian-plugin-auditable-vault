@@ -26,6 +26,7 @@ const DETAIL_DISPLAY_TEXT: Record<CommitDetailCode | "unknown", string> = {
   before_undo: "Salvo antes de desfazer",
   note_renamed: "Nota renomeada",
   note_deleted: "Nota excluída",
+  conflict_merged: "Merge automático entre dispositivos",
   unknown: "Evento desconhecido",
 };
 

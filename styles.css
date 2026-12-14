@@ -160,6 +160,11 @@
   color: var(--color-red, #ef4444);
 }
 
+.audit-badge.is-group-merge {
+  background-color: color-mix(in srgb, var(--color-cyan, #06b6d4) 18%, transparent);
+  color: var(--color-cyan, #06b6d4);
+}
+
 .audit-badge.is-group-unknown {
   background-color: var(--background-secondary);
   color: var(--text-muted);
