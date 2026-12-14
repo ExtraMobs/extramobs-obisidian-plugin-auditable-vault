@@ -1,6 +1,6 @@
 import { AsyncSerialQueue } from "../core/async-queue";
 import type { IBlockTransform } from "../crypto/block-transform";
-import { IpldRepoBridge, type ImportCarResult } from "../ipld/ipld-repo-bridge";
+import { IpldRepoBridge, type ImportCarResult, type MergeRefsResult } from "../ipld/ipld-repo-bridge";
 import {
   EDIT_BRANCH_PREFIX,
   formatArchivedBranchName,
@@ -9,7 +9,7 @@ import {
   normalizeVaultPath,
   parseAuditBranchName,
 } from "./branch-naming";
-import { formatCommitMessage } from "./commit-message";
+import { formatCommitMessage, parseCommitMessage } from "./commit-message";
 import { GitObjectStore } from "./git-object-store";
 import { GitRefStore } from "./git-ref-store";
 import type { IBinaryStorageAdapter } from "./storage-adapter";
@@ -39,6 +39,20 @@ export interface MaterializedVaultFile {
   branchName: string;
   commitSha: string;
   hasOtherDeviceVersions: boolean;
+}
+
+export interface FileSyncContext {
+  filePath: string;
+  branchName: string | null;
+  branchCid: string | null;
+  renameHistory: string[];
+}
+
+export interface MatchedFileBranch {
+  filePath: string;
+  branchName: string;
+  tipSha: string;
+  branchCid: string;
 }
 
 const UTF8_ENCODER = new TextEncoder();
@@ -159,6 +173,158 @@ export class DiskGitEngine implements IGitAuditEngine {
       await this.ensureGitSkeleton();
       const { CID } = await import("multiformats/cid");
       return this.ipld.applyImportedRoot(CID.parse(remoteRootCidString), blocksImported);
+    });
+  }
+
+  async applyImportedBranchRef(branchName: string, tipSha: string): Promise<MergeRefsResult> {
+    return this.queue.enqueue(async () => {
+      await this.ensureGitSkeleton();
+      const mergedRefs = await this.ipld.mergeRemoteRefs({
+        [`refs/heads/${branchName}`]: tipSha,
+      });
+      await this.ipld.syncRoot();
+      return mergedRefs;
+    });
+  }
+
+  async getFileSyncContext(vaultPath: string): Promise<FileSyncContext> {
+    return this.queue.enqueue(async () => {
+      const normalized = normalizeVaultPath(vaultPath);
+      const editMatches = await this.refs.findEditBranches(normalized, this.deviceIpns);
+      let branchName: string | null = null;
+      let tipSha: string | null = null;
+
+      if (editMatches.length > 0) {
+        const latestEdit = editMatches[editMatches.length - 1];
+        branchName = latestEdit.targetBranch;
+        tipSha = latestEdit.tipSha;
+      } else {
+        const branches = await this.refs.listBranches(normalized, this.deviceIpns);
+        if (branches.length > 0) {
+          const topNs = branches[0].deviceIpns ?? null;
+          const inTopNs = branches.filter((b) => (b.deviceIpns ?? null) === topNs);
+          const best = inTopNs[inTopNs.length - 1];
+          branchName = best.name;
+          tipSha = best.tipSha;
+        }
+      }
+
+      const renameHistory = new Set<string>();
+      if (branchName) {
+        const log = await this.getLogInternal(branchName, 50);
+        for (const entry of log) {
+          const parsed = parseCommitMessage(entry.message);
+          if (
+            parsed.group === "rename" &&
+            parsed.detail === "note_renamed" &&
+            parsed.context &&
+            parsed.context.includes(" -> ")
+          ) {
+            const [oldRaw, newRaw] = parsed.context.split(" -> ");
+            for (const rawPath of [oldRaw, newRaw]) {
+              const p = rawPath ? normalizeVaultPath(rawPath.trim()) : "";
+              if (p && p !== normalized) {
+                renameHistory.add(p);
+              }
+            }
+          }
+        }
+      }
+
+      return {
+        filePath: normalized,
+        branchName,
+        branchCid: tipSha ? this.ipld.getCommitCid(tipSha).toString() : null,
+        renameHistory: Array.from(renameHistory),
+      };
+    });
+  }
+
+  async findBranchForFileRequest(
+    filePath: string,
+    renameHistory: string[] = []
+  ): Promise<MatchedFileBranch | null> {
+    return this.queue.enqueue(async () => {
+      const candidates: string[] = [];
+      const seen = new Set<string>();
+      for (const raw of [filePath, ...renameHistory]) {
+        const norm = normalizeVaultPath(raw);
+        if (norm && !seen.has(norm)) {
+          seen.add(norm);
+          candidates.push(norm);
+        }
+      }
+
+      const resolveCandidate = async (targetPath: string): Promise<MatchedFileBranch | null> => {
+        const editMatches = await this.refs.findEditBranches(targetPath, this.deviceIpns);
+        let branchName: string | null = null;
+        let tipSha: string | null = null;
+
+        if (editMatches.length > 0) {
+          const latestEdit = editMatches[editMatches.length - 1];
+          branchName = latestEdit.targetBranch;
+          tipSha = latestEdit.tipSha;
+        } else {
+          const branches = await this.refs.listBranches(targetPath, this.deviceIpns);
+          if (branches.length > 0) {
+            const topNs = branches[0].deviceIpns ?? null;
+            const inTopNs = branches.filter((b) => (b.deviceIpns ?? null) === topNs);
+            const best = inTopNs[inTopNs.length - 1];
+            branchName = best.name;
+            tipSha = best.tipSha;
+          }
+        }
+
+        if (!branchName || !tipSha) return null;
+        const resolved = await this.objects.readSingleMarkdownFileAtCommit(tipSha);
+        return {
+          filePath: resolved?.vaultPath ?? targetPath,
+          branchName,
+          tipSha,
+          branchCid: this.ipld.getCommitCid(tipSha).toString(),
+        };
+      };
+
+      // Primeiro verifica se algum caminho solicitado foi renomeado/movido para uma branch mais recente
+      const allRefs = await this.refs.listAllHeadRefs();
+      for (const [refName, rawTipSha] of Object.entries(allRefs)) {
+        if (!refName.startsWith("refs/heads/")) continue;
+        const branch = refName.slice("refs/heads/".length);
+        if (branch.startsWith("deleted-") || branch.startsWith(EDIT_BRANCH_PREFIX)) continue;
+        const log = await this.getLogInternal(branch, 30);
+        for (const entry of log) {
+          const parsed = parseCommitMessage(entry.message);
+          if (
+            parsed.group === "rename" &&
+            parsed.detail === "note_renamed" &&
+            parsed.context &&
+            parsed.context.includes(" -> ")
+          ) {
+            const [oldRaw, newRaw] = parsed.context.split(" -> ");
+            const oldNorm = oldRaw ? normalizeVaultPath(oldRaw.trim()) : "";
+            const newNorm = newRaw ? normalizeVaultPath(newRaw.trim()) : "";
+            if ((oldNorm && seen.has(oldNorm)) || (newNorm && seen.has(newNorm))) {
+              const targetPath = newNorm || oldNorm;
+              const editSha = allRefs[`refs/heads/${EDIT_BRANCH_PREFIX}${branch}`];
+              const tipSha = editSha ?? rawTipSha;
+              const resolved = await this.objects.readSingleMarkdownFileAtCommit(tipSha);
+              return {
+                filePath: resolved?.vaultPath ?? targetPath,
+                branchName: branch,
+                tipSha,
+                branchCid: this.ipld.getCommitCid(tipSha).toString(),
+              };
+            }
+          }
+        }
+      }
+
+      for (const cand of candidates) {
+        const direct = await resolveCandidate(cand);
+        if (direct) return direct;
+      }
+
+      return null;
     });
   }
 

@@ -23,12 +23,10 @@ import { DAG_CBOR_CODEC, extractGitObjectLinks, GIT_RAW_CODEC } from "../ipld/gi
 import type { GitIpldBlockstore } from "../ipld/git-ipld-blockstore";
 import type {
   ISyncTransport,
-  SyncAnnouncement,
-  SyncAnnouncementListener,
+  SecurePubSubEnvelope,
+  SyncEnvelopeListener,
   SyncNetworkStats,
   SyncPeerSubscribedListener,
-  SyncRequestListener,
-  SyncRequestMessage,
   SyncRootDiscoveredListener,
   SyncTransportStartConfig,
   SyncTransportStatus,
@@ -256,8 +254,8 @@ export class HeliaP2pTransport implements ISyncTransport {
   private rootIdentity: { privateKey: ChainIpnsKey; libp2pCid: CID } | null = null;
   private readonly discoveredPeers = new Map<string, string[]>();
   private readonly peerDialCooldownUntil = new Map<string, number>();
-  private readonly listeners = new Set<SyncAnnouncementListener>();
-  private readonly requestListeners = new Set<SyncRequestListener>();
+  private readonly pendingPeerSubTimers = new Map<string, number>();
+  private readonly envelopeListeners = new Set<SyncEnvelopeListener>();
   private readonly peerSubListeners = new Set<SyncPeerSubscribedListener>();
   private readonly rootDiscoveredListeners = new Set<SyncRootDiscoveredListener>();
   private messageHandler: ((evt: Event) => void) | null = null;
@@ -302,17 +300,10 @@ export class HeliaP2pTransport implements ISyncTransport {
     };
   }
 
-  onAnnouncement(listener: SyncAnnouncementListener): () => void {
-    this.listeners.add(listener);
+  onEnvelope(listener: SyncEnvelopeListener): () => void {
+    this.envelopeListeners.add(listener);
     return () => {
-      this.listeners.delete(listener);
-    };
-  }
-
-  onSyncRequest(listener: SyncRequestListener): () => void {
-    this.requestListeners.add(listener);
-    return () => {
-      this.requestListeners.delete(listener);
+      this.envelopeListeners.delete(listener);
     };
   }
 
@@ -453,42 +444,23 @@ export class HeliaP2pTransport implements ISyncTransport {
         if (!detail || detail.topic !== channel || !detail.data) return;
         try {
           const parsed = JSON.parse(UTF8_DECODER.decode(detail.data)) as Record<string, unknown>;
-          if (parsed.type === "sync_request") {
-            if (
-              typeof parsed.chainFingerprint === "string" &&
-              typeof parsed.senderIpns === "string" &&
-              typeof parsed.deviceName === "string" &&
-              typeof parsed.timestamp === "number" &&
-              typeof parsed.nonce === "string" &&
-              parsed.signature &&
-              typeof parsed.signature === "object"
-            ) {
-              const req = parsed as unknown as SyncRequestMessage;
-              for (const listener of this.requestListeners) {
-                listener(req);
-              }
-            }
-            return;
-          }
-
           if (
-            typeof parsed.rootCid === "string" &&
-            typeof parsed.senderIpns === "string" &&
-            typeof parsed.deviceName === "string"
+            parsed.v === 1 &&
+            typeof parsed.chainFingerprint === "string" &&
+            typeof parsed.timestamp === "number" &&
+            typeof parsed.nonce === "string" &&
+            typeof parsed.ivB64 === "string" &&
+            typeof parsed.ciphertextB64 === "string" &&
+            parsed.signature &&
+            typeof parsed.signature === "object"
           ) {
-            const ann: SyncAnnouncement = {
-              topic: config.topic,
-              rootCid: parsed.rootCid,
-              senderIpns: parsed.senderIpns,
-              deviceName: parsed.deviceName,
-              timestamp: typeof parsed.timestamp === "number" ? parsed.timestamp : Date.now(),
-            };
-            for (const listener of this.listeners) {
-              listener(ann);
+            const envelope = parsed as unknown as SecurePubSubEnvelope;
+            for (const listener of this.envelopeListeners) {
+              listener(envelope);
             }
           }
         } catch {
-          // ignore malformed announcement
+          // ignore malformed or non-envelope message
         }
       };
 
@@ -505,9 +477,16 @@ export class HeliaP2pTransport implements ISyncTransport {
         );
         if (subscribedHere && detail.peerId) {
           const remoteId = detail.peerId.toString();
-          for (const listener of this.peerSubListeners) {
-            listener(remoteId);
-          }
+          if (this.pendingPeerSubTimers.has(remoteId)) return;
+          // Aguarda 1.5s para o heartbeat do GossipSub concluir o GRAFT do mesh antes do primeiro envio
+          const timer = globalThis.setTimeout(() => {
+            this.pendingPeerSubTimers.delete(remoteId);
+            if (!this.helia || this.status !== "connected") return;
+            for (const listener of this.peerSubListeners) {
+              listener(remoteId);
+            }
+          }, 1_500) as unknown as number;
+          this.pendingPeerSubTimers.set(remoteId, timer);
         }
       };
 
@@ -691,7 +670,7 @@ export class HeliaP2pTransport implements ISyncTransport {
     this.status = "disconnected";
   }
 
-  async publishAnnouncement(announcement: SyncAnnouncement): Promise<void> {
+  async publishEnvelope(envelope: SecurePubSubEnvelope): Promise<void> {
     if (!this.helia || !this.subscribedTopic) {
       throw new Error("HeliaP2pTransport não conectado.");
     }
@@ -699,19 +678,7 @@ export class HeliaP2pTransport implements ISyncTransport {
     const pubsub = (this.helia.libp2p.services as Record<string, unknown>).pubsub as {
       publish: (topic: string, data: Uint8Array) => Promise<unknown>;
     };
-    const payload = UTF8_ENCODER.encode(JSON.stringify({ type: "sync_announce", ...announcement }));
-    await pubsub.publish(this.subscribedTopic, payload);
-  }
-
-  async publishSyncRequest(request: SyncRequestMessage): Promise<void> {
-    if (!this.helia || !this.subscribedTopic) {
-      throw new Error("HeliaP2pTransport não conectado.");
-    }
-
-    const pubsub = (this.helia.libp2p.services as Record<string, unknown>).pubsub as {
-      publish: (topic: string, data: Uint8Array) => Promise<unknown>;
-    };
-    const payload = UTF8_ENCODER.encode(JSON.stringify(request));
+    const payload = UTF8_ENCODER.encode(JSON.stringify(envelope));
     await pubsub.publish(this.subscribedTopic, payload);
   }
 
@@ -1041,5 +1008,9 @@ export class HeliaP2pTransport implements ISyncTransport {
       globalThis.clearTimeout(timer);
     }
     this.warmupTimers = [];
+    for (const timer of this.pendingPeerSubTimers.values()) {
+      globalThis.clearTimeout(timer);
+    }
+    this.pendingPeerSubTimers.clear();
   }
 }

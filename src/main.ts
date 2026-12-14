@@ -51,6 +51,8 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
   private sessionChainCredentials: SerializedChainCredentials | null = null;
   private autoSyncTimer: number | null = null;
   private lastActiveMdPath: string | null = null;
+  private readonly lastFileRequestAt = new Map<string, number>();
+  private lastAppResumeAt = 0;
   private activeJoinProgress: {
     modal: ChainJoinProgressModal;
     timer: number | null;
@@ -137,6 +139,40 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
         }
         if (this.activeJoinProgress) {
           this.activeJoinProgress.done();
+        }
+        this.settingTab?.display();
+      },
+      onRootResponse: (evt) => {
+        if (this.activeJoinProgress && (evt.status === "empty" || evt.alreadyInSync)) {
+          this.activeJoinProgress.done();
+        }
+        this.settingTab?.display();
+      },
+      onFileSyncApplied: async (evt) => {
+        if (!this.materializer || !this.controller) return;
+        const mat = await this.materializer.materializeSingleFile(
+          evt.filePath,
+          this.settings.syncChain.deviceIpns
+        );
+        if (mat.updatedContent !== undefined && !mat.conflicts.includes(evt.filePath)) {
+          const activeView = this.app.workspace.getActiveViewOfType(MarkdownView);
+          if (activeView?.file?.path === evt.filePath) {
+            const cmView = this.getCmView(activeView);
+            if (cmView) {
+              await this.controller.withSuppressed(evt.filePath, () => {
+                replaceEditorContent(cmView, mat.updatedContent!);
+              });
+            }
+          }
+        }
+        const hasVaultChanges =
+          mat.createdCount > 0 || mat.updatedCount > 0 || mat.conflicts.length > 0;
+        if (hasVaultChanges) {
+          const conflictHint =
+            mat.conflicts.length > 0
+              ? ` (${mat.conflicts.length} conflito(s) no histórico Ctrl+Shift+H)`
+              : "";
+          new Notice(`Nota sincronizada (${evt.deviceName}): ${evt.filePath}${conflictHint}.`);
         }
         this.settingTab?.display();
       },
@@ -494,6 +530,7 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
               this.notifyBifurcation(branchName);
             }
           );
+          this.scheduleAutoSyncPublish(3_000);
         },
         onGroupBoundary: (vaultPath, closedContent, nextContent) => {
           void this.handleGroupBoundary(vaultPath, closedContent, nextContent);
@@ -527,6 +564,18 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
     );
 
     this.registerEvent(
+      this.app.vault.on("create", (file) => {
+        if (!isMarkdownFile(file) || !this.controller) return;
+        void this.readCurrentNoteContent(file)
+          .then((content) => this.controller?.ensureFileTracked(file.path, content))
+          .then(() => {
+            this.scheduleAutoSyncPublish();
+          })
+          .catch(() => {});
+      })
+    );
+
+    this.registerEvent(
       this.app.vault.on("delete", (file) => {
         if (!isMarkdownFile(file)) return;
         void this.controller?.handleDelete(file.path).then(() => {
@@ -537,6 +586,23 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
 
     this.registerDomEvent(window, "blur", () => {
       void this.flushActiveEditor(formatCommitMessage("edit", "window_blur"));
+    });
+
+    this.registerDomEvent(window, "focus", () => {
+      this.handleAppResume();
+    });
+
+    this.registerDomEvent(document, "visibilitychange", () => {
+      if (document.visibilityState === "visible") {
+        this.handleAppResume();
+      }
+    });
+
+    this.registerDomEvent(window, "online", () => {
+      if (this.syncManager?.getStatus() === "connected") {
+        void this.syncManager.requestRootSync().catch(() => {});
+        void this.syncManager.publishCurrentRoot().catch(() => {});
+      }
     });
   }
 
@@ -632,7 +698,7 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
     }
   }
 
-  private scheduleAutoSyncPublish(): void {
+  private scheduleAutoSyncPublish(delayMs = 1_200): void {
     if (!this.settings.syncChain.enabled || this.syncManager?.getStatus() !== "connected") {
       return;
     }
@@ -646,7 +712,32 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
           // erro transitório de rede P2P não interrompe edição local
         });
       }
-    }, 1200);
+    }, delayMs);
+  }
+
+  private requestFileSyncThrottled(vaultPath: string): void {
+    if (!this.settings.syncChain.enabled || this.syncManager?.getStatus() !== "connected") {
+      return;
+    }
+    const now = Date.now();
+    const last = this.lastFileRequestAt.get(vaultPath) ?? 0;
+    if (now - last < 2_000) return;
+    this.lastFileRequestAt.set(vaultPath, now);
+    void this.syncManager.requestFileSync(vaultPath).catch(() => {});
+  }
+
+  private handleAppResume(): void {
+    if (!this.settings.syncChain.enabled || this.syncManager?.getStatus() !== "connected") {
+      return;
+    }
+    const now = Date.now();
+    if (now - this.lastAppResumeAt < 5_000) return;
+    this.lastAppResumeAt = now;
+    void this.syncManager.requestRootSync().catch(() => {});
+    const activeFile = this.getActiveMarkdownFile();
+    if (activeFile) {
+      this.requestFileSyncThrottled(activeFile.path);
+    }
   }
 
   private async handleGroupBoundary(
@@ -683,6 +774,7 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
     if (currentPath && currentPath === this.lastActiveMdPath) {
       const content = await this.readCurrentNoteContent(currentFile!);
       await this.controller.ensureFileTracked(currentPath, content);
+      this.requestFileSyncThrottled(currentPath);
       return;
     }
 
@@ -695,6 +787,7 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
           formatCommitMessage("edit", "switch_note"),
           (branchName) => this.notifyBifurcation(branchName)
         );
+        this.scheduleAutoSyncPublish();
       }
     }
 
@@ -702,6 +795,7 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
     if (currentFile) {
       const content = await this.readCurrentNoteContent(currentFile);
       await this.controller.ensureFileTracked(currentFile.path, content);
+      this.requestFileSyncThrottled(currentFile.path);
     }
   }
 
@@ -752,6 +846,8 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
       new Notice("Abra uma nota Markdown para inspecionar o histórico de auditoria.");
       return;
     }
+
+    this.requestFileSyncThrottled(activeFile.path);
 
     try {
       if (mdView?.file?.path === activeFile.path) {

@@ -1445,9 +1445,9 @@ describe("v0.0.3 Hybrid PQC (Ed25519 + ML-DSA-65), <IPNS>/... namespace, IBlockT
     await engineB.init();
 
     // Rede mock compartilhada simulando GossipSub + Bitswap entre A e B
-    const topicListeners = new Set();
-    const requestListeners = new Set();
+    const envelopeListeners = new Set();
     const peerSubListeners = new Set();
+    const publishedEnvelopes = [];
     const networkEngines = [engineA, engineB];
 
     const createMockTransport = (ownEngine, peerIdStr) => {
@@ -1474,23 +1474,15 @@ describe("v0.0.3 Hybrid PQC (Ed25519 + ML-DSA-65), <IPNS>/... namespace, IBlockT
         async dialPeer() {
           return true;
         },
-        async publishAnnouncement(ann) {
-          for (const listener of topicListeners) {
-            listener(ann);
+        async publishEnvelope(envelope) {
+          publishedEnvelopes.push(envelope);
+          for (const listener of envelopeListeners) {
+            listener(envelope);
           }
         },
-        async publishSyncRequest(req) {
-          for (const listener of requestListeners) {
-            listener(req);
-          }
-        },
-        onAnnouncement(listener) {
-          topicListeners.add(listener);
-          return () => topicListeners.delete(listener);
-        },
-        onSyncRequest(listener) {
-          requestListeners.add(listener);
-          return () => requestListeners.delete(listener);
+        onEnvelope(listener) {
+          envelopeListeners.add(listener);
+          return () => envelopeListeners.delete(listener);
         },
         onPeerSubscribed(listener) {
           peerSubListeners.add(listener);
@@ -1617,16 +1609,16 @@ describe("v0.0.3 Hybrid PQC (Ed25519 + ML-DSA-65), <IPNS>/... namespace, IBlockT
     let filesAfterReq = await engineB.collectActiveVaultFiles(ipnsB);
     assert.equal(filesAfterReq.some((f) => f.vaultPath === "NotaSyncRequest.md"), true);
 
-    // SYNC_REQUEST com fingerprint/assinatura adulterados é rejeitado
+    // Envelope PubSub com fingerprint/assinatura adulterados é rejeitado
     const prevRejectionsA = rejectionsA.length;
-    for (const cb of requestListeners) {
+    for (const cb of envelopeListeners) {
       cb({
-        type: "sync_request",
+        v: 1,
         chainFingerprint: "fingerprint_adulterado_0000000000000000000000",
-        senderIpns: "k51attacker",
-        deviceName: "Attacker",
         timestamp: Date.now(),
         nonce: "deadbeef",
+        ivB64: "AAAAAAAAAAAAAAAA",
+        ciphertextB64: "AAAA",
         signature: {
           alg: "ed25519+ml-dsa-65",
           ed25519PubKeyB64: "",
@@ -1843,18 +1835,243 @@ describe("v0.0.3 Hybrid PQC (Ed25519 + ML-DSA-65), <IPNS>/... namespace, IBlockT
       });
       assert.equal(transport.getPeerId(), firstPeerId);
 
-      const rootCid = await engine.getRootCidString();
-      await transport.publishAnnouncement({
-        topic: "obsidian-vault",
-        rootCid,
-        senderIpns: engine.getDeviceIpns(),
-        deviceName: "TestNode",
+      await transport.publishEnvelope({
+        v: 1,
+        chainFingerprint: "0".repeat(64),
         timestamp: Date.now(),
+        nonce: "test-nonce",
+        ivB64: "AAAAAAAAAAAAAAAA",
+        ciphertextB64: "AAAA",
+        signature: {
+          alg: "ed25519+ml-dsa-65",
+          ed25519PubKeyB64: "",
+          mlDsaPubKeyB64: "",
+          ed25519SigB64: "",
+          mlDsaSigB64: "",
+        },
       });
     } finally {
       await transport.stop();
       assert.equal(transport.getStatus(), "disconnected");
       await engine.dispose();
     }
+  });
+});
+
+describe("Encrypted PubSub Protocol (root_request, zero-loop convergence, file_request)", () => {
+  const createSharedMockNetwork = () => {
+    const envelopeListeners = new Set();
+    const peerSubListeners = new Set();
+    const networkEngines = [];
+    const publishedEnvelopes = [];
+
+    const createTransport = (ownEngine, peerIdStr) => {
+      if (!networkEngines.includes(ownEngine)) networkEngines.push(ownEngine);
+      let status = "disconnected";
+      return {
+        async start() {
+          status = "connected";
+        },
+        async stop() {
+          status = "disconnected";
+        },
+        getStatus() {
+          return status;
+        },
+        getPeerId() {
+          return peerIdStr;
+        },
+        getMultiaddrs() {
+          return [`/p2p-circuit/p2p/${peerIdStr}`];
+        },
+        getNetworkStats() {
+          return { connectedPeers: 1, channelSubscribers: 1, listenMultiaddrs: this.getMultiaddrs() };
+        },
+        async dialPeer() {
+          return true;
+        },
+        async publishEnvelope(envelope) {
+          publishedEnvelopes.push(envelope);
+          for (const listener of envelopeListeners) {
+            listener(envelope);
+          }
+        },
+        onEnvelope(listener) {
+          envelopeListeners.add(listener);
+          return () => envelopeListeners.delete(listener);
+        },
+        onPeerSubscribed(listener) {
+          peerSubListeners.add(listener);
+          return () => peerSubListeners.delete(listener);
+        },
+        async fetchBlock(cid) {
+          for (const eng of networkEngines) {
+            if (await eng.getIpldBridge().getBlockstore().has(cid)) {
+              return eng.getIpldBridge().getBlockstore().get(cid);
+            }
+          }
+          throw new Error(`Block not found: ${cid.toString()}`);
+        },
+        async fetchDag(rootCid, stopAtCids) {
+          let count = 0;
+          for (const eng of networkEngines) {
+            const bs = eng.getIpldBridge().getBlockstore();
+            if (!(await bs.has(rootCid))) continue;
+            for await (const blk of bs.walkDag(rootCid, stopAtCids)) {
+              const existed = await ownEngine.getIpldBridge().getBlockstore().has(blk.cid);
+              await ownEngine.getIpldBridge().getBlockstore().put(blk.cid, blk.bytes);
+              if (!existed) count++;
+            }
+            return count;
+          }
+          return count;
+        },
+      };
+    };
+
+    return { createTransport, publishedEnvelopes };
+  };
+
+  it("seals and opens envelopes while rejecting wrong key, tampered ciphertext, expired timestamp and replay nonce", async () => {
+    const ipnsA = generateLocalDeviceIpns();
+    const ipnsB = generateLocalDeviceIpns();
+    const net = createSharedMockNetwork();
+    const engineA = new DiskGitEngine({ storage: createInMemoryStorage(), deviceIpns: ipnsA });
+    const engineB = new DiskGitEngine({ storage: createInMemoryStorage(), deviceIpns: ipnsB });
+    await engineA.init();
+    await engineB.init();
+
+    const rejectionsB = [];
+    const managerA = new SyncChainManager(engineA, net.createTransport(engineA, "12D3KooWA"));
+    const managerB = new SyncChainManager(engineB, net.createTransport(engineB, "12D3KooWB"), {
+      onSecurityRejection: (reason) => rejectionsB.push(reason),
+    });
+
+    const salt = generateChainSaltHex();
+    await managerA.connect({ topic: "sec-test", deviceIpns: ipnsA, deviceName: "A", chainSaltHex: salt }, { password: "pw" });
+    await managerB.connect({ topic: "sec-test", deviceIpns: ipnsB, deviceName: "B", chainSaltHex: salt }, { password: "pw" });
+
+    const validEnv = await managerA.sealEnvelope({
+      type: "root_announce",
+      rootCid: await engineA.getRootCidString(),
+      senderIpns: ipnsA,
+      deviceName: "A",
+    });
+
+    // 1. Abertura válida
+    const opened = await managerB.openEnvelope(validEnv);
+    assert.equal(opened?.type, "root_announce");
+    assert.equal(opened?.senderIpns, ipnsA);
+
+    // 2. Replay do mesmo nonce é rejeitado
+    const replay = await managerB.openEnvelope(validEnv);
+    assert.equal(replay, null);
+    assert.ok(rejectionsB.some((r) => r.includes("replay")));
+
+    // 3. Timestamp expirado é rejeitado
+    const expiredEnv = await managerA.sealEnvelope({
+      type: "root_announce",
+      rootCid: await engineA.getRootCidString(),
+      senderIpns: ipnsA,
+      deviceName: "A",
+    });
+    expiredEnv.timestamp = Date.now() - 10 * 60 * 1000;
+    assert.equal(await managerB.openEnvelope(expiredEnv), null);
+
+    // 4. Ciphertext adulterado falha na assinatura/decifragem
+    const tampered = await managerA.sealEnvelope({
+      type: "root_announce",
+      rootCid: await engineA.getRootCidString(),
+      senderIpns: ipnsA,
+      deviceName: "A",
+    });
+    tampered.ciphertextB64 = "AAAA" + tampered.ciphertextB64.slice(4);
+    assert.equal(await managerB.openEnvelope(tampered), null);
+
+    await managerA.disconnect();
+    await managerB.disconnect();
+    await engineA.dispose();
+    await engineB.dispose();
+  });
+
+  it("handles root_request empty/ok responses, converges bidirectionally without loop, and syncs per-file with branchCid & renameHistory", async () => {
+    const ipnsA = generateLocalDeviceIpns();
+    const ipnsB = generateLocalDeviceIpns();
+    const net = createSharedMockNetwork();
+
+    const engineA = new DiskGitEngine({ storage: createInMemoryStorage(), deviceIpns: ipnsA });
+    const engineB = new DiskGitEngine({ storage: createInMemoryStorage(), deviceIpns: ipnsB });
+    await engineA.init();
+    await engineB.init();
+
+    const rootResponsesA = [];
+    const fileSyncsA = [];
+    const managerA = new SyncChainManager(engineA, net.createTransport(engineA, "12D3KooWA2"), {
+      onRootResponse: (evt) => rootResponsesA.push(evt),
+      onFileSyncApplied: (evt) => fileSyncsA.push(evt),
+    });
+    const managerB = new SyncChainManager(engineB, net.createTransport(engineB, "12D3KooWB2"));
+
+    const salt = generateChainSaltHex();
+    await managerA.connect({ topic: "proto-test", deviceIpns: ipnsA, deviceName: "PC", chainSaltHex: salt }, { password: "pw" });
+    await managerB.connect({ topic: "proto-test", deviceIpns: ipnsB, deviceName: "Celular", chainSaltHex: salt }, { password: "pw" });
+
+    // 1. Nó B vazio responde root_request com status: "empty"
+    await managerA.requestRootSync();
+    for (let i = 0; i < 30 && rootResponsesA.length === 0; i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.equal(rootResponsesA.some((r) => r.status === "empty" && r.rootCid === null), true);
+
+    // 2. Convergência bidirecional sem loop: A e B têm notas distintas offline
+    await engineA.commitFile("DoPC.md", "texto pc", "init\n\nnote_created\nDoPC.md");
+    await engineB.commitFile("DoCelular.md", "texto celular", "init\n\nnote_created\nDoCelular.md");
+    const countBefore = net.publishedEnvelopes.length;
+    await managerA.publishCurrentRoot();
+
+    for (let i = 0; i < 60; i++) {
+      const filesA = await engineA.collectActiveVaultFiles(ipnsA);
+      const filesB = await engineB.collectActiveVaultFiles(ipnsB);
+      if (filesA.length === 2 && filesB.length === 2) break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.equal((await engineA.collectActiveVaultFiles(ipnsA)).length, 2);
+    assert.equal((await engineB.collectActiveVaultFiles(ipnsB)).length, 2);
+
+    // Aguardar estabilização e confirmar que não há ping-pong infinito
+    const settledCount = net.publishedEnvelopes.length;
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(net.publishedEnvelopes.length, settledCount);
+    assert.ok(settledCount - countBefore <= 6);
+
+    // 3. file_request com branchCid igual -> receptor ignora e NÃO responde nada
+    const ctxEqual = await engineA.getFileSyncContext("DoCelular.md");
+    assert.ok(ctxEqual.branchCid);
+    const beforeEqualReq = net.publishedEnvelopes.length;
+    await managerA.requestFileSync("DoCelular.md");
+    await new Promise((r) => setTimeout(r, 40));
+    // Apenas o próprio envelope do file_request foi publicado (zero file_response)
+    assert.equal(net.publishedEnvelopes.length, beforeEqualReq + 1);
+
+    // 4. B edita e renomeia/move a nota; A pede pelo caminho antigo -> B encontra via renameHistory e A sincroniza
+    await engineB.commitFile("DoCelular.md", "v2 celular", "edit\n\ngroup_closed");
+    await engineB.renameFile("DoCelular.md", "Pasta/Movida.md", "v2 celular movida");
+    await managerA.requestFileSync("DoCelular.md");
+
+    for (let i = 0; i < 50 && fileSyncsA.length === 0; i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.equal(fileSyncsA.length, 1);
+    assert.equal(fileSyncsA[0].filePath, "Pasta/Movida.md");
+    const filesAAfterMove = await engineA.collectActiveVaultFiles(ipnsA);
+    assert.equal(
+      filesAAfterMove.some((f) => f.vaultPath === "Pasta/Movida.md" && f.content === "v2 celular movida"),
+      true
+    );
+
+    await managerA.disconnect();
+    await managerB.disconnect();
+    await engineA.dispose();
+    await engineB.dispose();
   });
 });

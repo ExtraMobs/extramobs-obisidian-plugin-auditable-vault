@@ -2,14 +2,6 @@ import type { CID } from "multiformats/cid";
 
 export type SyncTransportStatus = "disconnected" | "connecting" | "connected" | "error";
 
-export interface SyncAnnouncement {
-  topic: string;
-  rootCid: string;
-  senderIpns: string;
-  deviceName: string;
-  timestamp: number;
-}
-
 export interface SerializedHybridSignature {
   alg: string;
   ed25519PubKeyB64: string;
@@ -18,13 +10,13 @@ export interface SerializedHybridSignature {
   mlDsaSigB64: string;
 }
 
-export interface SyncRequestMessage {
-  type: "sync_request";
+export interface SecurePubSubEnvelope {
+  v: 1;
   chainFingerprint: string;
-  senderIpns: string;
-  deviceName: string;
   timestamp: number;
   nonce: string;
+  ivB64: string;
+  ciphertextB64: string;
   signature: SerializedHybridSignature;
 }
 
@@ -49,9 +41,8 @@ export interface SyncTransportStartConfig {
   disableDiscovery?: boolean;
 }
 
-export type SyncAnnouncementListener = (announcement: SyncAnnouncement) => void;
+export type SyncEnvelopeListener = (envelope: SecurePubSubEnvelope) => void;
 export type SyncPeerSubscribedListener = (peerId: string) => void;
-export type SyncRequestListener = (request: SyncRequestMessage) => void;
 export type SyncRootDiscoveredListener = (rootCid: string) => void;
 
 /**
@@ -66,10 +57,8 @@ export interface ISyncTransport {
   getMultiaddrs(): string[];
   getNetworkStats(): SyncNetworkStats;
   dialPeer(peerId?: string | null, multiaddrs?: string[]): Promise<boolean>;
-  publishAnnouncement(announcement: SyncAnnouncement): Promise<void>;
-  publishSyncRequest(request: SyncRequestMessage): Promise<void>;
-  onAnnouncement(listener: SyncAnnouncementListener): () => void;
-  onSyncRequest(listener: SyncRequestListener): () => void;
+  publishEnvelope(envelope: SecurePubSubEnvelope): Promise<void>;
+  onEnvelope(listener: SyncEnvelopeListener): () => void;
   onPeerSubscribed(listener: SyncPeerSubscribedListener): () => void;
   publishChainRootPointer?(rootCid: string): Promise<void>;
   onRemoteRootDiscovered?(listener: SyncRootDiscoveredListener): () => void;

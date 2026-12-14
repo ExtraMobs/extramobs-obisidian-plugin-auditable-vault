@@ -1,6 +1,7 @@
 import { App, Notice, TFile } from "obsidian";
+import { normalizeVaultPath } from "../git/branch-naming";
 import { formatCommitMessage } from "../git/commit-message";
-import type { DiskGitEngine } from "../git/disk-git-engine";
+import type { DiskGitEngine, MaterializedVaultFile } from "../git/disk-git-engine";
 import { dirnamePosix } from "../git/storage-adapter";
 import type { AuditController } from "./audit-controller";
 
@@ -42,50 +43,86 @@ export class VaultNoteMaterializer {
     const conflicts: string[] = [];
 
     for (const item of activeFiles) {
-      await this.controller.withSuppressed(item.vaultPath, async () => {
-        await this.ensureVaultFoldersForFile(item.vaultPath);
-        const existing = this.app.vault.getAbstractFileByPath(item.vaultPath);
-
-        if (existing instanceof TFile) {
-          const current = await this.app.vault.read(existing);
-          if (current !== item.content) {
-            if (item.hasOtherDeviceVersions) {
-              // Conflito offline entre dispositivos: mantém o .md local intacto; remoto fica na branch <IPNS>/...
-              conflicts.push(item.vaultPath);
-              return;
-            }
-
-            const targetIpns = preferredDeviceIpns ?? this.engine.getDeviceIpns();
-            const localBranches = await this.engine
-              .getRefStore()
-              .listDeviceBranches(item.vaultPath, targetIpns);
-            if (localBranches.length === 0) {
-              // Arquivo pré-existente no cofre ainda não rastreado: registra a versão local e preserva o .md intacto
-              const res = await this.engine.commitFile(
-                item.vaultPath,
-                current,
-                formatCommitMessage("init", "note_created", item.vaultPath)
-              );
-              await this.engine.setEditPointer(item.vaultPath, res.branchName, res.commitSha);
-              conflicts.push(item.vaultPath);
-              return;
-            }
-
-            await this.app.vault.modify(existing, item.content);
-            updatedCount++;
-          }
-        } else if (!existing) {
-          await this.app.vault.create(item.vaultPath, item.content);
-          createdCount++;
-        }
-      });
-
-      if (!conflicts.includes(item.vaultPath)) {
-        await this.controller.ensureFileTracked(item.vaultPath, item.content);
-      }
+      const outcome = await this.materializeItem(item, preferredDeviceIpns);
+      if (outcome.created) createdCount++;
+      if (outcome.updated) updatedCount++;
+      if (outcome.conflict) conflicts.push(item.vaultPath);
     }
 
     return { createdCount, updatedCount, conflicts };
+  }
+
+  async materializeSingleFile(
+    vaultPath: string,
+    preferredDeviceIpns?: string | null
+  ): Promise<MaterializeResult & { updatedContent?: string }> {
+    const target = normalizeVaultPath(vaultPath);
+    const activeFiles = await this.engine.collectActiveVaultFiles(preferredDeviceIpns);
+    const item = activeFiles.find((f) => normalizeVaultPath(f.vaultPath) === target);
+    if (!item) {
+      return { createdCount: 0, updatedCount: 0, conflicts: [] };
+    }
+
+    const outcome = await this.materializeItem(item, preferredDeviceIpns);
+    return {
+      createdCount: outcome.created ? 1 : 0,
+      updatedCount: outcome.updated ? 1 : 0,
+      conflicts: outcome.conflict ? [item.vaultPath] : [],
+      updatedContent: outcome.updated || outcome.created ? item.content : undefined,
+    };
+  }
+
+  private async materializeItem(
+    item: MaterializedVaultFile,
+    preferredDeviceIpns?: string | null
+  ): Promise<{ created: boolean; updated: boolean; conflict: boolean }> {
+    let created = false;
+    let updated = false;
+    let conflict = false;
+
+    await this.controller.withSuppressed(item.vaultPath, async () => {
+      await this.ensureVaultFoldersForFile(item.vaultPath);
+      const existing = this.app.vault.getAbstractFileByPath(item.vaultPath);
+
+      if (existing instanceof TFile) {
+        const current = await this.app.vault.read(existing);
+        if (current !== item.content) {
+          if (item.hasOtherDeviceVersions) {
+            // Conflito offline entre dispositivos: mantém o .md local intacto; remoto fica na branch <IPNS>/...
+            conflict = true;
+            return;
+          }
+
+          const targetIpns = preferredDeviceIpns ?? this.engine.getDeviceIpns();
+          const localBranches = await this.engine
+            .getRefStore()
+            .listDeviceBranches(item.vaultPath, targetIpns);
+          if (localBranches.length === 0) {
+            // Arquivo pré-existente no cofre ainda não rastreado: registra a versão local e preserva o .md intacto
+            const res = await this.engine.commitFile(
+              item.vaultPath,
+              current,
+              formatCommitMessage("init", "note_created", item.vaultPath)
+            );
+            await this.engine.setEditPointer(item.vaultPath, res.branchName, res.commitSha);
+            conflict = true;
+            return;
+          }
+
+          await this.app.vault.modify(existing, item.content);
+          updated = true;
+        }
+      } else if (!existing) {
+        await this.app.vault.create(item.vaultPath, item.content);
+        created = true;
+      }
+    });
+
+    if (!conflict) {
+      await this.controller.ensureFileTracked(item.vaultPath, item.content);
+    }
+
+    return { created, updated, conflict };
   }
 
   async exportCarWithNativePicker(): Promise<void> {
