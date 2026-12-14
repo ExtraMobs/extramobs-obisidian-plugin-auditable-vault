@@ -1,4 +1,4 @@
-import { gossipsub } from "@chainsafe/libp2p-gossipsub";
+import { gossipsub } from "@libp2p/gossipsub";
 import {
   delegatedRoutingV1HttpApiClient,
   type DelegatedRoutingV1HttpApiClient,
@@ -39,6 +39,7 @@ const DISCOVERY_INTERVAL_MS = 20_000;
 const PRESENCE_PUBLISH_THROTTLE_MS = 10_000;
 const IPNS_RECORD_LIFETIME_MS = 6 * 60 * 60 * 1000;
 const DELEGATED_ROUTING_URL = "https://delegated-ipfs.dev";
+const BLOCK_PROTOCOL = "/extramobs/block/1.0.0";
 
 function topicChannel(topic: string, chainFingerprint?: string): string {
   const clean = topic.trim();
@@ -86,12 +87,17 @@ function extractPeerIdFromMultiaddr(addr: string): string | null {
 }
 
 function isNonLocalAddr(addr: string): boolean {
-  return (
-    !addr.includes("127.0.0.1") &&
-    !addr.includes("/ip4/192.168.") &&
-    !addr.includes("/ip4/10.") &&
-    !addr.includes("/ip6/::1")
-  );
+  if (
+    /^\/ip4\/(127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/.test(
+      addr
+    )
+  ) {
+    return false;
+  }
+  if (/^\/ip6\/(::1|fe80:|fd)/i.test(addr)) {
+    return false;
+  }
+  return true;
 }
 
 function isBrowserDialableMultiaddr(addr: string): boolean {
@@ -104,21 +110,32 @@ function isBrowserDialableMultiaddr(addr: string): boolean {
 }
 
 function pickBestBrowserDialableMultiaddr(addrs: string[]): string | null {
-  const clean = addrs.filter((a) => isNonLocalAddr(a) && isBrowserDialableMultiaddr(a));
-  const circuitSecure = clean.find(
-    (a) => a.includes("/p2p-circuit") && (a.includes("/wss") || a.includes("/webrtc-direct"))
+  const clean = addrs.filter(
+    (a) => a.includes("/p2p-circuit/p2p/") && isNonLocalAddr(a) && isBrowserDialableMultiaddr(a)
   );
-  if (circuitSecure) return circuitSecure;
-  const circuitWs = clean.find((a) => a.includes("/p2p-circuit") && a.includes("/ws"));
+  const dnsTlsCircuit = clean.find(
+    (a) => a.includes("/dns4/") && (a.includes("/tls/ws") || a.includes("/wss")) && !a.includes("/webrtc/")
+  );
+  if (dnsTlsCircuit) return dnsTlsCircuit;
+  const anyTlsCircuit = clean.find((a) => a.includes("/tls/ws") || a.includes("/wss"));
+  if (anyTlsCircuit) return anyTlsCircuit;
+  const circuitWebrtc = clean.find((a) => a.includes("/webrtc-direct"));
+  if (circuitWebrtc) return circuitWebrtc;
+  const circuitWs = clean.find((a) => a.includes("/ws"));
   if (circuitWs) return circuitWs;
-  const circuitAny = clean.find((a) => a.includes("/p2p-circuit"));
-  if (circuitAny) return circuitAny;
-  const direct = clean.find((a) => a.includes("/webrtc-direct") || a.includes("/wss"));
-  if (direct) return direct;
   return null;
 }
 
-function expandDialCandidates(multiaddrs: string[]): string[] {
+function normalizePeerIdString(rawId?: string | null): string | null {
+  if (!rawId) return null;
+  try {
+    return peerIdFromString(rawId).toString();
+  } catch {
+    return rawId;
+  }
+}
+
+function expandDialCandidates(multiaddrs: string[], peerIdStr?: string | null): string[] {
   const out: string[] = [];
   const seen = new Set<string>();
   const push = (a: string) => {
@@ -127,15 +144,29 @@ function expandDialCandidates(multiaddrs: string[]): string[] {
       out.push(a);
     }
   };
+  const normalizedPeerId = normalizePeerIdString(peerIdStr);
   for (const rawAddr of multiaddrs) {
-    const clean = rawAddr.trim();
+    let clean = rawAddr.trim();
     if (!clean || !isBrowserDialableMultiaddr(clean)) continue;
+    if (
+      normalizedPeerId &&
+      (clean.endsWith("/p2p-circuit") || clean.endsWith("/p2p-circuit/webrtc"))
+    ) {
+      clean = `${clean}/p2p/${normalizedPeerId}`;
+    }
+    push(clean);
     if (clean.includes("/p2p-circuit/p2p/") && !clean.includes("/webrtc/")) {
       push(clean.replace("/p2p-circuit/p2p/", "/p2p-circuit/webrtc/p2p/"));
     }
-    push(clean);
   }
-  return out;
+  const score = (addr: string): number => {
+    if (addr.includes("/dns4/") && (addr.includes("/tls/ws") || addr.includes("/wss")) && !addr.includes("/webrtc/")) return 0;
+    if ((addr.includes("/tls/ws") || addr.includes("/wss")) && !addr.includes("/webrtc/")) return 1;
+    if (addr.includes("/p2p-circuit/p2p/") && !addr.includes("/webrtc/")) return 2;
+    if (addr.includes("/webrtc/")) return 3;
+    return 4;
+  };
+  return out.sort((a, b) => score(a) - score(b));
 }
 
 function toBase64(bytes: Uint8Array): string {
@@ -197,6 +228,7 @@ export class HeliaP2pTransport implements ISyncTransport {
   private discoveryTimer: number | null = null;
   private warmupTimers: number[] = [];
   private lastPresencePublishAt = 0;
+  private lastPublishedPresenceAddr: string | null = null;
   private delegatedClient: DelegatedRoutingV1HttpApiClient | null = null;
   private presenceIdentity: { privateKey: ChainIpnsKey; libp2pCid: CID } | null = null;
   private rootIdentity: { privateKey: ChainIpnsKey; libp2pCid: CID } | null = null;
@@ -278,24 +310,25 @@ export class HeliaP2pTransport implements ISyncTransport {
   async dialPeer(peerIdStr?: string | null, multiaddrs?: string[]): Promise<boolean> {
     if (!this.helia) return false;
     const ownId = this.getPeerId();
-    if (peerIdStr && ownId && peerIdStr === ownId) return false;
+    const targetId = normalizePeerIdString(peerIdStr);
+    if (targetId && ownId && targetId === ownId) return false;
 
     if (multiaddrs && multiaddrs.length > 0) {
-      for (const candidate of expandDialCandidates(multiaddrs)) {
+      for (const candidate of expandDialCandidates(multiaddrs, targetId)) {
         try {
           await this.helia.libp2p.dial(multiaddr(candidate) as never, {
             signal: AbortSignal.timeout(10_000),
           });
           return true;
         } catch {
-          // tenta próximo multiaddr (ex.: WebRTC sobre circuito vs /p2p-circuit direto)
+          // tenta próximo multiaddr (ex.: /tls/ws/.../p2p-circuit/p2p/ vs /webrtc/)
         }
       }
     }
 
-    if (peerIdStr) {
+    if (targetId) {
       try {
-        const parsedId = peerIdFromString(peerIdStr);
+        const parsedId = peerIdFromString(targetId);
         await this.helia.libp2p.dial(parsedId as never, {
           signal: AbortSignal.timeout(12_000),
         });
@@ -325,6 +358,9 @@ export class HeliaP2pTransport implements ISyncTransport {
 
       const heliaNode = createHelia({
         blockstore: this.blockstore.toHeliaBlockstore() as never,
+        bitswap: {
+          runOnLimitedConnections: true,
+        },
         libp2p: {
           ...defaults,
           ...(privateKey ? { privateKey } : {}),
@@ -335,6 +371,7 @@ export class HeliaP2pTransport implements ISyncTransport {
               allowPublishToZeroTopicPeers: true,
               emitSelf: false,
               doPX: true,
+              runOnLimitedConnection: true,
             }) as never,
           },
         } as never,
@@ -446,6 +483,53 @@ export class HeliaP2pTransport implements ISyncTransport {
       pubsub.addEventListener("message", this.messageHandler);
       pubsub.addEventListener("subscription-change", this.subscriptionHandler);
 
+      await heliaNode.libp2p.handle(
+        BLOCK_PROTOCOL,
+        async (stream) => {
+          const s = stream as unknown as {
+            [Symbol.asyncIterator]: () => AsyncIterator<Uint8Array | { subarray: () => Uint8Array }>;
+            send: (data: Uint8Array) => boolean;
+            close: () => Promise<void>;
+          };
+          try {
+            const reqChunks: Uint8Array[] = [];
+            let reqTotal = 0;
+            for await (const chunk of s) {
+              const part = chunk instanceof Uint8Array ? chunk : chunk.subarray();
+              reqChunks.push(part);
+              reqTotal += part.byteLength;
+              if (reqTotal > 512) break;
+            }
+            const reqBytes = new Uint8Array(reqTotal);
+            let off = 0;
+            for (const c of reqChunks) {
+              reqBytes.set(c, off);
+              off += c.byteLength;
+            }
+            const cidStr = UTF8_DECODER.decode(reqBytes).trim();
+            const parsedCid = CID.parse(cidStr);
+            if (await this.blockstore.has(parsedCid)) {
+              const block = await this.blockstore.get(parsedCid);
+              const resp = new Uint8Array(1 + block.byteLength);
+              resp[0] = 1;
+              resp.set(block, 1);
+              s.send(resp);
+            } else {
+              s.send(new Uint8Array([0]));
+            }
+          } catch {
+            try {
+              s.send(new Uint8Array([0]));
+            } catch {
+              // ignore stream send error
+            }
+          } finally {
+            await s.close().catch(() => {});
+          }
+        },
+        { runOnLimitedConnection: true }
+      );
+
       // Conecta em relays opcionais configurados e nos endpoints conhecidos da cadeia (fora da LAN)
       if (config.relayMultiaddrs) {
         for (const addr of config.relayMultiaddrs) {
@@ -521,6 +605,7 @@ export class HeliaP2pTransport implements ISyncTransport {
         if (this.selfUpdateHandler) {
           node.libp2p.removeEventListener("self:peer:update", this.selfUpdateHandler);
         }
+        await node.libp2p.unhandle(BLOCK_PROTOCOL).catch(() => {});
         await node.stop();
       } catch {
         // ignore stop cleanup error
@@ -535,6 +620,7 @@ export class HeliaP2pTransport implements ISyncTransport {
     this.presenceIdentity = null;
     this.rootIdentity = null;
     this.lastPresencePublishAt = 0;
+    this.lastPublishedPresenceAddr = null;
     this.discoveredPeers.clear();
     this.subscribedTopic = null;
     this.channelCid = null;
@@ -588,6 +674,69 @@ export class HeliaP2pTransport implements ISyncTransport {
     }
   }
 
+  private async fetchBlockDirect(cid: CID): Promise<Uint8Array | null> {
+    if (!this.helia) return null;
+
+    const candidates = new Set<string>(this.discoveredPeers.keys());
+    const pubsub = (this.helia.libp2p.services as Record<string, unknown>).pubsub as
+      | { getSubscribers?: (topic: string) => Array<{ toString: () => string }> }
+      | undefined;
+    if (this.subscribedTopic && pubsub?.getSubscribers) {
+      for (const sub of pubsub.getSubscribers(this.subscribedTopic)) {
+        candidates.add(sub.toString());
+      }
+    }
+
+    const ownId = this.getPeerId();
+    for (const peerIdStr of candidates) {
+      if (!peerIdStr || peerIdStr === ownId) continue;
+      try {
+        const targetPeer = peerIdFromString(peerIdStr);
+        const existingConns = this.helia.libp2p.getConnections(targetPeer as never);
+        const stream = (
+          existingConns.length > 0
+            ? await existingConns[0].newStream(BLOCK_PROTOCOL, {
+                runOnLimitedConnection: true,
+                signal: AbortSignal.timeout(8_000),
+              } as never)
+            : await this.helia.libp2p.dialProtocol(targetPeer as never, BLOCK_PROTOCOL, {
+                runOnLimitedConnection: true,
+                signal: AbortSignal.timeout(8_000),
+              } as never)
+        ) as unknown as {
+          [Symbol.asyncIterator]: () => AsyncIterator<Uint8Array | { subarray: () => Uint8Array }>;
+          send: (data: Uint8Array) => boolean;
+          close: () => Promise<void>;
+        };
+
+        stream.send(UTF8_ENCODER.encode(cid.toString()));
+        await stream.close();
+
+        const chunks: Uint8Array[] = [];
+        let total = 0;
+        for await (const chunk of stream) {
+          const part = chunk instanceof Uint8Array ? chunk : chunk.subarray();
+          chunks.push(part);
+          total += part.byteLength;
+        }
+        if (total < 1) continue;
+        const full = new Uint8Array(total);
+        let offset = 0;
+        for (const c of chunks) {
+          full.set(c, offset);
+          offset += c.byteLength;
+        }
+        if (full[0] !== 1) continue;
+        const blockBytes = full.slice(1);
+        await this.blockstore.put(cid, blockBytes);
+        return blockBytes;
+      } catch {
+        // tenta próximo peer ou fallback Bitswap
+      }
+    }
+    return null;
+  }
+
   async fetchBlock(cid: CID): Promise<Uint8Array> {
     if (!this.helia) {
       return this.blockstore.get(cid);
@@ -595,11 +744,16 @@ export class HeliaP2pTransport implements ISyncTransport {
 
     let lastErr: unknown = null;
     for (let attempt = 0; attempt < 2; attempt++) {
+      const direct = await this.fetchBlockDirect(cid);
+      if (direct) {
+        return direct;
+      }
+
       try {
         const chunks: Uint8Array[] = [];
         let total = 0;
         for await (const chunk of this.helia.blockstore.get(cid as never, {
-          signal: AbortSignal.timeout(15_000),
+          signal: AbortSignal.timeout(12_000),
         })) {
           chunks.push(chunk);
           total += chunk.byteLength;
@@ -616,7 +770,7 @@ export class HeliaP2pTransport implements ISyncTransport {
       } catch (err) {
         lastErr = err;
         if (attempt === 0) {
-          await sleep(1_500);
+          await sleep(1_200);
         }
       }
     }
@@ -666,13 +820,17 @@ export class HeliaP2pTransport implements ISyncTransport {
 
   private async publishPresenceIfReady(): Promise<void> {
     if (!this.helia || !this.delegatedClient || !this.presenceIdentity) return;
-    const now = Date.now();
-    if (now - this.lastPresencePublishAt < PRESENCE_PUBLISH_THROTTLE_MS) return;
-
     const bestAddr = pickBestBrowserDialableMultiaddr(this.getMultiaddrs());
     if (!bestAddr) return;
 
-    this.lastPresencePublishAt = now;
+    const now = Date.now();
+    if (
+      bestAddr === this.lastPublishedPresenceAddr &&
+      now - this.lastPresencePublishAt < PRESENCE_PUBLISH_THROTTLE_MS
+    ) {
+      return;
+    }
+
     try {
       const record = await createIPNSRecord(
         this.presenceIdentity.privateKey as never,
@@ -685,6 +843,8 @@ export class HeliaP2pTransport implements ISyncTransport {
         marshalIPNSRecord(record),
         { signal: AbortSignal.timeout(12_000) }
       );
+      this.lastPresencePublishAt = now;
+      this.lastPublishedPresenceAddr = bestAddr;
     } catch {
       // ignora falha transitória ao publicar presença IPNS
     }
@@ -749,30 +909,34 @@ export class HeliaP2pTransport implements ISyncTransport {
       }
     }
 
-    // 3. Roteamento de provedores do canal (Amino DHT + Delegated Routing)
-    try {
-      await node.routing.provide(cid as never, { signal: AbortSignal.timeout(15_000) });
-    } catch {
-      // roteamento opcional pode falhar se ainda estiver conectando aos bootstrappers
-    }
+    // 3. Roteamento de provedores do canal em paralelo (Amino DHT + Delegated Routing)
+    const provideTask = node.routing
+      .provide(cid as never, { signal: AbortSignal.timeout(25_000) })
+      .catch(() => {
+        // roteamento opcional pode falhar se ainda estiver conectando aos bootstrappers
+      });
 
-    try {
-      for await (const provider of node.routing.findProviders(cid as never, {
-        signal: AbortSignal.timeout(15_000),
-      })) {
-        const providerId = provider.id?.toString();
-        if (!providerId || providerId === ownId) continue;
-        const addrs = (provider.multiaddrs ?? []).map((m) => m.toString());
-        if (addrs.length > 0) {
-          this.discoveredPeers.set(providerId, addrs);
+    const findTask = (async () => {
+      try {
+        for await (const provider of node.routing.findProviders(cid as never, {
+          signal: AbortSignal.timeout(15_000),
+        })) {
+          const providerId = normalizePeerIdString(provider.id?.toString());
+          if (!providerId || providerId === ownId) continue;
+          const addrs = (provider.multiaddrs ?? []).map((m) => m.toString());
+          const dialable = expandDialCandidates(addrs, providerId);
+          if (dialable.length === 0) continue;
+          this.discoveredPeers.set(providerId, dialable);
+          if (!connectedIds.has(providerId)) {
+            void this.dialPeer(providerId, dialable);
+          }
         }
-        if (!connectedIds.has(providerId)) {
-          await this.dialPeer(providerId, addrs);
-        }
+      } catch {
+        // ignora timeout de descoberta DHT/delegated routing
       }
-    } catch {
-      // ignora timeout de descoberta DHT/delegated routing
-    }
+    })();
+
+    await Promise.allSettled([provideTask, findTask]);
   }
 
   private clearTimers(): void {

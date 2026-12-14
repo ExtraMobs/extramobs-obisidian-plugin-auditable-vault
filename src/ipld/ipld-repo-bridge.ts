@@ -134,8 +134,42 @@ export class IpldRepoBridge {
       this.refs.readHeadTarget(),
       this.refs.listAllHeadRefs(),
     ]);
+    const peers = this.getPeers();
+
+    // Idempotência: se o RepoRoot atual em disco já reflete exatamente o mesmo HEAD, refs, peers e assinatura válida,
+    // reutiliza o mesmo CID sem re-assinar (evita apagar o .cbor que peers remotos estão baixando).
+    const existing = await readRepoRoot(this.blockstore, this.storage);
+    if (existing && existing.root.head === head) {
+      const existingRefs = repoRootRefsToShaMap(existing.root);
+      const refKeys = Object.keys(allRefs);
+      const refsMatch =
+        refKeys.length === Object.keys(existingRefs).length &&
+        refKeys.every((k) => existingRefs[k] === allRefs[k]);
+
+      const existingPeers = existing.root.peers ?? [];
+      const peersMatch =
+        peers.length === existingPeers.length &&
+        peers.every(
+          (p, idx) =>
+            p.ipnsKey === existingPeers[idx]?.ipnsKey &&
+            p.deviceName === existingPeers[idx]?.deviceName
+        );
+
+      if (refsMatch && peersMatch) {
+        if (!this.auth && !existing.root.signature) {
+          return existing.cid;
+        }
+        if (this.auth && existing.root.signature) {
+          const check = await this.verifyCurrentSignedRoot(this.auth);
+          if (check.hasSignedRoot && check.valid) {
+            return existing.cid;
+          }
+        }
+      }
+    }
+
     return publishRepoRoot(this.blockstore, this.storage, head, allRefs, {
-      peers: this.getPeers(),
+      peers,
       signer: this.auth,
     });
   }
