@@ -1968,15 +1968,15 @@ describe("Encrypted PubSub Protocol (root_request, zero-loop convergence, file_r
     assert.equal(replay, null);
     assert.ok(rejectionsB.some((r) => r.includes("replay")));
 
-    // 3. Timestamp expirado é rejeitado
-    const expiredEnv = await managerA.sealEnvelope({
+    // 3. Timestamp adulterado sem re-assinar é rejeitado pela assinatura híbrida (mas sem janela rígida de 5 min)
+    const tamperedTsEnv = await managerA.sealEnvelope({
       type: "root_announce",
       rootCid: await engineA.getRootCidString(),
       senderIpns: ipnsA,
       deviceName: "A",
     });
-    expiredEnv.timestamp = Date.now() - 10 * 60 * 1000;
-    assert.equal(await managerB.openEnvelope(expiredEnv), null);
+    tamperedTsEnv.timestamp = Date.now() - 10 * 60 * 1000;
+    assert.equal(await managerB.openEnvelope(tamperedTsEnv), null);
 
     // 4. Ciphertext adulterado falha na assinatura/decifragem
     const tampered = await managerA.sealEnvelope({
@@ -2346,8 +2346,13 @@ describe("Encrypted PubSub Protocol (root_request, zero-loop convergence, file_r
     const matB = new VaultNoteMaterializer(mkAppB(), engineB, controllerB);
 
     let selfRemovedEvent = null;
+    let peerRemovedAckOnA = null;
     let deletedPathsSeenOnB = [];
-    const managerA = new SyncChainManager(engineA, net.createTransport(engineA, "12D3KooWDA"));
+    const managerA = new SyncChainManager(engineA, net.createTransport(engineA, "12D3KooWDA"), {
+      onPeerRemovedAck: (evt) => {
+        peerRemovedAckOnA = evt;
+      },
+    });
     const managerB = new SyncChainManager(engineB, net.createTransport(engineB, "12D3KooWDB"), {
       onSyncApplied: async (evt) => {
         if (evt.importResult.deletedPaths?.length) {
@@ -2384,14 +2389,30 @@ describe("Encrypted PubSub Protocol (root_request, zero-loop convergence, file_r
     assert.equal(vaultB.has("Apagar.md"), false);
     assert.equal((await engineB.collectActiveVaultFiles(ipnsB)).length, 0);
 
-    // 3. A remove o IPNS de B -> B recebe peer_removed e dispara onSelfRemoved para sair da cadeia
+    // 3. A remove o IPNS de B -> B recebe peer_removed, envia peer_removed_ack e dispara onSelfRemoved
     await managerA.removePeer(ipnsB);
-    for (let i = 0; i < 40 && !selfRemovedEvent; i++) {
+    for (let i = 0; i < 40 && (!selfRemovedEvent || !peerRemovedAckOnA); i++) {
       await new Promise((r) => setTimeout(r, 15));
     }
     assert.ok(selfRemovedEvent);
     assert.equal(selfRemovedEvent.removedByIpns, ipnsA);
     assert.equal(selfRemovedEvent.removedByDeviceName, "PC");
+    assert.ok(peerRemovedAckOnA);
+    assert.equal(peerRemovedAckOnA.targetIpns, ipnsB);
+    assert.equal(peerRemovedAckOnA.senderIpns, ipnsB);
+
+    // 3b. Se B reentrar depois e receber um peer_removed antigo (removedAt < connectedAt), ignora
+    selfRemovedEvent = null;
+    const staleRemoval = await managerA.sealEnvelope({
+      type: "peer_removed",
+      targetIpns: ipnsB,
+      removedAt: Date.now() - 60_000,
+      senderIpns: ipnsA,
+      deviceName: "PC",
+    });
+    await net.createTransport(engineA, "12D3KooWDA").publishEnvelope(staleRemoval);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(selfRemovedEvent, null);
 
     // 4. Mesmo após múltiplos commits, blocos RepoRoot recentes permanecem no blockstore para peers em trânsito
     const prevCid = await engineA.getRootCidString();

@@ -78,6 +78,14 @@ export interface SelfRemovedEvent {
   removedAt: number;
 }
 
+export interface PeerRemovedAckEvent {
+  targetIpns: string;
+  removedAt: number;
+  senderIpns: string;
+  deviceName: string;
+  alreadyApplied: boolean;
+}
+
 export interface SyncChainEvents {
   onStatusChange?: (status: SyncTransportStatus) => void;
   onSyncApplied?: (event: SyncAppliedEvent) => Promise<void> | void;
@@ -85,6 +93,7 @@ export interface SyncChainEvents {
   onFileSyncApplied?: (event: FileSyncAppliedEvent) => Promise<void> | void;
   onPeersChanged?: () => void;
   onSelfRemoved?: (event: SelfRemovedEvent) => Promise<void> | void;
+  onPeerRemovedAck?: (event: PeerRemovedAckEvent) => void;
   onSecurityRejection?: (reason: string, rootCid: string) => void;
 }
 
@@ -109,7 +118,9 @@ export class SyncChainManager {
   private unsubscribePeerSub: (() => void) | null = null;
   private unsubscribeRootDiscovered: (() => void) | null = null;
   private processingQueue: Promise<void> = Promise.resolve();
+  private connectedAt = 0;
   private readonly announcedForRemote = new Map<string, string>();
+  private readonly ackedRemovals = new Set<string>();
   private readonly retryTimers = new Set<number>();
   private readonly createEnvelopeCodec: EnvelopeCodecFactory;
 
@@ -189,6 +200,7 @@ export class SyncChainManager {
     this.auth = auth;
     this.chainFingerprint = fingerprint;
     this.envelopeCodec = this.createEnvelopeCodec(auth, fingerprint);
+    this.connectedAt = Date.now();
     this.config = {
       ...config,
       topic: cleanTopic,
@@ -252,7 +264,9 @@ export class SyncChainManager {
     this.retryTimers.clear();
     this.envelopeCodec?.reset();
     this.envelopeCodec = null;
+    this.connectedAt = 0;
     this.announcedForRemote.clear();
+    this.ackedRemovals.clear();
     await this.transport.stop();
     this.auth = null;
     this.chainFingerprint = null;
@@ -438,7 +452,17 @@ export class SyncChainManager {
         break;
       }
       case "peer_removed": {
+        if (!body.targetIpns) break;
         if (body.targetIpns === this.config.deviceIpns) {
+          if (body.removedAt < this.connectedAt) return;
+          void this.publishSecureMessage({
+            type: "peer_removed_ack",
+            targetIpns: body.targetIpns,
+            removedAt: body.removedAt,
+            senderIpns: this.config.deviceIpns,
+            deviceName: this.config.deviceName || "Obsidian",
+            alreadyApplied: false,
+          }).catch(() => {});
           await this.events.onSelfRemoved?.({
             removedByIpns: body.senderIpns,
             removedByDeviceName: body.deviceName || body.senderIpns.slice(0, 12),
@@ -446,7 +470,36 @@ export class SyncChainManager {
           });
           return;
         }
-        if (body.targetIpns) {
+        const bridge = this.engine.getIpldBridge();
+        const changed = bridge.removePeer(body.targetIpns, body.removedAt);
+        if (changed) {
+          await bridge.syncRoot();
+          this.events.onPeersChanged?.();
+        }
+        const ackKey = `${body.targetIpns}:${body.removedAt}`;
+        if (!this.ackedRemovals.has(ackKey)) {
+          this.ackedRemovals.add(ackKey);
+          void this.publishSecureMessage({
+            type: "peer_removed_ack",
+            targetIpns: body.targetIpns,
+            removedAt: body.removedAt,
+            senderIpns: this.config.deviceIpns,
+            deviceName: this.config.deviceName || "Obsidian",
+            alreadyApplied: !changed,
+          }).catch(() => {});
+        }
+        break;
+      }
+      case "peer_removed_ack": {
+        if (body.senderIpns === this.config.deviceIpns) return;
+        this.events.onPeerRemovedAck?.({
+          targetIpns: body.targetIpns,
+          removedAt: body.removedAt,
+          senderIpns: body.senderIpns,
+          deviceName: body.deviceName,
+          alreadyApplied: body.alreadyApplied,
+        });
+        if (body.targetIpns && body.targetIpns !== this.config.deviceIpns) {
           const bridge = this.engine.getIpldBridge();
           const changed = bridge.removePeer(body.targetIpns, body.removedAt);
           if (changed) {

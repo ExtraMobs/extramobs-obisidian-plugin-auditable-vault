@@ -58,6 +58,14 @@ export type PubSubMessageBody =
       removedAt: number;
       senderIpns: string;
       deviceName: string;
+    }
+  | {
+      type: "peer_removed_ack";
+      targetIpns: string;
+      removedAt: number;
+      senderIpns: string;
+      deviceName: string;
+      alreadyApplied: boolean;
     };
 
 export type OpenEnvelopeResult =
@@ -74,7 +82,6 @@ export interface IEnvelopeCodec {
   reset(): void;
 }
 
-const ENVELOPE_MAX_SKEW_MS = 5 * 60 * 1000;
 const NONCE_TTL_MS = 10 * 60 * 1000;
 
 function serializeSignature(sig: RepoRootHybridSignature): SerializedHybridSignature {
@@ -160,13 +167,6 @@ export class HybridEnvelopeCodec implements IEnvelopeCodec {
     }
 
     const now = Date.now();
-    if (Math.abs(now - envelope.timestamp) > ENVELOPE_MAX_SKEW_MS) {
-      return {
-        ok: false,
-        reason: "Envelope PubSub fora da janela de tempo permitida.",
-      };
-    }
-
     for (const [seen, seenAt] of this.seenNonces.entries()) {
       if (now - seenAt > NONCE_TTL_MS) {
         this.seenNonces.delete(seen);
