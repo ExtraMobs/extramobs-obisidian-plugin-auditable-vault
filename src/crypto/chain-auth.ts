@@ -399,7 +399,7 @@ export class HybridChainAuth implements IRootSigner, IRootVerifier {
       ed25519PubKey: new Uint8Array(this.ed25519PublicKey),
       mlDsaPubKey: new Uint8Array(this.mlDsaPublicKey),
       ed25519Sig: ed25519.sign(payload, this.ed25519SecretKey),
-      mlDsaSig: ml_dsa65.sign(payload, this.mlDsaSecretKey),
+      mlDsaSig: ml_dsa65.sign(payload, this.mlDsaSecretKey, { extraEntropy: false }),
     };
   }
 

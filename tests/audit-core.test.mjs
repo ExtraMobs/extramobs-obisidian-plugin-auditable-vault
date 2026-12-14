@@ -2039,7 +2039,9 @@ describe("Encrypted PubSub Protocol (root_request, zero-loop convergence, file_r
     assert.equal((await engineB.collectActiveVaultFiles(ipnsB)).length, 2);
 
     // Aguardar estabilização das publicações em voo e confirmar que não há ping-pong infinito
+    // e que ambos os dispositivos convergiram exatamente para o mesmo ROOT_CID
     await new Promise((r) => setTimeout(r, 80));
+    assert.equal(await engineA.getRootCidString(), await engineB.getRootCidString());
     const settledCount = net.publishedEnvelopes.length;
     await new Promise((r) => setTimeout(r, 100));
     assert.equal(net.publishedEnvelopes.length, settledCount);

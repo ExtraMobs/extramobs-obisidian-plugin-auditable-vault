@@ -545,7 +545,10 @@ export class SyncChainManager {
     const blocksFetched = await this.transport.fetchDag(remoteCid, knownCids);
     const importResult = await this.engine.applyImportedRoot(remoteCidStr, blocksFetched);
 
-    if (senderMeta?.senderIpns) {
+    if (
+      senderMeta?.senderIpns &&
+      !bridge.getAllPeerRecords().some((p) => p.ipnsKey === senderMeta.senderIpns)
+    ) {
       bridge.registerPeer({
         ipnsKey: senderMeta.senderIpns,
         deviceName: senderMeta.deviceName || senderMeta.senderIpns.slice(0, 12),
