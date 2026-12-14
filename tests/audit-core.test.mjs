@@ -1543,16 +1543,15 @@ describe("v0.0.3 Hybrid PQC (Ed25519 + ML-DSA-65), <IPNS>/... namespace, IBlockT
     assert.equal(filesOnB[0].content, "ola celular!");
     assert.equal(managerB.getPeers().some((p) => p.deviceName === "PC"), true);
 
-    // Convite minimalista carrega apenas fingerprint SHA-256 (+ canal quando != obsidian-vault)
+    // Convite minimalista carrega apenas SHA-256 hexadecimal puro (+ canal quando != obsidian-vault)
     const inviteCode = await managerA.getInviteCode();
-    assert.equal(inviteCode.startsWith("extramobs://"), true);
     assert.equal(inviteCode.includes("@vault-teste"), true);
-    assert.equal(inviteCode.length < 90, true);
+    assert.equal(inviteCode.startsWith("extramobs://"), false);
     const parsedInvite = SyncChainManager.parseInviteCode(inviteCode);
     assert.equal(parsedInvite.version, 2);
     assert.equal(parsedInvite.topic, "vault-teste");
-    assert.match(parsedInvite.chainFingerprint, /^[A-Za-z0-9_-]{40,48}$/);
-    const defaultTopicInvite = SyncChainManager.parseInviteCode(`extramobs://${parsedInvite.chainFingerprint}`);
+    assert.match(parsedInvite.chainFingerprint, /^[0-9a-f]{64}$/);
+    const defaultTopicInvite = SyncChainManager.parseInviteCode(parsedInvite.chainFingerprint);
     assert.equal(defaultTopicInvite.topic, "obsidian-vault");
 
     // Senha errada é rejeitada imediatamente pelo fingerprint antes de conectar

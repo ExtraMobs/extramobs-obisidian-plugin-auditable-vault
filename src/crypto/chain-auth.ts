@@ -38,14 +38,6 @@ function bytesToHex(bytes: Uint8Array): string {
   return out;
 }
 
-function toBase64Url(bytes: Uint8Array): string {
-  let binary = "";
-  for (let i = 0; i < bytes.length; i++) {
-    binary += String.fromCharCode(bytes[i]);
-  }
-  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
-}
-
 function hexToBytes(hex: string): Uint8Array {
   const clean = hex.trim().toLowerCase();
   if (clean.length % 2 !== 0 || !/^[0-9a-f]+$/.test(clean)) {
@@ -174,7 +166,7 @@ export class HybridChainAuth implements IRootSigner, IRootVerifier {
   }
 
   /**
-   * Retorna o fingerprint SHA-256 (base64url, 43 chars) da chave pública híbrida (Ed25519 + ML-DSA-65).
+   * Retorna o fingerprint SHA-256 hexadecimal (64 chars) da chave pública híbrida (Ed25519 + ML-DSA-65).
    * Identifica a cadeia de forma única e compacta no convite e no protocolo SYNC_REQUEST.
    */
   async getPublicKeyFingerprint(): Promise<string> {
@@ -184,7 +176,7 @@ export class HybridChainAuth implements IRootSigner, IRootVerifier {
     combined.set(this.ed25519PublicKey, 0);
     combined.set(this.mlDsaPublicKey, this.ed25519PublicKey.byteLength);
     const digest = await globalThis.crypto.subtle.digest("SHA-256", combined);
-    return toBase64Url(new Uint8Array(digest));
+    return bytesToHex(new Uint8Array(digest));
   }
 
   /**

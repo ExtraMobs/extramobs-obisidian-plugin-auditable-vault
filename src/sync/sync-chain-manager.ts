@@ -323,9 +323,9 @@ export class SyncChainManager {
       this.chainFingerprint ?? (await this.auth.getPublicKeyFingerprint());
     this.chainFingerprint = fingerprint;
     if (this.config.topic === DEFAULT_SYNC_TOPIC) {
-      return `${INVITE_PREFIX}${fingerprint}`;
+      return fingerprint;
     }
-    return `${INVITE_PREFIX}${fingerprint}@${encodeURIComponent(this.config.topic)}`;
+    return `${fingerprint}@${encodeURIComponent(this.config.topic)}`;
   }
 
   static parseInviteCode(raw: string): SyncChainInvite {
@@ -344,11 +344,11 @@ export class SyncChainManager {
     }
 
     const atIdx = body.indexOf("@");
-    const fp = atIdx >= 0 ? body.slice(0, atIdx).trim() : body.trim();
+    const fp = (atIdx >= 0 ? body.slice(0, atIdx) : body).trim().toLowerCase();
     const rawTopic = atIdx >= 0 ? body.slice(atIdx + 1).trim() : "";
 
-    if (!/^[A-Za-z0-9_-]{40,48}$/.test(fp)) {
-      throw new Error("Código de convite inválido.");
+    if (!/^[0-9a-f]{64}$/.test(fp)) {
+      throw new Error("Código de convite inválido. Informe o SHA-256 hexadecimal (64 caracteres).");
     }
 
     const topic = rawTopic ? decodeURIComponent(rawTopic).trim() : DEFAULT_SYNC_TOPIC;
