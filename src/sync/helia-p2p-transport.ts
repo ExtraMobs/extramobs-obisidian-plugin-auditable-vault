@@ -101,12 +101,8 @@ function isNonLocalAddr(addr: string): boolean {
 }
 
 function isBrowserDialableMultiaddr(addr: string): boolean {
-  return (
-    addr.includes("/wss") ||
-    addr.includes("/ws") ||
-    addr.includes("/webrtc-direct") ||
-    addr.includes("/webrtc")
-  );
+  const hop = addr.includes("/p2p-circuit") ? addr.split("/p2p-circuit")[0] : addr;
+  return hop.includes("/tls/ws") || hop.includes("/wss") || hop.includes("/ws") || hop.includes("/webrtc-direct");
 }
 
 function pickBestBrowserDialableMultiaddr(addrs: string[]): string | null {
@@ -162,11 +158,11 @@ function expandDialCandidates(multiaddrs: string[], peerIdStr?: string | null): 
   const score = (addr: string): number => {
     if (addr.includes("/dns4/") && (addr.includes("/tls/ws") || addr.includes("/wss")) && !addr.includes("/webrtc/")) return 0;
     if ((addr.includes("/tls/ws") || addr.includes("/wss")) && !addr.includes("/webrtc/")) return 1;
-    if (addr.includes("/p2p-circuit/p2p/") && !addr.includes("/webrtc/")) return 2;
-    if (addr.includes("/webrtc/")) return 3;
+    if (addr.includes("/webrtc-direct") && !addr.includes("/webrtc/")) return 2;
+    if (addr.includes("/ws") && !addr.includes("/webrtc/")) return 3;
     return 4;
   };
-  return out.sort((a, b) => score(a) - score(b));
+  return out.sort((a, b) => score(a) - score(b)).slice(0, 4);
 }
 
 function toBase64(bytes: Uint8Array): string {
@@ -233,6 +229,7 @@ export class HeliaP2pTransport implements ISyncTransport {
   private presenceIdentity: { privateKey: ChainIpnsKey; libp2pCid: CID } | null = null;
   private rootIdentity: { privateKey: ChainIpnsKey; libp2pCid: CID } | null = null;
   private readonly discoveredPeers = new Map<string, string[]>();
+  private readonly peerDialCooldownUntil = new Map<string, number>();
   private readonly listeners = new Set<SyncAnnouncementListener>();
   private readonly requestListeners = new Set<SyncRequestListener>();
   private readonly peerSubListeners = new Set<SyncPeerSubscribedListener>();
@@ -313,16 +310,24 @@ export class HeliaP2pTransport implements ISyncTransport {
     const targetId = normalizePeerIdString(peerIdStr);
     if (targetId && ownId && targetId === ownId) return false;
 
-    if (multiaddrs && multiaddrs.length > 0) {
-      for (const candidate of expandDialCandidates(multiaddrs, targetId)) {
-        try {
-          await this.helia.libp2p.dial(multiaddr(candidate) as never, {
-            signal: AbortSignal.timeout(10_000),
-          });
-          return true;
-        } catch {
-          // tenta próximo multiaddr (ex.: /tls/ws/.../p2p-circuit/p2p/ vs /webrtc/)
+    const candidates =
+      multiaddrs && multiaddrs.length > 0 ? expandDialCandidates(multiaddrs, targetId) : [];
+
+    if (candidates.length > 0) {
+      try {
+        await Promise.any(
+          candidates.map((candidate) =>
+            this.helia!.libp2p.dial(multiaddr(candidate) as never, {
+              signal: AbortSignal.timeout(7_000),
+            })
+          )
+        );
+        if (targetId) {
+          this.peerDialCooldownUntil.delete(targetId);
         }
+        return true;
+      } catch {
+        // todos os candidatos falharam ou expiraram
       }
     }
 
@@ -330,11 +335,12 @@ export class HeliaP2pTransport implements ISyncTransport {
       try {
         const parsedId = peerIdFromString(targetId);
         await this.helia.libp2p.dial(parsedId as never, {
-          signal: AbortSignal.timeout(12_000),
+          signal: AbortSignal.timeout(8_000),
         });
+        this.peerDialCooldownUntil.delete(targetId);
         return true;
       } catch {
-        // peer routing indisponível no momento
+        this.peerDialCooldownUntil.set(targetId, Date.now() + 45_000);
       }
     }
 
@@ -622,6 +628,7 @@ export class HeliaP2pTransport implements ISyncTransport {
     this.lastPresencePublishAt = 0;
     this.lastPublishedPresenceAddr = null;
     this.discoveredPeers.clear();
+    this.peerDialCooldownUntil.clear();
     this.subscribedTopic = null;
     this.channelCid = null;
     this.messageHandler = null;
@@ -878,9 +885,10 @@ export class HeliaP2pTransport implements ISyncTransport {
         // 404 ou timeout quando nenhum peer publicou presença ainda
       }
 
-      // Redisca peers já descobertos que ainda não estejam conectados
+      // Redisca peers já descobertos que ainda não estejam conectados e não estejam em cooldown
+      const nowMs = Date.now();
       for (const [peerId, addrs] of this.discoveredPeers.entries()) {
-        if (!connectedIds.has(peerId)) {
+        if (!connectedIds.has(peerId) && (this.peerDialCooldownUntil.get(peerId) ?? 0) <= nowMs) {
           void this.dialPeer(peerId, addrs);
         }
       }
@@ -919,7 +927,7 @@ export class HeliaP2pTransport implements ISyncTransport {
     const findTask = (async () => {
       try {
         for await (const provider of node.routing.findProviders(cid as never, {
-          signal: AbortSignal.timeout(15_000),
+          signal: AbortSignal.timeout(20_000),
         })) {
           const providerId = normalizePeerIdString(provider.id?.toString());
           if (!providerId || providerId === ownId) continue;
@@ -927,7 +935,10 @@ export class HeliaP2pTransport implements ISyncTransport {
           const dialable = expandDialCandidates(addrs, providerId);
           if (dialable.length === 0) continue;
           this.discoveredPeers.set(providerId, dialable);
-          if (!connectedIds.has(providerId)) {
+          if (
+            !connectedIds.has(providerId) &&
+            (this.peerDialCooldownUntil.get(providerId) ?? 0) <= Date.now()
+          ) {
             void this.dialPeer(providerId, dialable);
           }
         }
