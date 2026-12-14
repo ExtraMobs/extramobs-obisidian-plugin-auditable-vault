@@ -2306,7 +2306,6 @@ describe("Encrypted PubSub Protocol (root_request, zero-loop convergence, file_r
     await engineB.commitFile("Ext.md", "v1", "init\n\nnote_created\nExt.md");
     const carBytes = await engineB.exportCar();
     await engineA.importCar(carBytes);
-    await engineA.autoRebaseConflictFreeBranches();
     assert.equal(customCalled, 1);
 
     await engineA.dispose();

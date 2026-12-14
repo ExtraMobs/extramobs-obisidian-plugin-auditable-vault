@@ -418,7 +418,6 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
     await this.controller.recordGroupBoundary(vaultPath, closedContent, nextContent, (branchName) => {
       this.notifyBifurcation(branchName);
     });
-    this.sync?.scheduleAutoSyncPublish(400);
     this.sync?.scheduleIdleSealAndPublish(vaultPath, 1_500);
   }
 

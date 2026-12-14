@@ -137,6 +137,7 @@ export class DelegatedIpnsDiscovery {
   private rootIdentity: { privateKey: ChainIpnsKey; libp2pCid: CID } | null = null;
   private lastPresencePublishAt = 0;
   private lastPublishedPresenceAddr: string | null = null;
+  private lastDiscoveredRootCid: string | null = null;
 
   async start(chainEd25519Seed?: Uint8Array): Promise<void> {
     const client = delegatedRoutingV1HttpApiClient({
@@ -161,6 +162,7 @@ export class DelegatedIpnsDiscovery {
     this.rootIdentity = null;
     this.lastPresencePublishAt = 0;
     this.lastPublishedPresenceAddr = null;
+    this.lastDiscoveredRootCid = null;
   }
 
   async publishChainRootPointer(rootCid: string): Promise<void> {
@@ -178,6 +180,7 @@ export class DelegatedIpnsDiscovery {
       await client.putIPNS(identity.libp2pCid, marshalIPNSRecord(record), {
         signal: AbortSignal.timeout(12_000),
       });
+      this.lastDiscoveredRootCid = rootCid.trim();
     } catch {
       // roteamento IPNS público é best-effort em segundo plano
     }
@@ -238,6 +241,7 @@ export class DelegatedIpnsDiscovery {
     const connectedIds = new Set(node.libp2p.getPeers().map((p) => p.toString()));
 
     if (this.delegatedClient && this.presenceIdentity) {
+      let shouldPublishPresence = true;
       try {
         const raw = await this.delegatedClient.getIPNS(this.presenceIdentity.libp2pCid, {
           signal: AbortSignal.timeout(12_000),
@@ -249,6 +253,11 @@ export class DelegatedIpnsDiscovery {
             discoveredPeers.set(remotePeerId, [record.value]);
             if (!connectedIds.has(remotePeerId)) {
               void dialPeer(remotePeerId, [record.value]);
+            } else {
+              const seqAgeMs = Date.now() - Number(record.sequence ?? 0n);
+              if (seqAgeMs >= 0 && seqAgeMs < 120_000) {
+                shouldPublishPresence = false;
+              }
             }
           }
         }
@@ -263,7 +272,9 @@ export class DelegatedIpnsDiscovery {
         }
       }
 
-      await this.publishPresenceIfReady(listenMultiaddrs);
+      if (shouldPublishPresence) {
+        await this.publishPresenceIfReady(listenMultiaddrs);
+      }
     }
 
     if (this.delegatedClient && this.rootIdentity) {
@@ -274,7 +285,8 @@ export class DelegatedIpnsDiscovery {
         const record = unmarshalIPNSRecord(raw);
         if (typeof record.value === "string" && record.value.startsWith("/ipfs/")) {
           const remoteCid = record.value.slice("/ipfs/".length).split("/")[0]?.trim();
-          if (remoteCid) {
+          if (remoteCid && remoteCid !== this.lastDiscoveredRootCid) {
+            this.lastDiscoveredRootCid = remoteCid;
             onRemoteRootDiscovered(remoteCid);
           }
         }

@@ -174,7 +174,13 @@ export class DiskGitEngine implements IGitAuditEngine {
   async importCar(carBytes: Uint8Array): Promise<ImportCarResult> {
     return this.queue.enqueue(async () => {
       await this.ensureGitSkeleton();
-      return this.ipld.importCar(carBytes);
+      const res = await this.ipld.importCar(carBytes);
+      const rebased = await this.autoRebaseConflictFreeBranchesInternal();
+      if (rebased.length > 0) {
+        const rootCid = await this.ipld.syncRoot();
+        return { ...res, rootCid };
+      }
+      return res;
     });
   }
 
