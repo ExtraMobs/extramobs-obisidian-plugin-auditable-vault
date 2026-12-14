@@ -452,18 +452,28 @@ export class DiskGitEngine implements IGitAuditEngine {
           : Math.max(...newDeviceBranches.map((b) => b.sequence)) + 1;
       const branchName = formatBranchName(newVaultPath, nextSeq, this.deviceIpns);
 
-      const parentSha =
-        oldBranches.length > 0 ? oldBranches[oldBranches.length - 1].tipSha : null;
+      const parentShas: string[] = [];
+      for (let i = oldBranches.length - 1; i >= 0; i--) {
+        const tipSha = oldBranches[i].tipSha;
+        if (!parentShas.includes(tipSha)) {
+          parentShas.push(tipSha);
+        }
+      }
+      const normalizedOld = normalizeVaultPath(oldVaultPath);
       const normalizedNew = normalizeVaultPath(newVaultPath);
 
       const commitSha = await this.createAndPointBranchCommit(
         normalizedNew,
         content,
-        formatCommitMessage("rename", "note_renamed", `${oldVaultPath} -> ${newVaultPath}`),
+        formatCommitMessage("rename", "note_renamed", `${normalizedOld} -> ${normalizedNew}`),
         branchName,
-        parentSha ? [parentSha] : []
+        parentShas
       );
 
+      for (const oldBranch of oldBranches) {
+        await this.refs.deleteBranchRef(oldBranch.name);
+        await this.refs.clearEditPointer(oldVaultPath, oldBranch.deviceIpns);
+      }
       await this.refs.clearEditPointer(oldVaultPath, this.deviceIpns);
       await this.refs.setEditPointer(newVaultPath, branchName, commitSha, this.deviceIpns);
       await this.ipld.syncRoot();

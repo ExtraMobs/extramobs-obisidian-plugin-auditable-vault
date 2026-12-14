@@ -302,6 +302,7 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
     this.registerEvent(
       this.app.vault.on("rename", (file, oldPath) => {
         if (!isMarkdownFile(file) || !oldPath.toLowerCase().endsWith(".md")) return;
+        if (this.controller?.isSuppressed(oldPath) || this.controller?.isSuppressed(file.path)) return;
         void this.handleFileRename(oldPath, file);
       })
     );

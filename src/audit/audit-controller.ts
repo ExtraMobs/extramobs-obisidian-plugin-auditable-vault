@@ -54,6 +54,10 @@ export class AuditController {
     return this.suppressingFiles.has(vaultPath);
   }
 
+  hasCursor(vaultPath: string): boolean {
+    return this.cursors.has(vaultPath);
+  }
+
   async withSuppressed<T>(vaultPath: string, fn: () => Promise<T> | T): Promise<T> {
     this.suppressingFiles.add(vaultPath);
     try {

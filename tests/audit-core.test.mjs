@@ -370,8 +370,8 @@ for (const mode of ["nodefs-adapter", "mobile-in-memory"]) {
         });
         await engine2.init();
         const branchesAfterReload = await engine2.listBranches("Pasta/NotaA.md");
-        assert.equal(branchesAfterReload.length, 2);
-        assert.equal(await engine2.readFileAtCommit("Pasta/NotaA.md", a2.commitSha), "conteudo A v2");
+        assert.equal(branchesAfterReload.length, 0);
+        assert.equal(await engine2.readFileAtCommit("Arquivo/NotaARenomeada.md", a2.commitSha), "conteudo A v2");
         assert.equal((await engine2.getLog("NotaB.md/1")).length, 1);
         assert.equal(await engine2.readFileAtCommit("NotaB.md", recreatedB.commitSha), "nova nota B");
         await engine2.dispose();
@@ -2954,5 +2954,244 @@ describe("Encrypted PubSub Protocol (root_request, zero-loop convergence, file_r
 
     await managerA.disconnect();
     await managerB.disconnect();
+  });
+
+  it("propaga renomeação sem ressuscitar caminho antigo e concilia edição offline concorrente por ordem temporal", async () => {
+    const ipnsA = "k51qzi5uqu5dh6b0renameprop000000000000000000000000000000000001";
+    const ipnsB = "k51qzi5uqu5dh6b0renameprop000000000000000000000000000000000002";
+    const net = createSharedMockNetwork();
+
+    const engineA = new DiskGitEngine({ storage: createInMemoryStorage(), deviceIpns: ipnsA });
+    const engineB = new DiskGitEngine({ storage: createInMemoryStorage(), deviceIpns: ipnsB });
+    await engineA.init();
+    await engineB.init();
+
+    const vaultA = new Map();
+    const vaultB = new Map();
+    const mkMockApp = (vaultMap) => ({
+      vault: {
+        adapter: { exists: async (p) => vaultMap.has(p) },
+        getAbstractFileByPath: (p) => (vaultMap.has(p) ? new MockTFile(p) : null),
+        read: async (file) => vaultMap.get(file.path),
+        modify: async (file, content) => vaultMap.set(file.path, content),
+        create: async (p, content) => {
+          vaultMap.set(p, content);
+          return new MockTFile(p);
+        },
+        delete: async (file) => {
+          vaultMap.delete(file.path);
+        },
+        createFolder: async () => {},
+      },
+    });
+
+    const controllerA = new AuditController(engineA, { cursors: {} }, async () => {}, 0);
+    const controllerB = new AuditController(engineB, { cursors: {} }, async () => {}, 0);
+    const matA = new VaultNoteMaterializer(mkMockApp(vaultA), engineA, controllerA);
+    const matB = new VaultNoteMaterializer(mkMockApp(vaultB), engineB, controllerB);
+
+    let deletedOnA = [];
+    let deletedOnB = [];
+    const managerA = createGitSyncChainManager(engineA, net.createTransport(engineA, "12D3KooWRenA"), {
+      onSyncApplied: async (evt) => {
+        if (evt.importResult.deletedPaths?.length) {
+          deletedOnA = evt.importResult.deletedPaths;
+          await matA.deleteVaultFiles(evt.importResult.deletedPaths);
+        }
+        await matA.materializeActiveFiles(ipnsA);
+      },
+    });
+    const managerB = createGitSyncChainManager(engineB, net.createTransport(engineB, "12D3KooWRenB"), {
+      onSyncApplied: async (evt) => {
+        if (evt.importResult.deletedPaths?.length) {
+          deletedOnB = evt.importResult.deletedPaths;
+          await matB.deleteVaultFiles(evt.importResult.deletedPaths);
+        }
+        await matB.materializeActiveFiles(ipnsB);
+      },
+    });
+
+    const salt = generateChainSaltHex();
+    await managerA.connect({ topic: "ren-test", deviceIpns: ipnsA, deviceName: "PC", chainSaltHex: salt }, { password: "pw" });
+    await managerB.connect({ topic: "ren-test", deviceIpns: ipnsB, deviceName: "Celular", chainSaltHex: salt }, { password: "pw" });
+
+    // Cenário 1: A cria Antiga.md -> sincroniza -> A renomeia para Nova.md -> B apaga Antiga.md e cria Nova.md sem ressuscitar
+    await engineA.commitFile("Antiga.md", "conteudo inicial", "init\n\nnote_created\nAntiga.md");
+    vaultA.set("Antiga.md", "conteudo inicial");
+    await managerA.publishCurrentRoot();
+    for (let i = 0; i < 40 && !vaultB.has("Antiga.md"); i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.equal(vaultB.get("Antiga.md"), "conteudo inicial");
+
+    await engineA.renameFile("Antiga.md", "Nova.md", "conteudo inicial");
+    vaultA.delete("Antiga.md");
+    vaultA.set("Nova.md", "conteudo inicial");
+    await managerA.publishCurrentRoot();
+
+    for (let i = 0; i < 60 && (vaultB.has("Antiga.md") || !vaultB.has("Nova.md")); i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.deepEqual(deletedOnB, ["Antiga.md"]);
+    assert.equal(vaultB.has("Antiga.md"), false);
+    assert.equal(vaultB.get("Nova.md"), "conteudo inicial");
+    assert.equal(vaultA.has("Antiga.md"), false);
+
+    for (let i = 0; i < 50; i++) {
+      const cidA = await engineA.getRootCidString();
+      const cidB = await engineB.getRootCidString();
+      if (cidA && cidA === cidB) break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.equal(await engineA.getRootCidString(), await engineB.getRootCidString());
+
+    // Cenário 2: Edição offline concorrente + renomeação (Doc.md v1 -> A renomeia para DocRenomeado.md em t1, B edita Doc.md em t2 > t1)
+    await engineA.commitFile("Doc.md", "v1", "init\n\nnote_created\nDoc.md");
+    vaultA.set("Doc.md", "v1");
+    await managerA.publishCurrentRoot();
+    for (let i = 0; i < 40 && !vaultB.has("Doc.md"); i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    await managerA.disconnect();
+    await managerB.disconnect();
+
+    await engineA.renameFile("Doc.md", "DocRenomeado.md", "v1");
+    vaultA.delete("Doc.md");
+    vaultA.set("DocRenomeado.md", "v1");
+
+    const docOnB = (await engineB.collectActiveVaultFiles(ipnsB)).find((f) => f.vaultPath === "Doc.md");
+    assert.ok(docOnB);
+    await new Promise((r) => setTimeout(r, 1100));
+    await engineB.commitFile("Doc.md", "v2 editado em B", "edit\n\ngroup_closed", docOnB.commitSha);
+    vaultB.set("Doc.md", "v2 editado em B");
+
+    await managerA.connect({ topic: "ren-test", deviceIpns: ipnsA, deviceName: "PC", chainSaltHex: salt }, { password: "pw" });
+    await managerB.connect({ topic: "ren-test", deviceIpns: ipnsB, deviceName: "Celular", chainSaltHex: salt }, { password: "pw" });
+
+    for (let i = 0; i < 80; i++) {
+      const cidA = await engineA.getRootCidString();
+      const cidB = await engineB.getRootCidString();
+      if (cidA && cidA === cidB && vaultA.get("DocRenomeado.md") === "v2 editado em B" && vaultB.get("DocRenomeado.md") === "v2 editado em B") {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 20));
+    }
+
+    assert.equal(vaultA.has("Doc.md"), false);
+    assert.equal(vaultB.has("Doc.md"), false);
+    assert.equal(vaultA.get("DocRenomeado.md"), "v2 editado em B");
+    assert.equal(vaultB.get("DocRenomeado.md"), "v2 editado em B");
+    assert.ok(deletedOnA.includes("Doc.md") || deletedOnB.includes("Doc.md"));
+    assert.equal(await engineA.getRootCidString(), await engineB.getRootCidString());
+
+    await managerA.disconnect();
+    await managerB.disconnect();
+    await engineA.dispose();
+    await engineB.dispose();
+  });
+
+  it("executa replay cronológico por hash resolvendo colisão cruzada A->B e C->A", async () => {
+    const ipnsA = "k51qzi5uqu5dh6b0crossswap0000000000000000000000000000000000001";
+    const ipnsB = "k51qzi5uqu5dh6b0crossswap0000000000000000000000000000000000002";
+    const net = createSharedMockNetwork();
+
+    const engineA = new DiskGitEngine({ storage: createInMemoryStorage(), deviceIpns: ipnsA });
+    const engineB = new DiskGitEngine({ storage: createInMemoryStorage(), deviceIpns: ipnsB });
+    await engineA.init();
+    await engineB.init();
+
+    const vaultA = new Map();
+    const vaultB = new Map();
+    const mkMockApp = (vaultMap) => ({
+      vault: {
+        adapter: { exists: async (p) => vaultMap.has(p) },
+        getAbstractFileByPath: (p) => (vaultMap.has(p) ? new MockTFile(p) : null),
+        read: async (file) => vaultMap.get(file.path),
+        modify: async (file, content) => vaultMap.set(file.path, content),
+        create: async (p, content) => {
+          vaultMap.set(p, content);
+          return new MockTFile(p);
+        },
+        delete: async (file) => {
+          vaultMap.delete(file.path);
+        },
+        createFolder: async () => {},
+      },
+    });
+
+    const controllerA = new AuditController(engineA, { cursors: {} }, async () => {}, 0);
+    const controllerB = new AuditController(engineB, { cursors: {} }, async () => {}, 0);
+    const matA = new VaultNoteMaterializer(mkMockApp(vaultA), engineA, controllerA);
+    const matB = new VaultNoteMaterializer(mkMockApp(vaultB), engineB, controllerB);
+
+    let deletedOnB = [];
+    const managerA = createGitSyncChainManager(engineA, net.createTransport(engineA, "12D3KooWSwapA"), {
+      onSyncApplied: async (evt) => {
+        if (evt.importResult.deletedPaths?.length) {
+          await matA.deleteVaultFiles(evt.importResult.deletedPaths);
+        }
+        await matA.materializeActiveFiles(ipnsA);
+      },
+    });
+    const managerB = createGitSyncChainManager(engineB, net.createTransport(engineB, "12D3KooWSwapB"), {
+      onSyncApplied: async (evt) => {
+        if (evt.importResult.deletedPaths?.length) {
+          deletedOnB = evt.importResult.deletedPaths;
+          await matB.deleteVaultFiles(evt.importResult.deletedPaths);
+        }
+        await matB.materializeActiveFiles(ipnsB);
+      },
+    });
+
+    const salt = generateChainSaltHex();
+    await managerA.connect({ topic: "swap-test", deviceIpns: ipnsA, deviceName: "PC", chainSaltHex: salt }, { password: "pw" });
+    await managerB.connect({ topic: "swap-test", deviceIpns: ipnsB, deviceName: "Celular", chainSaltHex: salt }, { password: "pw" });
+
+    // 1. A cria A.md e C.md e sincroniza para B
+    await engineA.commitFile("A.md", "conteudo A", "init\n\nnote_created\nA.md");
+    vaultA.set("A.md", "conteudo A");
+    await engineA.commitFile("C.md", "conteudo C", "init\n\nnote_created\nC.md");
+    vaultA.set("C.md", "conteudo C");
+    await managerA.publishCurrentRoot();
+    for (let i = 0; i < 50 && (!vaultB.has("A.md") || !vaultB.has("C.md")); i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.equal(vaultB.get("A.md"), "conteudo A");
+    assert.equal(vaultB.get("C.md"), "conteudo C");
+
+    // 2. Em ordem cronológica: A.md -> B.md, depois C.md -> A.md
+    await new Promise((r) => setTimeout(r, 1100));
+    await engineA.renameFile("A.md", "B.md", "conteudo A");
+    vaultA.delete("A.md");
+    vaultA.set("B.md", "conteudo A");
+
+    await new Promise((r) => setTimeout(r, 1100));
+    await engineA.renameFile("C.md", "A.md", "conteudo C");
+    vaultA.delete("C.md");
+    vaultA.set("A.md", "conteudo C");
+
+    await managerA.publishCurrentRoot();
+    for (let i = 0; i < 120 && (vaultB.has("C.md") || vaultB.get("B.md") !== "conteudo A" || vaultB.get("A.md") !== "conteudo C"); i++) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+
+    assert.deepEqual(deletedOnB, ["C.md"]);
+    assert.equal(vaultB.has("C.md"), false);
+    assert.equal(vaultB.get("B.md"), "conteudo A");
+    assert.equal(vaultB.get("A.md"), "conteudo C");
+
+    for (let i = 0; i < 50; i++) {
+      const cidA = await engineA.getRootCidString();
+      const cidB = await engineB.getRootCidString();
+      if (cidA && cidA === cidB) break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.equal(await engineA.getRootCidString(), await engineB.getRootCidString());
+
+    await managerA.disconnect();
+    await managerB.disconnect();
+    await engineA.dispose();
+    await engineB.dispose();
   });
 });

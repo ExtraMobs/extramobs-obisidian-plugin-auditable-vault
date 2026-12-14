@@ -18,6 +18,7 @@ Todas as mudanças notáveis deste projeto serão documentadas neste arquivo.
 - Compatibilidade com `interface-blockstore@5` (`AsyncGenerator`) no `GitIpldBlockstore`.
 - Exclusão de notas pelo dispositivo recebedor (mesmo sem edições locais prévias), limpeza de refs de outros peers ao excluir, respeito a `isSuppressed` nos hooks `create`/`delete` e aplicação de exclusões na importação manual `.car`.
 - Loop infinito de bifurcações entre dispositivos após edições divergentes na mesma ref (deduplicação automática de branches idênticas, ordenação determinística na bifurcação e cooldown para CIDs antigos descobertos via DHT/IPNS).
+- Propagação completa de renomeações de notas e reconciliação em 2 fases com replay cronológico topológico por hash (`chronological-replay.ts`), evitando a ressurreição do caminho antigo e conciliando edições offline concorrentes e colisões cruzadas (`A -> B` seguido de `C -> A`).
 
 **Full Changelog**: https://github.com/ExtraMobs/extramobs-obisidian-plugin-auditable-vault/compare/0.0.2...0.0.3
 

@@ -129,7 +129,7 @@ export class VaultNoteMaterializer {
           const localBranches = await this.engine
             .getRefStore()
             .listDeviceBranches(item.vaultPath, targetIpns);
-          if (localBranches.length === 0) {
+          if (localBranches.length === 0 && !this.controller.hasCursor(item.vaultPath)) {
             // Arquivo pré-existente no cofre ainda não rastreado: registra a versão local e preserva o .md intacto
             const res = await this.engine.commitFile(
               item.vaultPath,
