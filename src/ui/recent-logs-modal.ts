@@ -4,7 +4,7 @@ import type {
   SyncLogEntry,
   SyncLogPage,
   SyncLogStore,
-} from "../sync/sync-log-store";
+} from "extramobs-sync-chain";
 
 export interface RecentLogsModalOptions {
   logStore: SyncLogStore;

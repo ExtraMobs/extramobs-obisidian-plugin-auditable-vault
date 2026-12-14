@@ -1,4 +1,4 @@
-import { AsyncSerialQueue } from "../core/async-queue";
+import { AsyncSerialQueue } from "extramobs-sync-chain";
 import { formatCommitMessage } from "../git/commit-message";
 import type { CommitResult, FileAuditState, IGitAuditEngine } from "../git/types";
 import { DraftQueue } from "./draft-queue";

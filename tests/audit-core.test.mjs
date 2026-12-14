@@ -117,6 +117,7 @@ let generateLocalDeviceIpns;
 let encodeRepoRoot;
 let verifyRepoRootBytes;
 let SyncChainManager;
+let createGitSyncChainManager;
 let SyncLogStore;
 let AuditController;
 let buildCommitGraph;
@@ -179,18 +180,24 @@ export * as branchNaming from ${JSON.stringify(join(projectRoot, "src/git/branch
 export { DiskGitEngine } from ${JSON.stringify(join(projectRoot, "src/git/disk-git-engine.ts"))};
 export * as gitCid from ${JSON.stringify(join(projectRoot, "src/ipld/git-cid.ts"))};
 export { CID } from "multiformats/cid";
-export { HybridChainAuth, generateChainSaltHex, generateLocalDeviceIpns } from ${JSON.stringify(join(projectRoot, "src/crypto/chain-auth.ts"))};
+export {
+  AsyncSerialQueue,
+  generateChainSaltHex,
+  generateLocalDeviceIpns,
+  generateNodePrivateKeyBase64,
+  HeliaP2pTransport,
+  HybridChainAuth,
+  SyncChainManager,
+  SyncLogStore,
+} from ${JSON.stringify(join(projectRoot, "packages/extramobs-sync-chain/src/index.ts"))};
+export { createGitSyncChainManager } from ${JSON.stringify(join(projectRoot, "src/sync/git-sync-state-adapter.ts"))};
 export { encodeRepoRoot, verifyRepoRootBytes } from ${JSON.stringify(join(projectRoot, "src/ipld/repo-root.ts"))};
-export { SyncChainManager } from ${JSON.stringify(join(projectRoot, "src/sync/sync-chain-manager.ts"))};
-export { SyncLogStore } from ${JSON.stringify(join(projectRoot, "src/sync/sync-log-store.ts"))};
 export { AuditController } from ${JSON.stringify(join(projectRoot, "src/audit/audit-controller.ts"))};
 export { DraftQueue } from ${JSON.stringify(join(projectRoot, "src/audit/draft-queue.ts"))};
-export { AsyncSerialQueue } from ${JSON.stringify(join(projectRoot, "src/core/async-queue.ts"))};
 export { sanitizeSettings } from ${JSON.stringify(join(projectRoot, "src/settings/audit-settings.ts"))};
 export { detectDefaultDeviceName } from ${JSON.stringify(join(projectRoot, "src/settings/device-name.ts"))};
 export { VaultNoteMaterializer } from ${JSON.stringify(join(projectRoot, "src/audit/vault-note-materializer.ts"))};
 export { TFile as MockTFile } from "obsidian";
-export { HeliaP2pTransport, generateNodePrivateKeyBase64 } from ${JSON.stringify(join(projectRoot, "src/sync/helia-p2p-transport.ts"))};
 export { createAuditEditorExtension } from ${JSON.stringify(join(projectRoot, "src/editor/cm6-audit-extension.ts"))};
 export { EditorState } from "@codemirror/state";
 export { history, undo, redo } from "@codemirror/commands";
@@ -213,6 +220,7 @@ export { computeLineDiff, computeDiffStats } from ${JSON.stringify(join(projectR
     },
     alias: {
       obsidian: obsidianStubFile,
+      "extramobs-sync-chain": join(projectRoot, "packages/extramobs-sync-chain/src/index.ts"),
     },
     define: {
       "import.meta.url": "import_meta_url",
@@ -234,6 +242,7 @@ export { computeLineDiff, computeDiffStats } from ${JSON.stringify(join(projectR
   encodeRepoRoot = loaded.encodeRepoRoot;
   verifyRepoRootBytes = loaded.verifyRepoRootBytes;
   SyncChainManager = loaded.SyncChainManager;
+  createGitSyncChainManager = loaded.createGitSyncChainManager;
   SyncLogStore = loaded.SyncLogStore;
   AuditController = loaded.AuditController;
   buildCommitGraph = loaded.buildCommitGraph;
@@ -1520,10 +1529,10 @@ describe("v0.0.3 Hybrid PQC (Ed25519 + ML-DSA-65), <IPNS>/... namespace, IBlockT
     const rejectionsB = [];
     const syncAppliedB = [];
 
-    const managerA = new SyncChainManager(engineA, createMockTransport(engineA, "12D3KooWPeerA"), {
+    const managerA = createGitSyncChainManager(engineA, createMockTransport(engineA, "12D3KooWPeerA"), {
       onSecurityRejection: (reason) => rejectionsA.push(reason),
     });
-    const managerB = new SyncChainManager(engineB, createMockTransport(engineB, "12D3KooWPeerB"), {
+    const managerB = createGitSyncChainManager(engineB, createMockTransport(engineB, "12D3KooWPeerB"), {
       onSecurityRejection: (reason, cid) => rejectionsB.push({ reason, cid }),
       onSyncApplied: (evt) => syncAppliedB.push(evt),
     });
@@ -1674,7 +1683,7 @@ describe("v0.0.3 Hybrid PQC (Ed25519 + ML-DSA-65), <IPNS>/... namespace, IBlockT
 
     const encEngine = new DiskGitEngine({ storage: createInMemoryStorage(), deviceIpns: generateLocalDeviceIpns() });
     await encEngine.init();
-    const encManager = new SyncChainManager(encEngine, createMockTransport(encEngine, "12D3KooWEnc"));
+    const encManager = createGitSyncChainManager(encEngine, createMockTransport(encEngine, "12D3KooWEnc"));
     await encManager.connect(
       { topic: "obsidian-vault", deviceIpns: encEngine.getDeviceIpns(), deviceName: "EncPC", chainSaltHex: salt1 },
       { password: "mesma-senha" }
@@ -1945,8 +1954,8 @@ describe("Encrypted PubSub Protocol (root_request, zero-loop convergence, file_r
     await engineB.init();
 
     const rejectionsB = [];
-    const managerA = new SyncChainManager(engineA, net.createTransport(engineA, "12D3KooWA"));
-    const managerB = new SyncChainManager(engineB, net.createTransport(engineB, "12D3KooWB"), {
+    const managerA = createGitSyncChainManager(engineA, net.createTransport(engineA, "12D3KooWA"));
+    const managerB = createGitSyncChainManager(engineB, net.createTransport(engineB, "12D3KooWB"), {
       onSecurityRejection: (reason) => rejectionsB.push(reason),
     });
 
@@ -2009,11 +2018,11 @@ describe("Encrypted PubSub Protocol (root_request, zero-loop convergence, file_r
 
     const rootResponsesA = [];
     const fileSyncsA = [];
-    const managerA = new SyncChainManager(engineA, net.createTransport(engineA, "12D3KooWA2"), {
+    const managerA = createGitSyncChainManager(engineA, net.createTransport(engineA, "12D3KooWA2"), {
       onRootResponse: (evt) => rootResponsesA.push(evt),
       onFileSyncApplied: (evt) => fileSyncsA.push(evt),
     });
-    const managerB = new SyncChainManager(engineB, net.createTransport(engineB, "12D3KooWB2"));
+    const managerB = createGitSyncChainManager(engineB, net.createTransport(engineB, "12D3KooWB2"));
 
     const salt = generateChainSaltHex();
     await managerA.connect({ topic: "proto-test", deviceIpns: ipnsA, deviceName: "PC", chainSaltHex: salt }, { password: "pw" });
@@ -2093,8 +2102,8 @@ describe("Encrypted PubSub Protocol (root_request, zero-loop convergence, file_r
     await engineB.init();
 
     let peersChangedCountB = 0;
-    const managerA = new SyncChainManager(engineA, net.createTransport(engineA, "12D3KooWPA"));
-    const managerB = new SyncChainManager(engineB, net.createTransport(engineB, "12D3KooWPB"), {
+    const managerA = createGitSyncChainManager(engineA, net.createTransport(engineA, "12D3KooWPA"));
+    const managerB = createGitSyncChainManager(engineB, net.createTransport(engineB, "12D3KooWPB"), {
       onPeersChanged: () => {
         peersChangedCountB++;
       },
@@ -2173,8 +2182,8 @@ describe("Encrypted PubSub Protocol (root_request, zero-loop convergence, file_r
     const matA = new VaultNoteMaterializer(mkApp(vaultA), engineA, controllerA);
     const matB = new VaultNoteMaterializer(mkApp(vaultB), engineB, controllerB);
 
-    const managerA = new SyncChainManager(engineA, net.createTransport(engineA, "12D3KooWRA"));
-    const managerB = new SyncChainManager(engineB, net.createTransport(engineB, "12D3KooWRB"));
+    const managerA = createGitSyncChainManager(engineA, net.createTransport(engineA, "12D3KooWRA"));
+    const managerB = createGitSyncChainManager(engineB, net.createTransport(engineB, "12D3KooWRB"));
 
     const salt = generateChainSaltHex();
     await managerA.connect({ topic: "rebase-test", deviceIpns: ipnsA, deviceName: "PC", chainSaltHex: salt }, { password: "pw" });
@@ -2351,12 +2360,12 @@ describe("Encrypted PubSub Protocol (root_request, zero-loop convergence, file_r
     let selfRemovedEvent = null;
     let peerRemovedAckOnA = null;
     let deletedPathsSeenOnB = [];
-    const managerA = new SyncChainManager(engineA, net.createTransport(engineA, "12D3KooWDA"), {
+    const managerA = createGitSyncChainManager(engineA, net.createTransport(engineA, "12D3KooWDA"), {
       onPeerRemovedAck: (evt) => {
         peerRemovedAckOnA = evt;
       },
     });
-    const managerB = new SyncChainManager(engineB, net.createTransport(engineB, "12D3KooWDB"), {
+    const managerB = createGitSyncChainManager(engineB, net.createTransport(engineB, "12D3KooWDB"), {
       onSyncApplied: async (evt) => {
         if (evt.importResult.deletedPaths?.length) {
           deletedPathsSeenOnB = evt.importResult.deletedPaths;
@@ -2467,7 +2476,7 @@ describe("Encrypted PubSub Protocol (root_request, zero-loop convergence, file_r
 
     let deletedPathsOnA = [];
     let deletedPathsOnB = [];
-    const managerA = new SyncChainManager(engineA, net.createTransport(engineA, "12D3KooWDA2"), {
+    const managerA = createGitSyncChainManager(engineA, net.createTransport(engineA, "12D3KooWDA2"), {
       onSyncApplied: async (evt) => {
         if (evt.importResult.deletedPaths?.length) {
           deletedPathsOnA = evt.importResult.deletedPaths;
@@ -2476,7 +2485,7 @@ describe("Encrypted PubSub Protocol (root_request, zero-loop convergence, file_r
         await matA.materializeActiveFiles(ipnsA);
       },
     });
-    const managerB = new SyncChainManager(engineB, net.createTransport(engineB, "12D3KooWDB2"), {
+    const managerB = createGitSyncChainManager(engineB, net.createTransport(engineB, "12D3KooWDB2"), {
       onSyncApplied: async (evt) => {
         if (evt.importResult.deletedPaths?.length) {
           deletedPathsOnB = evt.importResult.deletedPaths;
@@ -2654,13 +2663,13 @@ describe("Encrypted PubSub Protocol (root_request, zero-loop convergence, file_r
     await engineB.init();
 
     const chainLogA = new SyncLogStore({ storage: createInMemoryStorage(), chunkSize: 10 });
-    const managerA = new SyncChainManager(
+    const managerA = createGitSyncChainManager(
       engineA,
       net.createTransport(engineA, "12D3KooWDALog"),
       {},
       { logger: chainLogA }
     );
-    const managerB = new SyncChainManager(
+    const managerB = createGitSyncChainManager(
       engineB,
       net.createTransport(engineB, "12D3KooWDBLog")
     );
@@ -2744,7 +2753,7 @@ describe("Encrypted PubSub Protocol (root_request, zero-loop convergence, file_r
 
     const logA = new SyncLogStore({ storage: createInMemoryStorage(), chunkSize: 50 });
     let syncCountA = 0;
-    const managerA = new SyncChainManager(
+    const managerA = createGitSyncChainManager(
       engineA,
       transportA,
       {
@@ -2754,7 +2763,7 @@ describe("Encrypted PubSub Protocol (root_request, zero-loop convergence, file_r
       },
       { logger: logA }
     );
-    const managerB = new SyncChainManager(engineB, net.createTransport(engineB, "12D3KooWNoLoopB"));
+    const managerB = createGitSyncChainManager(engineB, net.createTransport(engineB, "12D3KooWNoLoopB"));
 
     const salt = generateChainSaltHex();
     await managerA.connect({ topic: "noloop", deviceIpns: ipnsA, deviceName: "PC", chainSaltHex: salt }, { password: "pw" });
@@ -2798,6 +2807,7 @@ describe("Encrypted PubSub Protocol (root_request, zero-loop convergence, file_r
       "de A"
     );
 
+    await new Promise((r) => setTimeout(r, 1100));
     await engineB.commitFile("Bidirecional.md", "de B", "edit\n\ngroup_closed");
     await managerB.publishCurrentRoot();
     for (let i = 0; i < 40 && (await engineA.collectActiveVaultFiles(ipnsA)).find((f) => f.vaultPath === "Bidirecional.md")?.content !== "de B"; i++) {
@@ -2812,5 +2822,137 @@ describe("Encrypted PubSub Protocol (root_request, zero-loop convergence, file_r
     await managerB.disconnect();
     await engineA.dispose();
     await engineB.dispose();
+  });
+
+  it("executa SyncChainManager de packages/extramobs-sync-chain de forma 100% isolada sem Git nem Obsidian", async () => {
+    const { sha256 } = await import("multiformats/hashes/sha2");
+    const rawCodec = await import("multiformats/codecs/raw");
+
+    const blocks = new Map();
+    const mkGenericAdapter = () => {
+      let stateValue = null;
+      let currentCid = null;
+      const peers = new Map();
+      const encoder = new TextEncoder();
+      const decoder = new TextDecoder();
+
+      return {
+        setValue: (val) => {
+          stateValue = val;
+        },
+        getValue: () => stateValue,
+        async getRootCidString() {
+          return currentCid;
+        },
+        async syncRoot() {
+          const payload = encoder.encode(JSON.stringify({ value: stateValue }));
+          const digest = await sha256.digest(payload);
+          const cid = CID.createV1(rawCodec.code, digest);
+          currentCid = cid.toString();
+          blocks.set(currentCid, payload);
+          return currentCid;
+        },
+        async hasLocalData() {
+          return stateValue !== null;
+        },
+        setAuth() {},
+        async verifyCurrentSignedRoot() {
+          return { hasSignedRoot: false, valid: true };
+        },
+        getPeers() {
+          return Array.from(peers.values());
+        },
+        registerPeer(peer) {
+          peers.set(peer.ipnsKey, peer);
+        },
+        touchPeerActivity(ipnsKey, deviceName, timestampMs) {
+          const prev = peers.get(ipnsKey);
+          peers.set(ipnsKey, {
+            ipnsKey,
+            deviceName,
+            addedAt: prev?.addedAt ?? timestampMs,
+            lastActiveAt: timestampMs,
+          });
+        },
+        removePeer(ipnsKey, removedAt) {
+          const prev = peers.get(ipnsKey);
+          if (!prev) return false;
+          prev.removedAt = removedAt;
+          return true;
+        },
+        async inspectRemoteRoot(_cid, rootBytes) {
+          const parsed = JSON.parse(decoder.decode(rootBytes));
+          return {
+            valid: true,
+            remoteHasUpdates: parsed.value !== null && parsed.value !== stateValue,
+            localHasUpdatesForRemote: false,
+          };
+        },
+        async collectReachableCids() {
+          return new Set();
+        },
+        async applyImportedRoot(remoteCidStr) {
+          const bytes = blocks.get(remoteCidStr);
+          const parsed = JSON.parse(decoder.decode(bytes));
+          stateValue = parsed.value;
+          currentCid = remoteCidStr;
+          return { appliedValue: stateValue };
+        },
+      };
+    };
+
+    const listeners = new Set();
+    const mkGenericTransport = (peerId) => {
+      let status = "disconnected";
+      let onEnv = () => {};
+      return {
+        getStatus: () => status,
+        getPeerId: () => peerId,
+        getMultiaddrs: () => [],
+        getNetworkStats: () => ({ connectedPeers: 1, channelSubscribers: 1, listenMultiaddrs: [] }),
+        dialPeer: async () => true,
+        start: async () => {
+          status = "connected";
+          listeners.add(onEnv);
+        },
+        stop: async () => {
+          status = "disconnected";
+          listeners.delete(onEnv);
+        },
+        publishEnvelope: async (env) => {
+          for (const fn of listeners) {
+            if (fn !== onEnv) setTimeout(() => fn(env), 5);
+          }
+        },
+        onEnvelope: (cb) => {
+          onEnv = cb;
+          listeners.add(onEnv);
+          return () => listeners.delete(onEnv);
+        },
+        onPeerSubscribed: () => () => {},
+        fetchBlock: async (cid) => blocks.get(cid.toString()),
+        fetchDag: async () => 1,
+      };
+    };
+
+    const stateA = mkGenericAdapter();
+    const stateB = mkGenericAdapter();
+    const managerA = new SyncChainManager(stateA, mkGenericTransport("12D3KooWGenA"));
+    const managerB = new SyncChainManager(stateB, mkGenericTransport("12D3KooWGenB"));
+
+    const salt = generateChainSaltHex();
+    await managerA.connect({ topic: "generic-pkg", deviceIpns: "dev-a", deviceName: "App A", chainSaltHex: salt }, { password: "pw" });
+    await managerB.connect({ topic: "generic-pkg", deviceIpns: "dev-b", deviceName: "App B", chainSaltHex: salt }, { password: "pw" });
+
+    stateA.setValue({ counter: 42, status: "ok" });
+    await managerA.publishCurrentRoot();
+
+    for (let i = 0; i < 40 && stateB.getValue()?.counter !== 42; i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.deepEqual(stateB.getValue(), { counter: 42, status: "ok" });
+
+    await managerA.disconnect();
+    await managerB.disconnect();
   });
 });

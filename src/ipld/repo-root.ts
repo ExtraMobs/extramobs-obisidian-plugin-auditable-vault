@@ -6,7 +6,7 @@ import {
   type IRootSigner,
   type IRootVerifier,
   type RepoRootHybridSignature,
-} from "../crypto/chain-auth";
+} from "extramobs-sync-chain";
 import type { IBinaryStorageAdapter } from "../git/storage-adapter";
 import { cidToGitSha, DAG_CBOR_CODEC, gitShaToCid } from "./git-cid";
 import type { GitIpldBlockstore } from "./git-ipld-blockstore";

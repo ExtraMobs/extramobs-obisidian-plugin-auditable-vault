@@ -1,0 +1,23 @@
+{
+  "name": "extramobs-sync-chain",
+  "version": "0.1.0",
+  "description": "Isolated P2P sync chain protocol with hybrid PQC signatures, encrypted GossipSub envelopes, Helia/libp2p transport, and CAR v1 transfer.",
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit --skipLibCheck"
+  },
+  "dependencies": {
+    "@ipld/dag-cbor": "^11.0.0",
+    "@libp2p/gossipsub": "^17.2.7",
+    "@noble/curves": "^2.5.0",
+    "@noble/post-quantum": "^0.8.0",
+    "helia": "^7.2.1",
+    "ipns": "^11.0.1",
+    "multiformats": "^14.0.8"
+  }
+}

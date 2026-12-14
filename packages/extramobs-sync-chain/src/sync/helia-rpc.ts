@@ -3,7 +3,7 @@ import type { createHelia } from "helia";
 import { CID } from "multiformats/cid";
 import { UTF8_DECODER, UTF8_ENCODER } from "../core/encoding";
 import { decodeCarV1, encodeCarV1 } from "../ipld/car-codec";
-import type { GitIpldBlockstore } from "../ipld/git-ipld-blockstore";
+import type { IDagBlockstore } from "../ipld/dag-blockstore";
 
 export const BLOCK_PROTOCOL = "/extramobs/block/1.0.0";
 export const CAR_PROTOCOL = "/extramobs/car/1.0.0";
@@ -54,7 +54,7 @@ export function collectCids(value: unknown, out: CID[]): void {
 
 export async function registerDirectBlockProtocols(
   node: Awaited<ReturnType<typeof createHelia>>,
-  blockstore: GitIpldBlockstore
+  blockstore: IDagBlockstore
 ): Promise<void> {
   await node.libp2p.handle(
     BLOCK_PROTOCOL,
@@ -161,7 +161,7 @@ async function openPeerProtocolStream(
 
 export async function fetchBlockDirect(
   node: Awaited<ReturnType<typeof createHelia>>,
-  blockstore: GitIpldBlockstore,
+  blockstore: IDagBlockstore,
   candidates: string[],
   cid: CID
 ): Promise<Uint8Array | null> {
@@ -184,7 +184,7 @@ export async function fetchBlockDirect(
 
 export async function fetchDagViaCar(
   node: Awaited<ReturnType<typeof createHelia>>,
-  blockstore: GitIpldBlockstore,
+  blockstore: IDagBlockstore,
   candidates: string[],
   rootCid: CID,
   stopAtCids?: Set<string>

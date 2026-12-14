@@ -5,7 +5,7 @@
   "main": "main.js",
   "scripts": {
     "dev": "node esbuild.config.mjs",
-    "build": "tsc -noEmit -skipLibCheck && node esbuild.config.mjs production",
+    "build": "tsc -p packages/extramobs-sync-chain/tsconfig.json --noEmit -skipLibCheck && tsc -noEmit -skipLibCheck && node esbuild.config.mjs production",
     "test": "node --test --test-force-exit tests/*.test.mjs",
     "version": "node version-bump.mjs && git add manifest.json versions.json"
   },

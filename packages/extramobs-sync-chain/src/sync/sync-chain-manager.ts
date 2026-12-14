@@ -4,16 +4,6 @@ import {
   HybridChainAuth,
   type SerializedChainCredentials,
 } from "../crypto/chain-auth";
-import type { DiskGitEngine } from "../git/disk-git-engine";
-import { EDIT_BRANCH_PREFIX, parseAuditBranchName } from "../git/branch-naming";
-import { cidToGitSha } from "../ipld/git-cid";
-import type { ImportCarResult } from "../ipld/ipld-repo-bridge";
-import {
-  isPeerActive,
-  repoRootRefsToShaMap,
-  verifyRepoRootBytes,
-  type RepoRootPeer,
-} from "../ipld/repo-root";
 import {
   HybridEnvelopeCodec,
   type IEnvelopeCodec,
@@ -26,6 +16,7 @@ import {
   parseInviteCode,
   type SyncChainInvite,
 } from "./invite-codec";
+import type { ISyncStateAdapter, SyncPeerRecord } from "./state-adapter";
 import type { ISyncLogger, SyncLogDirection, SyncLogLevel } from "./sync-log-store";
 import type {
   ISyncTransport,
@@ -47,12 +38,12 @@ export interface SyncChainConfig {
   knownPeerEndpoints?: SyncPeerEndpoint[];
 }
 
-export interface SyncAppliedEvent {
+export interface SyncAppliedEvent<TApplyResult = unknown> {
   remoteRootCid: string;
   senderIpns: string;
   deviceName: string;
   blocksFetched: number;
-  importResult: ImportCarResult;
+  importResult: TApplyResult;
 }
 
 export interface RootResponseEvent {
@@ -88,9 +79,9 @@ export interface PeerRemovedAckEvent {
   alreadyApplied: boolean;
 }
 
-export interface SyncChainEvents {
+export interface SyncChainEvents<TApplyResult = unknown> {
   onStatusChange?: (status: SyncTransportStatus) => void;
-  onSyncApplied?: (event: SyncAppliedEvent) => Promise<void> | void;
+  onSyncApplied?: (event: SyncAppliedEvent<TApplyResult>) => Promise<void> | void;
   onRootResponse?: (event: RootResponseEvent) => void;
   onFileSyncApplied?: (event: FileSyncAppliedEvent) => Promise<void> | void;
   onPeersChanged?: () => void;
@@ -109,9 +100,10 @@ const RETRY_DELAYS_MS = [4_000, 10_000];
 /**
  * Fachada de alto nível da Sync Chain:
  * orquestra autenticação híbrida (`Ed25519 + ML-DSA-65`), transporte P2P (`ISyncTransport`),
- * codec de envelope injetável (`IEnvelopeCodec`), convergência sem loop e sincronização reativa por arquivo.
+ * adaptador de estado agnóstico (`ISyncStateAdapter`), codec de envelope (`IEnvelopeCodec`)
+ * e convergência bidirecional sem loop.
  */
-export class SyncChainManager {
+export class SyncChainManager<TApplyResult = unknown> {
   private auth: HybridChainAuth | null = null;
   private envelopeCodec: IEnvelopeCodec | null = null;
   private chainFingerprint: string | null = null;
@@ -130,9 +122,9 @@ export class SyncChainManager {
   private readonly logger?: ISyncLogger;
 
   constructor(
-    private readonly engine: DiskGitEngine,
+    private readonly state: ISyncStateAdapter<TApplyResult>,
     private readonly transport: ISyncTransport,
-    private readonly events: SyncChainEvents = {},
+    private readonly events: SyncChainEvents<TApplyResult> = {},
     options?: { createEnvelopeCodec?: EnvelopeCodecFactory; logger?: ISyncLogger }
   ) {
     this.createEnvelopeCodec =
@@ -205,8 +197,8 @@ export class SyncChainManager {
     return this.transport.dialPeer(peerId, multiaddrs);
   }
 
-  getPeers(): RepoRootPeer[] {
-    return this.engine.getIpldBridge().getPeers();
+  getPeers(): SyncPeerRecord[] {
+    return this.state.getPeers();
   }
 
   isAuthenticated(): boolean {
@@ -247,9 +239,8 @@ export class SyncChainManager {
       throw new Error("Senha incorreta para esta cadeia.");
     }
 
-    const bridge = this.engine.getIpldBridge();
     if (!authInput.expectedChainFingerprint) {
-      const rootCheck = await bridge.verifyCurrentSignedRoot(auth);
+      const rootCheck = await this.state.verifyCurrentSignedRoot(auth);
       if (rootCheck.hasSignedRoot && !rootCheck.valid) {
         throw new Error("Senha incorreta para esta cadeia.");
       }
@@ -264,13 +255,13 @@ export class SyncChainManager {
       topic: cleanTopic,
     };
 
-    bridge.setAuth(auth);
-    bridge.touchPeerActivity(
+    this.state.setAuth(auth);
+    this.state.touchPeerActivity(
       config.deviceIpns,
       config.deviceName || "Obsidian",
       Date.now()
     );
-    await bridge.syncRoot();
+    await this.state.syncRoot();
 
     this.events.onStatusChange?.("connecting");
     try {
@@ -307,7 +298,13 @@ export class SyncChainManager {
         }) ?? null;
 
       this.events.onStatusChange?.(this.transport.getStatus());
-      this.logOp("info", "local", "connect", `Conectado ao canal "${cleanTopic}"`, `Dispositivo: ${config.deviceName || config.deviceIpns}`);
+      this.logOp(
+        "info",
+        "local",
+        "connect",
+        `Conectado ao canal "${cleanTopic}"`,
+        `Dispositivo: ${config.deviceName || config.deviceIpns}`
+      );
       await this.publishCurrentRoot();
       return auth.exportCredentials();
     } catch (err) {
@@ -344,7 +341,7 @@ export class SyncChainManager {
     await this.transport.stop();
     this.auth = null;
     this.chainFingerprint = null;
-    this.engine.getIpldBridge().setAuth(null);
+    this.state.setAuth(null);
     this.events.onStatusChange?.("disconnected");
     this.logOp("info", "local", "disconnect", "Desconectado da cadeia de sincronização");
   }
@@ -353,9 +350,7 @@ export class SyncChainManager {
     if (!this.config || !this.envelopeCodec || this.transport.getStatus() !== "connected") {
       return null;
     }
-    const bridge = this.engine.getIpldBridge();
-    const rootCid = await bridge.syncRoot();
-    const rootStr = rootCid.toString();
+    const rootStr = await this.state.syncRoot();
 
     await this.publishSecureMessage({
       type: "root_announce",
@@ -374,7 +369,7 @@ export class SyncChainManager {
     }
 
     const requestId = randomHex(16);
-    const knownRootCid = await this.engine.getRootCidString();
+    const knownRootCid = await this.state.getRootCidString();
     await this.publishSecureMessage({
       type: "root_request",
       requestId,
@@ -393,9 +388,12 @@ export class SyncChainManager {
     if (!this.config || !this.envelopeCodec || this.transport.getStatus() !== "connected") {
       return null;
     }
+    if (!this.state.getItemSyncContext) {
+      return null;
+    }
 
-    const ctx = await this.engine.getFileSyncContext(vaultPath);
-    if (!ctx.filePath) return null;
+    const ctx = await this.state.getItemSyncContext(vaultPath);
+    if (!ctx.itemPath) return null;
 
     const requestId = randomHex(16);
     await this.publishSecureMessage({
@@ -403,7 +401,7 @@ export class SyncChainManager {
       requestId,
       senderIpns: this.config.deviceIpns,
       deviceName: this.config.deviceName || "Obsidian",
-      filePath: ctx.filePath,
+      filePath: ctx.itemPath,
       renameHistory: ctx.renameHistory,
       branchCid: ctx.branchCid,
     });
@@ -415,22 +413,20 @@ export class SyncChainManager {
   }
 
   async addPeer(ipnsKey: string, deviceName: string): Promise<void> {
-    const bridge = this.engine.getIpldBridge();
-    bridge.registerPeer({
+    this.state.registerPeer({
       ipnsKey: ipnsKey.trim(),
       deviceName: deviceName.trim() || ipnsKey.slice(0, 12),
       addedAt: Date.now(),
     });
-    await bridge.syncRoot();
+    await this.state.syncRoot();
   }
 
   async removePeer(targetIpns: string): Promise<void> {
     const cleanTarget = targetIpns.trim();
     if (!cleanTarget) return;
-    const bridge = this.engine.getIpldBridge();
     const removedAt = Date.now();
-    bridge.removePeer(cleanTarget, removedAt);
-    await bridge.syncRoot();
+    this.state.removePeer(cleanTarget, removedAt);
+    await this.state.syncRoot();
     if (this.config && this.envelopeCodec && this.transport.getStatus() === "connected") {
       await this.publishSecureMessage({
         type: "peer_removed",
@@ -500,8 +496,7 @@ export class SyncChainManager {
     }
 
     if (body.senderIpns && body.senderIpns !== this.config.deviceIpns) {
-      const bridge = this.engine.getIpldBridge();
-      bridge.touchPeerActivity(
+      this.state.touchPeerActivity(
         body.senderIpns,
         body.deviceName || "Obsidian",
         envelope.timestamp || Date.now()
@@ -553,10 +548,9 @@ export class SyncChainManager {
           });
           return;
         }
-        const bridge = this.engine.getIpldBridge();
-        const changed = bridge.removePeer(body.targetIpns, body.removedAt);
+        const changed = this.state.removePeer(body.targetIpns, body.removedAt);
         if (changed) {
-          await bridge.syncRoot();
+          await this.state.syncRoot();
           this.events.onPeersChanged?.();
         }
         const ackKey = `${body.targetIpns}:${body.removedAt}`;
@@ -583,10 +577,9 @@ export class SyncChainManager {
           alreadyApplied: body.alreadyApplied,
         });
         if (body.targetIpns && body.targetIpns !== this.config.deviceIpns) {
-          const bridge = this.engine.getIpldBridge();
-          const changed = bridge.removePeer(body.targetIpns, body.removedAt);
+          const changed = this.state.removePeer(body.targetIpns, body.removedAt);
           if (changed) {
-            await bridge.syncRoot();
+            await this.state.syncRoot();
             this.events.onPeersChanged?.();
           }
         }
@@ -596,143 +589,84 @@ export class SyncChainManager {
   }
 
   /**
-   * Recebe um CID remoto, baixa o `RepoRoot`, valida a assinatura híbrida e só baixa o delta
-   * se houver refs ou peers novos; reanuncia apenas quando há convergência pendente, parando sem loop.
+   * Recebe um CID remoto, baixa o bloco raiz, delega validação/diff ao `ISyncStateAdapter`
+   * e só baixa o delta se houver atualizações; reanuncia apenas quando há convergência pendente.
    */
   async syncFromRemoteCid(
     remoteCidString: string,
     senderMeta?: { senderIpns?: string; deviceName?: string }
-  ): Promise<SyncAppliedEvent | null> {
-    if (!this.auth) {
+  ): Promise<SyncAppliedEvent<TApplyResult> | null> {
+    if (!this.auth || !this.config) {
       throw new Error("Sincronização não autenticada.");
     }
 
     const remoteCid = CID.parse(remoteCidString.trim());
     const remoteCidStr = remoteCid.toString();
-    const localCid = await this.engine.getRootCidString();
+    const localCid = await this.state.getRootCidString();
     if (localCid && localCid === remoteCidStr) {
       this.logOp("info", "local", "sync_skipped", "Raiz remota já idêntica à local", remoteCidStr);
       return null;
     }
 
     const rootBytes = await this.transport.fetchBlock(remoteCid);
-    const verification = await verifyRepoRootBytes(rootBytes, this.auth);
-    if (!verification.ok || !verification.root) {
-      const reason = verification.reason ?? "Assinatura inválida.";
-      this.logOp("warn", "in", "security_rejection", "RepoRoot remoto rejeitado", `${reason} (${remoteCidStr})`);
-      this.events.onSecurityRejection?.(reason, remoteCidStr);
+    const inspection = await this.state.inspectRemoteRoot(
+      remoteCid,
+      rootBytes,
+      this.auth,
+      this.config.deviceIpns,
+      senderMeta?.senderIpns
+    );
+    if (!inspection.valid) {
+      this.logOp(
+        "warn",
+        "in",
+        "security_rejection",
+        "RepoRoot remoto rejeitado",
+        `${inspection.reason} (${remoteCidStr})`
+      );
+      this.events.onSecurityRejection?.(inspection.reason, remoteCidStr);
       return null;
     }
 
-    const bridge = this.engine.getIpldBridge();
-    const objects = this.engine.getObjectStore();
-    const remoteRefs = repoRootRefsToShaMap(verification.root);
-    const localRefs = await bridge.listHeadRefs();
-    const remotePeers = verification.root.peers ?? [];
-    const localAllPeers = bridge.getAllPeerRecords();
-
-    const localPeersByIpns = new Map(localAllPeers.map((p) => [p.ipnsKey, p]));
-    let remoteHasNewPeers = remotePeers.some((rp) => {
-      const lp = localPeersByIpns.get(rp.ipnsKey);
-      if (!lp) return true;
-      if ((rp.removedAt ?? 0) > (lp.removedAt ?? 0)) return true;
-      const rpActive = rp.lastActiveAt ?? rp.addedAt;
-      const lpActive = lp.lastActiveAt ?? lp.addedAt;
-      if (isPeerActive(rp) !== isPeerActive(lp) && rpActive > (lp.removedAt ?? 0)) return true;
-      if (rp.deviceName !== lp.deviceName && rpActive >= lpActive) return true;
-      return rpActive - lpActive >= 60_000;
-    });
-    if (senderMeta?.senderIpns && !localPeersByIpns.has(senderMeta.senderIpns)) {
-      remoteHasNewPeers = true;
-    }
-
-    const localShasByNsKey = new Map<string, string[]>();
-    for (const [refName, sha] of Object.entries(localRefs)) {
-      if (!refName.startsWith("refs/heads/")) continue;
-      const branch = refName.slice("refs/heads/".length);
-      if (branch.startsWith(EDIT_BRANCH_PREFIX) || branch.startsWith("deleted-")) continue;
-      const parsed = parseAuditBranchName(branch);
-      if (!parsed) continue;
-      const nsKey = parsed.deviceIpns ? `${parsed.deviceIpns}/${parsed.pathKey}` : parsed.pathKey;
-      const list = localShasByNsKey.get(nsKey) ?? [];
-      if (!list.includes(sha)) list.push(sha);
-      localShasByNsKey.set(nsKey, list);
-    }
-
-    let remoteHasNewRefs = false;
-    for (const [refName, remoteSha] of Object.entries(remoteRefs)) {
-      const localSha = localRefs[refName];
-      if (!localSha) {
-        remoteHasNewRefs = true;
-        break;
-      }
-      if (localSha === remoteSha || (await objects.isAncestor(remoteSha, localSha))) {
-        continue;
-      }
-      let coveredInNs = false;
-      if (refName.startsWith("refs/heads/")) {
-        const branch = refName.slice("refs/heads/".length);
-        if (!branch.startsWith(EDIT_BRANCH_PREFIX) && !branch.startsWith("deleted-")) {
-          const parsed = parseAuditBranchName(branch);
-          if (parsed) {
-            const nsKey = parsed.deviceIpns ? `${parsed.deviceIpns}/${parsed.pathKey}` : parsed.pathKey;
-            for (const candSha of localShasByNsKey.get(nsKey) ?? []) {
-              if (candSha === remoteSha || (await objects.isAncestor(remoteSha, candSha))) {
-                coveredInNs = true;
-                break;
-              }
-            }
-          }
-        }
-      }
-      if (!coveredInNs) {
-        remoteHasNewRefs = true;
-        break;
-      }
-    }
-
-    if (!remoteHasNewRefs && !remoteHasNewPeers) {
-      if (this.config && this.transport.getStatus() === "connected" && localCid) {
-        const remotePeersByIpns = new Map(remotePeers.map((p) => [p.ipnsKey, p]));
-        const remoteHasUs = remotePeers.some(
-          (p) => p.ipnsKey === this.config!.deviceIpns && isPeerActive(p)
-        );
-        const localHasPeerDiff = localAllPeers.some((lp) => {
-          const rp = remotePeersByIpns.get(lp.ipnsKey);
-          return !rp || (lp.removedAt ?? 0) > (rp.removedAt ?? 0);
-        });
-        const weHaveDiffForRemote =
-          !remoteHasUs ||
-          localHasPeerDiff ||
-          Object.keys(localRefs).some((refName) => remoteRefs[refName] !== localRefs[refName]);
-        if (weHaveDiffForRemote && this.announcedForRemote.get(remoteCidStr) !== localCid) {
+    if (!inspection.remoteHasUpdates) {
+      if (this.transport.getStatus() === "connected" && localCid) {
+        if (
+          inspection.localHasUpdatesForRemote &&
+          this.announcedForRemote.get(remoteCidStr) !== localCid
+        ) {
           this.announcedForRemote.set(remoteCidStr, localCid);
           void this.publishCurrentRoot().catch(() => {});
         }
       }
-      this.logOp("info", "local", "sync_skipped", "Sem novas refs ou peers no RepoRoot remoto", remoteCidStr);
+      this.logOp(
+        "info",
+        "local",
+        "sync_skipped",
+        "Sem novas atualizações no estado remoto",
+        remoteCidStr
+      );
       return null;
     }
 
     const knownCids = localCid
-      ? await bridge.collectReachableCids(CID.parse(localCid))
+      ? await this.state.collectReachableCids(CID.parse(localCid))
       : undefined;
     const blocksFetched = await this.transport.fetchDag(remoteCid, knownCids);
-    const importResult = await this.engine.applyImportedRoot(remoteCidStr, blocksFetched);
+    const importResult = await this.state.applyImportedRoot(remoteCidStr, blocksFetched);
 
     if (
       senderMeta?.senderIpns &&
-      !bridge.getAllPeerRecords().some((p) => p.ipnsKey === senderMeta.senderIpns)
+      !this.state.getPeers().some((p) => p.ipnsKey === senderMeta.senderIpns)
     ) {
-      bridge.registerPeer({
+      this.state.registerPeer({
         ipnsKey: senderMeta.senderIpns,
         deviceName: senderMeta.deviceName || senderMeta.senderIpns.slice(0, 12),
         addedAt: Date.now(),
       });
     }
-    const newLocalCid = (await bridge.syncRoot()).toString();
+    const newLocalCid = await this.state.syncRoot();
 
-    const event: SyncAppliedEvent = {
+    const event: SyncAppliedEvent<TApplyResult> = {
       remoteRootCid: remoteCidStr,
       senderIpns: senderMeta?.senderIpns ?? "",
       deviceName: senderMeta?.deviceName ?? "Dispositivo remoto",
@@ -740,19 +674,18 @@ export class SyncChainManager {
       importResult,
     };
 
-    const { created, fastForwarded, bifurcated } = importResult.mergedRefs;
-    const deletedCount = importResult.deletedPaths?.length ?? 0;
+    const resultSummary = this.state.summarizeApplyResult?.(importResult) ?? "";
     this.logOp(
       "info",
       "in",
       "sync_applied",
       `Sincronização aplicada de ${event.deviceName} (${blocksFetched} bloco(s))`,
-      `CID: ${remoteCidStr} · criadas=${created.length}, ff=${fastForwarded.length}, bifurcadas=${bifurcated.length}, excluídas=${deletedCount}`
+      resultSummary ? `CID: ${remoteCidStr} · ${resultSummary}` : `CID: ${remoteCidStr}`
     );
 
     await this.events.onSyncApplied?.(event);
 
-    if (this.config && this.transport.getStatus() === "connected") {
+    if (this.transport.getStatus() === "connected") {
       this.announcedForRemote.set(remoteCidStr, newLocalCid);
       void this.publishCurrentRoot().catch(() => {});
     }
@@ -766,11 +699,10 @@ export class SyncChainManager {
     if (!this.config || !this.envelopeCodec) return;
     if (req.senderIpns === this.config.deviceIpns) return;
 
-    const bridge = this.engine.getIpldBridge();
     let localRootCid: string | null = null;
     try {
-      const localRefs = await bridge.listHeadRefs();
-      if (Object.keys(localRefs).length === 0) {
+      const hasData = await this.state.hasLocalData();
+      if (!hasData) {
         await this.publishSecureMessage({
           type: "root_response",
           requestId: req.requestId,
@@ -781,7 +713,7 @@ export class SyncChainManager {
           rootCid: null,
         });
       } else {
-        localRootCid = (await bridge.syncRoot()).toString();
+        localRootCid = await this.state.syncRoot();
         await this.publishSecureMessage({
           type: "root_response",
           requestId: req.requestId,
@@ -819,7 +751,7 @@ export class SyncChainManager {
     if (!this.config) return;
     if (resp.senderIpns === this.config.deviceIpns) return;
 
-    const localCid = await this.engine.getRootCidString();
+    const localCid = await this.state.getRootCidString();
     const alreadyInSync =
       resp.status === "ok" && Boolean(resp.rootCid) && resp.rootCid === localCid;
 
@@ -848,19 +780,20 @@ export class SyncChainManager {
   ): Promise<void> {
     if (!this.config || !this.envelopeCodec) return;
     if (req.senderIpns === this.config.deviceIpns) return;
+    if (!this.state.findItemForSyncRequest) return;
 
-    const match = await this.engine.findBranchForFileRequest(req.filePath, req.renameHistory);
+    const match = await this.state.findItemForSyncRequest(req.filePath, req.renameHistory);
     if (!match) return;
     if (req.branchCid && match.branchCid === req.branchCid) return;
 
-    const rootCid = await this.engine.getRootCidString();
+    const rootCid = await this.state.getRootCidString();
     await this.publishSecureMessage({
       type: "file_response",
       requestId: req.requestId,
       targetIpns: req.senderIpns,
       senderIpns: this.config.deviceIpns,
       deviceName: this.config.deviceName || "Obsidian",
-      filePath: match.filePath,
+      filePath: match.itemPath,
       branchName: match.branchName,
       branchCid: match.branchCid,
       rootCid,
@@ -871,29 +804,27 @@ export class SyncChainManager {
     resp: Extract<PubSubMessageBody, { type: "file_response" }>
   ): void {
     if (!this.config || resp.senderIpns === this.config.deviceIpns) return;
+    if (!this.state.getItemSyncContext || !this.state.applyImportedItem) return;
 
     this.processingQueue = this.processingQueue
       .then(async () => {
-        const ctx = await this.engine.getFileSyncContext(resp.filePath);
+        const ctx = await this.state.getItemSyncContext!(resp.filePath);
         if (ctx.branchCid === resp.branchCid) return;
 
         const branchCid = CID.parse(resp.branchCid);
-        const tipSha = cidToGitSha(branchCid);
-        if (!tipSha) return;
-        const bridge = this.engine.getIpldBridge();
         const knownCids = ctx.branchCid
-          ? await bridge.collectReachableCids(CID.parse(ctx.branchCid))
+          ? await this.state.collectReachableCids(CID.parse(ctx.branchCid))
           : undefined;
         const blocksFetched = await this.transport.fetchDag(branchCid, knownCids);
 
-        await this.engine.applyImportedBranchRef(resp.branchName, tipSha);
+        await this.state.applyImportedItem!(resp.branchName, branchCid);
         if (resp.senderIpns) {
-          bridge.registerPeer({
+          this.state.registerPeer({
             ipnsKey: resp.senderIpns,
             deviceName: resp.deviceName || resp.senderIpns.slice(0, 12),
             addedAt: Date.now(),
           });
-          await bridge.syncRoot();
+          await this.state.syncRoot();
         }
 
         this.logOp(

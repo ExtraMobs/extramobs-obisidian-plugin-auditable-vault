@@ -1,11 +1,11 @@
 import { App, Notice, Plugin, PluginSettingTab, Setting } from "obsidian";
 import type { PersistedAuditState } from "../audit/audit-controller";
-import type { SerializedChainCredentials } from "../crypto/chain-auth";
 import type {
+  SerializedChainCredentials,
   SyncNetworkStats,
   SyncPeerEndpoint,
   SyncTransportStatus,
-} from "../sync/sync-transport";
+} from "extramobs-sync-chain";
 import {
   confirmLeaveChain,
   promptChainPassword,

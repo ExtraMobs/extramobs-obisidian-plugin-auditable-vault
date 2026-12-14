@@ -1,6 +1,5 @@
 import { gossipsub } from "@libp2p/gossipsub";
 import { libp2pDefaults } from "@helia/libp2p";
-import * as dagCbor from "@ipld/dag-cbor";
 import {
   generateKeyPair,
   privateKeyFromProtobuf,
@@ -13,15 +12,13 @@ import { CID } from "multiformats/cid";
 import * as rawCodec from "multiformats/codecs/raw";
 import { sha256 } from "multiformats/hashes/sha2";
 import { fromBase64, toBase64, UTF8_DECODER, UTF8_ENCODER } from "../core/encoding";
-import { DAG_CBOR_CODEC, extractGitObjectLinks, GIT_RAW_CODEC } from "../ipld/git-cid";
-import type { GitIpldBlockstore } from "../ipld/git-ipld-blockstore";
+import type { IDagBlockstore } from "../ipld/dag-blockstore";
 import {
   DelegatedIpnsDiscovery,
   expandDialCandidates,
   normalizePeerIdString,
 } from "./helia-routing";
 import {
-  collectCids,
   fetchBlockDirect,
   fetchDagViaCar,
   registerDirectBlockProtocols,
@@ -62,7 +59,7 @@ export async function generateNodePrivateKeyBase64(): Promise<string> {
 
 /**
  * Implementação de `ISyncTransport` encapsulando Helia (`libp2p` + `GossipSub` + `Bitswap`)
- * sobre o `GitIpldBlockstore` em disco, compondo `DelegatedIpnsDiscovery` e `helia-rpc`.
+ * sobre um `IDagBlockstore`, compondo `DelegatedIpnsDiscovery` e `helia-rpc`.
  */
 export class HeliaP2pTransport implements ISyncTransport {
   private helia: Awaited<ReturnType<typeof createHelia>> | null = null;
@@ -82,7 +79,7 @@ export class HeliaP2pTransport implements ISyncTransport {
   private subscriptionHandler: ((evt: Event) => void) | null = null;
   private selfUpdateHandler: ((evt: Event) => void) | null = null;
 
-  constructor(private readonly blockstore: GitIpldBlockstore) {}
+  constructor(private readonly blockstore: IDagBlockstore) {}
 
   getStatus(): SyncTransportStatus {
     return this.status;
@@ -499,22 +496,10 @@ export class HeliaP2pTransport implements ISyncTransport {
         fetchedCount++;
       }
 
-      if (cid.code === DAG_CBOR_CODEC) {
-        const decoded = dagCbor.decode<unknown>(bytes);
-        const children: CID[] = [];
-        collectCids(decoded, children);
-        for (const child of children) {
-          const childKey = child.toString();
-          if (!visited.has(childKey) && !stopAtCids?.has(childKey)) {
-            queue.push(child);
-          }
-        }
-      } else if (cid.code === GIT_RAW_CODEC) {
-        for (const child of extractGitObjectLinks(bytes)) {
-          const childKey = child.toString();
-          if (!visited.has(childKey) && !stopAtCids?.has(childKey)) {
-            queue.push(child);
-          }
+      for (const child of this.blockstore.extractLinks(cid, bytes)) {
+        const childKey = child.toString();
+        if (!visited.has(childKey) && !stopAtCids?.has(childKey)) {
+          queue.push(child);
         }
       }
     }

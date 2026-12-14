@@ -1,15 +1,22 @@
 import type { EditorView } from "@codemirror/view";
 import { MarkdownView, Notice, Plugin, TFile } from "obsidian";
+import {
+  generateLocalDeviceIpns,
+  generateNodePrivateKeyBase64,
+  NoopBlockTransform,
+  SyncLogStore,
+  type SyncChainManager,
+  type SyncNetworkStats,
+  type SyncTransportStatus,
+} from "extramobs-sync-chain";
 import { AuditController, type PersistedAuditState } from "./audit/audit-controller";
 import { VaultNoteMaterializer } from "./audit/vault-note-materializer";
-import { NoopBlockTransform } from "./crypto/block-transform";
-import { generateLocalDeviceIpns } from "./crypto/chain-auth";
 import { createAuditEditorExtension, replaceEditorContent } from "./editor/cm6-audit-extension";
 import { formatCommitMessage } from "./git/commit-message";
 import { DiskGitEngine } from "./git/disk-git-engine";
 import { ObsidianVaultStorageAdapter } from "./git/storage-adapter";
 import type { IGitAuditEngine } from "./git/types";
-import type { IpldRepoBridge } from "./ipld/ipld-repo-bridge";
+import type { ImportCarResult, IpldRepoBridge } from "./ipld/ipld-repo-bridge";
 import {
   type AuditPluginSettings,
   type AuditSettingsHost,
@@ -20,11 +27,7 @@ import {
   type SyncChainPeerView,
 } from "./settings/audit-settings";
 import { detectDefaultDeviceName } from "./settings/device-name";
-import { generateNodePrivateKeyBase64 } from "./sync/helia-p2p-transport";
-import type { SyncChainManager } from "./sync/sync-chain-manager";
-import { SyncLogStore } from "./sync/sync-log-store";
 import { SyncOrchestrator } from "./sync/sync-orchestrator";
-import type { SyncNetworkStats, SyncTransportStatus } from "./sync/sync-transport";
 import { AuditHistoryModal } from "./ui/audit-modal";
 import { RecentLogsModal } from "./ui/recent-logs-modal";
 
@@ -49,7 +52,7 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
     return this.ipldBridge;
   }
 
-  getSyncChainManager(): SyncChainManager | null {
+  getSyncChainManager(): SyncChainManager<ImportCarResult> | null {
     return this.sync?.getSyncChainManager() ?? null;
   }
 

@@ -16,7 +16,12 @@
     "lib": [
       "DOM",
       "ES2022"
-    ]
+    ],
+    "paths": {
+      "extramobs-sync-chain": [
+        "./packages/extramobs-sync-chain/src/index.ts"
+      ]
+    }
   },
   "include": [
     "src/**/*.ts"

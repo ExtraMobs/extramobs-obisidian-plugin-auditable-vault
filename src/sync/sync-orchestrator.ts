@@ -4,23 +4,27 @@ import type { AuditController } from "../audit/audit-controller";
 import type { VaultNoteMaterializer } from "../audit/vault-note-materializer";
 import {
   generateChainSaltHex,
+  HeliaP2pTransport,
   HybridChainAuth,
+  SyncChainManager,
   type SerializedChainCredentials,
-} from "../crypto/chain-auth";
+  type SyncLogDirection,
+  type SyncLogLevel,
+  type SyncLogStore,
+  type SyncNetworkStats,
+  type SyncTransportStatus,
+} from "extramobs-sync-chain";
 import { replaceEditorContent } from "../editor/cm6-audit-extension";
 import { formatCommitMessage } from "../git/commit-message";
 import type { DiskGitEngine } from "../git/disk-git-engine";
-import type { IpldRepoBridge } from "../ipld/ipld-repo-bridge";
+import type { ImportCarResult, IpldRepoBridge } from "../ipld/ipld-repo-bridge";
 import {
   type AuditPluginSettings,
   DEFAULT_SYNC_CHAIN_SETTINGS,
   type SyncChainPeerView,
 } from "../settings/audit-settings";
 import { ChainJoinProgressModal, promptChainPassword } from "../ui/chain-password-modal";
-import { HeliaP2pTransport } from "./helia-p2p-transport";
-import { SyncChainManager } from "./sync-chain-manager";
-import type { SyncLogDirection, SyncLogLevel, SyncLogStore } from "./sync-log-store";
-import type { SyncNetworkStats, SyncTransportStatus } from "./sync-transport";
+import { createGitSyncChainManager } from "./git-sync-state-adapter";
 
 export interface SyncOrchestratorDeps {
   app: App;
@@ -43,7 +47,7 @@ export interface SyncOrchestratorDeps {
  */
 export class SyncOrchestrator {
   private readonly ipldBridge: IpldRepoBridge;
-  private readonly syncManager: SyncChainManager;
+  private readonly syncManager: SyncChainManager<ImportCarResult>;
   private sessionChainCredentials: SerializedChainCredentials | null = null;
   private autoSyncTimer: number | null = null;
   private idleSealTimer: number | null = null;
@@ -59,7 +63,7 @@ export class SyncOrchestrator {
   constructor(private readonly deps: SyncOrchestratorDeps) {
     this.ipldBridge = deps.engine.getIpldBridge();
     const transport = new HeliaP2pTransport(this.ipldBridge.getBlockstore());
-    this.syncManager = new SyncChainManager(
+    this.syncManager = createGitSyncChainManager(
       deps.engine,
       transport,
       {
@@ -168,7 +172,7 @@ export class SyncOrchestrator {
     return this.ipldBridge;
   }
 
-  getSyncChainManager(): SyncChainManager {
+  getSyncChainManager(): SyncChainManager<ImportCarResult> {
     return this.syncManager;
   }
 

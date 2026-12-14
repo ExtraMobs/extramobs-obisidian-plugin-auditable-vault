@@ -5,7 +5,7 @@ import {
   toArrayBuffer,
   UTF8_DECODER,
   UTF8_ENCODER,
-} from "../core/encoding";
+} from "extramobs-sync-chain";
 import { normalizeVaultPath } from "./branch-naming";
 import { joinPosix, type IBinaryStorageAdapter } from "./storage-adapter";
 import type { AuditCommit } from "./types";

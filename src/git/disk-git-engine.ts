@@ -1,6 +1,4 @@
-import { AsyncSerialQueue } from "../core/async-queue";
-import { UTF8_ENCODER } from "../core/encoding";
-import type { IBlockTransform } from "../crypto/block-transform";
+import { AsyncSerialQueue, UTF8_ENCODER, type IBlockTransform } from "extramobs-sync-chain";
 import { IpldRepoBridge, type ImportCarResult, type MergeRefsResult } from "../ipld/ipld-repo-bridge";
 import {
   compareDevicePriority,

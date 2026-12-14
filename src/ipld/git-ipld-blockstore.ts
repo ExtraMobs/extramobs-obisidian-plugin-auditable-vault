@@ -1,7 +1,11 @@
 import * as dagCbor from "@ipld/dag-cbor";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
-import { NoopBlockTransform, type IBlockTransform } from "../crypto/block-transform";
+import {
+  NoopBlockTransform,
+  type IBlockTransform,
+  type IDagBlockstore,
+} from "extramobs-sync-chain";
 import type { GitObjectStore } from "../git/git-object-store";
 import { joinPosix, type IBinaryStorageAdapter } from "../git/storage-adapter";
 import {
@@ -75,7 +79,7 @@ async function collectInputBytes(
  * - Blocos `dag-cbor` (`0x71`) ficam em `.git/ipld/blocks/<cid>.cbor`
  * - Suporta pipeline extensível `IBlockTransform` para futura criptografia simétrica de blocos.
  */
-export class GitIpldBlockstore implements IpldBlockstore {
+export class GitIpldBlockstore implements IpldBlockstore, IDagBlockstore {
   private readonly transform: IBlockTransform;
   private readonly recentCborCache = new Map<string, Uint8Array>();
 
@@ -188,6 +192,19 @@ export class GitIpldBlockstore implements IpldBlockstore {
   async listCborBlockFiles(): Promise<string[]> {
     const listed = await this.storage.list(IPLD_BLOCKS_DIR);
     return listed.files;
+  }
+
+  extractLinks(cid: CID, bytes: Uint8Array): CID[] {
+    if (cid.code === DAG_CBOR_CODEC) {
+      const decoded = dagCbor.decode<unknown>(bytes);
+      const children: CID[] = [];
+      collectCidsFromValue(decoded, children);
+      return children;
+    }
+    if (cid.code === GIT_RAW_CODEC) {
+      return extractGitObjectLinks(bytes);
+    }
+    return [];
   }
 
   /**

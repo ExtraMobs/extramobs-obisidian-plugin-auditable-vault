@@ -1,0 +1,229 @@
+import type { CID } from "multiformats/cid";
+import {
+  SyncChainManager,
+  type EnvelopeCodecFactory,
+  type HybridChainAuth,
+  type IRootVerifier,
+  type ISyncLogger,
+  type ISyncStateAdapter,
+  type ISyncTransport,
+  type ItemSyncContext,
+  type MatchedSyncItem,
+  type RemoteRootInspection,
+  type SyncChainEvents,
+  type SyncPeerRecord,
+} from "extramobs-sync-chain";
+import { EDIT_BRANCH_PREFIX, parseAuditBranchName } from "../git/branch-naming";
+import type { DiskGitEngine } from "../git/disk-git-engine";
+import { cidToGitSha } from "../ipld/git-cid";
+import type { ImportCarResult } from "../ipld/ipld-repo-bridge";
+import { isPeerActive, repoRootRefsToShaMap, verifyRepoRootBytes } from "../ipld/repo-root";
+
+/**
+ * Adaptador que conecta o `DiskGitEngine` / `IpldRepoBridge` do plugin Obsidian
+ * à interface agnóstica `ISyncStateAdapter` do pacote `extramobs-sync-chain`.
+ */
+export class GitSyncStateAdapter implements ISyncStateAdapter<ImportCarResult> {
+  constructor(private readonly engine: DiskGitEngine) {}
+
+  async getRootCidString(): Promise<string | null> {
+    return this.engine.getRootCidString();
+  }
+
+  async syncRoot(): Promise<string> {
+    return (await this.engine.getIpldBridge().syncRoot()).toString();
+  }
+
+  async hasLocalData(): Promise<boolean> {
+    const refs = await this.engine.getIpldBridge().listHeadRefs();
+    return Object.keys(refs).length > 0;
+  }
+
+  setAuth(auth: HybridChainAuth | null): void {
+    this.engine.getIpldBridge().setAuth(auth);
+  }
+
+  async verifyCurrentSignedRoot(
+    verifier: IRootVerifier
+  ): Promise<{ hasSignedRoot: boolean; valid: boolean }> {
+    return this.engine.getIpldBridge().verifyCurrentSignedRoot(verifier);
+  }
+
+  getPeers(): SyncPeerRecord[] {
+    return this.engine.getIpldBridge().getPeers();
+  }
+
+  registerPeer(peer: SyncPeerRecord): void {
+    this.engine.getIpldBridge().registerPeer(peer);
+  }
+
+  touchPeerActivity(ipnsKey: string, deviceName: string, timestampMs: number): void {
+    this.engine.getIpldBridge().touchPeerActivity(ipnsKey, deviceName, timestampMs);
+  }
+
+  removePeer(ipnsKey: string, removedAt: number): boolean {
+    return this.engine.getIpldBridge().removePeer(ipnsKey, removedAt);
+  }
+
+  async inspectRemoteRoot(
+    _remoteCid: CID,
+    rootBytes: Uint8Array,
+    verifier: IRootVerifier,
+    localDeviceIpns: string,
+    senderIpns?: string
+  ): Promise<RemoteRootInspection> {
+    const verification = await verifyRepoRootBytes(rootBytes, verifier);
+    if (!verification.ok || !verification.root) {
+      return {
+        valid: false,
+        reason: verification.reason ?? "Assinatura inválida.",
+      };
+    }
+
+    const bridge = this.engine.getIpldBridge();
+    const objects = this.engine.getObjectStore();
+    const remoteRefs = repoRootRefsToShaMap(verification.root);
+    const localRefs = await bridge.listHeadRefs();
+    const remotePeers = verification.root.peers ?? [];
+    const localAllPeers = bridge.getAllPeerRecords();
+
+    const localPeersByIpns = new Map(localAllPeers.map((p) => [p.ipnsKey, p]));
+    let remoteHasUpdates = remotePeers.some((rp) => {
+      const lp = localPeersByIpns.get(rp.ipnsKey);
+      if (!lp) return true;
+      if ((rp.removedAt ?? 0) > (lp.removedAt ?? 0)) return true;
+      const rpActive = rp.lastActiveAt ?? rp.addedAt;
+      const lpActive = lp.lastActiveAt ?? lp.addedAt;
+      if (isPeerActive(rp) !== isPeerActive(lp) && rpActive > (lp.removedAt ?? 0)) return true;
+      if (rp.deviceName !== lp.deviceName && rpActive >= lpActive) return true;
+      return rpActive - lpActive >= 60_000;
+    });
+    if (senderIpns && !localPeersByIpns.has(senderIpns)) {
+      remoteHasUpdates = true;
+    }
+
+    if (!remoteHasUpdates) {
+      const localShasByNsKey = new Map<string, string[]>();
+      for (const [refName, sha] of Object.entries(localRefs)) {
+        if (!refName.startsWith("refs/heads/")) continue;
+        const branch = refName.slice("refs/heads/".length);
+        if (branch.startsWith(EDIT_BRANCH_PREFIX) || branch.startsWith("deleted-")) continue;
+        const parsed = parseAuditBranchName(branch);
+        if (!parsed) continue;
+        const nsKey = parsed.deviceIpns ? `${parsed.deviceIpns}/${parsed.pathKey}` : parsed.pathKey;
+        const list = localShasByNsKey.get(nsKey) ?? [];
+        if (!list.includes(sha)) list.push(sha);
+        localShasByNsKey.set(nsKey, list);
+      }
+
+      for (const [refName, remoteSha] of Object.entries(remoteRefs)) {
+        const localSha = localRefs[refName];
+        if (!localSha) {
+          remoteHasUpdates = true;
+          break;
+        }
+        if (localSha === remoteSha || (await objects.isAncestor(remoteSha, localSha))) {
+          continue;
+        }
+        let coveredInNs = false;
+        if (refName.startsWith("refs/heads/")) {
+          const branch = refName.slice("refs/heads/".length);
+          if (!branch.startsWith(EDIT_BRANCH_PREFIX) && !branch.startsWith("deleted-")) {
+            const parsed = parseAuditBranchName(branch);
+            if (parsed) {
+              const nsKey = parsed.deviceIpns ? `${parsed.deviceIpns}/${parsed.pathKey}` : parsed.pathKey;
+              for (const candSha of localShasByNsKey.get(nsKey) ?? []) {
+                if (candSha === remoteSha || (await objects.isAncestor(remoteSha, candSha))) {
+                  coveredInNs = true;
+                  break;
+                }
+              }
+            }
+          }
+        }
+        if (!coveredInNs) {
+          remoteHasUpdates = true;
+          break;
+        }
+      }
+    }
+
+    let localHasUpdatesForRemote = false;
+    if (!remoteHasUpdates) {
+      const remotePeersByIpns = new Map(remotePeers.map((p) => [p.ipnsKey, p]));
+      const remoteHasUs = remotePeers.some(
+        (p) => p.ipnsKey === localDeviceIpns && isPeerActive(p)
+      );
+      const localHasPeerDiff = localAllPeers.some((lp) => {
+        const rp = remotePeersByIpns.get(lp.ipnsKey);
+        return !rp || (lp.removedAt ?? 0) > (rp.removedAt ?? 0);
+      });
+      localHasUpdatesForRemote =
+        !remoteHasUs ||
+        localHasPeerDiff ||
+        Object.keys(localRefs).some((refName) => remoteRefs[refName] !== localRefs[refName]);
+    }
+
+    return {
+      valid: true,
+      remoteHasUpdates,
+      localHasUpdatesForRemote,
+    };
+  }
+
+  async collectReachableCids(rootCid: CID): Promise<Set<string>> {
+    return this.engine.getIpldBridge().collectReachableCids(rootCid);
+  }
+
+  async applyImportedRoot(remoteCidStr: string, blocksFetched: number): Promise<ImportCarResult> {
+    return this.engine.applyImportedRoot(remoteCidStr, blocksFetched);
+  }
+
+  summarizeApplyResult(result: ImportCarResult): string {
+    const { created, fastForwarded, bifurcated } = result.mergedRefs;
+    const deletedCount = result.deletedPaths?.length ?? 0;
+    return `criadas=${created.length}, ff=${fastForwarded.length}, bifurcadas=${bifurcated.length}, excluídas=${deletedCount}`;
+  }
+
+  async getItemSyncContext(itemPath: string): Promise<ItemSyncContext> {
+    const ctx = await this.engine.getFileSyncContext(itemPath);
+    return {
+      itemPath: ctx.filePath,
+      branchCid: ctx.branchCid,
+      renameHistory: ctx.renameHistory,
+    };
+  }
+
+  async findItemForSyncRequest(
+    itemPath: string,
+    renameHistory: string[]
+  ): Promise<MatchedSyncItem | null> {
+    const match = await this.engine.findBranchForFileRequest(itemPath, renameHistory);
+    if (!match) return null;
+    return {
+      itemPath: match.filePath,
+      branchName: match.branchName,
+      branchCid: match.branchCid,
+    };
+  }
+
+  async applyImportedItem(branchName: string, branchCid: CID): Promise<void> {
+    const tipSha = cidToGitSha(branchCid);
+    if (!tipSha) return;
+    await this.engine.applyImportedBranchRef(branchName, tipSha);
+  }
+}
+
+export function createGitSyncChainManager(
+  engine: DiskGitEngine,
+  transport: ISyncTransport,
+  events: SyncChainEvents<ImportCarResult> = {},
+  options?: { createEnvelopeCodec?: EnvelopeCodecFactory; logger?: ISyncLogger }
+): SyncChainManager<ImportCarResult> {
+  return new SyncChainManager<ImportCarResult>(
+    new GitSyncStateAdapter(engine),
+    transport,
+    events,
+    options
+  );
+}

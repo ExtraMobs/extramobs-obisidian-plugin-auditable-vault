@@ -1,6 +1,6 @@
 import { AsyncSerialQueue } from "../core/async-queue";
 import { UTF8_DECODER, UTF8_ENCODER } from "../core/encoding";
-import type { IBinaryStorageAdapter } from "../git/storage-adapter";
+import type { IBinaryStorageAdapter } from "../core/storage";
 
 const DAY_MS = 86_400_000;
 const CHUNK_FILE_RE = /^(\d{4}-\d{2}-\d{2})-(\d{4})\.jsonl$/;

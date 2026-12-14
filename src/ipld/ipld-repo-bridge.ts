@@ -1,6 +1,11 @@
 import type { CID } from "multiformats/cid";
-import type { IBlockTransform } from "../crypto/block-transform";
-import type { IRootSigner, IRootVerifier } from "../crypto/chain-auth";
+import {
+  decodeCarV1,
+  encodeCarV1,
+  type IBlockTransform,
+  type IRootSigner,
+  type IRootVerifier,
+} from "extramobs-sync-chain";
 import {
   EDIT_BRANCH_PREFIX,
   isDeviceIpnsSegment,
@@ -9,7 +14,6 @@ import {
 import type { GitObjectStore } from "../git/git-object-store";
 import type { GitRefStore } from "../git/git-ref-store";
 import type { IBinaryStorageAdapter } from "../git/storage-adapter";
-import { decodeCarV1, encodeCarV1 } from "./car-codec";
 import { gitShaToCid } from "./git-cid";
 import { GitIpldBlockstore } from "./git-ipld-blockstore";
 import {

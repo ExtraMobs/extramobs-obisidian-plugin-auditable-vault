@@ -1,6 +1,6 @@
 import { CID } from "multiformats/cid";
 import * as Digest from "multiformats/hashes/digest";
-import { bytesToHex, hexToBytes } from "../core/encoding";
+import { bytesToHex, hexToBytes } from "extramobs-sync-chain";
 import { parseTreeBuffer } from "../git/git-object-store";
 
 export const GIT_RAW_CODEC = 0x78;
