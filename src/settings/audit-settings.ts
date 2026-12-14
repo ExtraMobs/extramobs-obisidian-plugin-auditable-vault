@@ -16,6 +16,7 @@ export interface SyncChainSettings {
   enabled: boolean;
   autoConnect: boolean;
   topic: string;
+  chainSaltHex: string;
   chainFingerprint: string;
   deviceName: string;
   deviceIpns: string;
@@ -48,6 +49,7 @@ export const DEFAULT_SYNC_CHAIN_SETTINGS: SyncChainSettings = {
   enabled: false,
   autoConnect: false,
   topic: "obsidian-vault",
+  chainSaltHex: "",
   chainFingerprint: "",
   deviceName: "",
   deviceIpns: "",
@@ -87,6 +89,14 @@ function sanitizeSyncChainSettings(raw?: Partial<SyncChainSettings> | null): Syn
     savedCredentials = {
       ed25519SeedHex: raw.savedCredentials.ed25519SeedHex,
       mlDsaSeedHex: raw.savedCredentials.mlDsaSeedHex,
+      ...(typeof raw.savedCredentials.chainSaltHex === "string" &&
+      /^[0-9a-f]{32}$/.test(raw.savedCredentials.chainSaltHex.trim().toLowerCase())
+        ? { chainSaltHex: raw.savedCredentials.chainSaltHex.trim().toLowerCase() }
+        : {}),
+      ...(typeof raw.savedCredentials.inviteWrapKeyHex === "string" &&
+      /^[0-9a-f]{64}$/.test(raw.savedCredentials.inviteWrapKeyHex.trim().toLowerCase())
+        ? { inviteWrapKeyHex: raw.savedCredentials.inviteWrapKeyHex.trim().toLowerCase() }
+        : {}),
     };
   }
 
@@ -98,6 +108,11 @@ function sanitizeSyncChainSettings(raw?: Partial<SyncChainSettings> | null): Syn
         ? raw.autoConnect
         : DEFAULT_SYNC_CHAIN_SETTINGS.autoConnect,
     topic: sanitizeSingleLine(raw?.topic, DEFAULT_SYNC_CHAIN_SETTINGS.topic),
+    chainSaltHex:
+      typeof raw?.chainSaltHex === "string" &&
+      /^[0-9a-f]{32}$/.test(raw.chainSaltHex.trim().toLowerCase())
+        ? raw.chainSaltHex.trim().toLowerCase()
+        : "",
     chainFingerprint:
       typeof raw?.chainFingerprint === "string" &&
       /^[0-9a-f]{64}$/.test(raw.chainFingerprint.trim().toLowerCase())

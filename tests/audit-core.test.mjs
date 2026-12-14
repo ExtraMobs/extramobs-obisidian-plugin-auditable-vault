@@ -112,6 +112,7 @@ let DiskGitEngine;
 let gitCid;
 let CID;
 let HybridChainAuth;
+let generateChainSaltHex;
 let generateLocalDeviceIpns;
 let encodeRepoRoot;
 let verifyRepoRootBytes;
@@ -177,7 +178,7 @@ export * as branchNaming from ${JSON.stringify(join(projectRoot, "src/git/branch
 export { DiskGitEngine } from ${JSON.stringify(join(projectRoot, "src/git/disk-git-engine.ts"))};
 export * as gitCid from ${JSON.stringify(join(projectRoot, "src/ipld/git-cid.ts"))};
 export { CID } from "multiformats/cid";
-export { HybridChainAuth, generateLocalDeviceIpns } from ${JSON.stringify(join(projectRoot, "src/crypto/chain-auth.ts"))};
+export { HybridChainAuth, generateChainSaltHex, generateLocalDeviceIpns } from ${JSON.stringify(join(projectRoot, "src/crypto/chain-auth.ts"))};
 export { encodeRepoRoot, verifyRepoRootBytes } from ${JSON.stringify(join(projectRoot, "src/ipld/repo-root.ts"))};
 export { SyncChainManager } from ${JSON.stringify(join(projectRoot, "src/sync/sync-chain-manager.ts"))};
 export { AuditController } from ${JSON.stringify(join(projectRoot, "src/audit/audit-controller.ts"))};
@@ -226,6 +227,7 @@ export { computeLineDiff, computeDiffStats } from ${JSON.stringify(join(projectR
   gitCid = loaded.gitCid;
   CID = loaded.CID;
   HybridChainAuth = loaded.HybridChainAuth;
+  generateChainSaltHex = loaded.generateChainSaltHex;
   generateLocalDeviceIpns = loaded.generateLocalDeviceIpns;
   encodeRepoRoot = loaded.encodeRepoRoot;
   verifyRepoRootBytes = loaded.verifyRepoRootBytes;
@@ -973,6 +975,15 @@ describe("Double native undo after parent fallback & sanitizeSettings & CM6 exte
       sanitizeSettings({ syncChain: { chainFingerprint: "invalido" } }).syncChain.chainFingerprint,
       ""
     );
+    const validSalt = "B".repeat(32);
+    assert.equal(
+      sanitizeSettings({ syncChain: { chainSaltHex: validSalt } }).syncChain.chainSaltHex,
+      validSalt.toLowerCase()
+    );
+    assert.equal(
+      sanitizeSettings({ syncChain: { chainSaltHex: "short" } }).syncChain.chainSaltHex,
+      ""
+    );
   });
 
   it("translates real CM6 transactions into liveEdit, groupBoundary, undo, and redo hooks", () => {
@@ -1655,6 +1666,38 @@ describe("v0.0.3 Hybrid PQC (Ed25519 + ML-DSA-65), <IPNS>/... namespace, IBlockT
     const filesOnA = await engineA.collectActiveVaultFiles(ipnsA);
     assert.equal(filesOnA.some((f) => f.vaultPath === "NotaDoCelular.md" && f.content === "criada no celular"), true);
     assert.equal(managerA.getPeers().some((p) => p.deviceName === "Celular"), true);
+
+    // Salt aleatório de 128 bits + convite cifrado v3 (sem expor salt nem sha256 em claro)
+    const salt1 = generateChainSaltHex();
+    const salt2 = generateChainSaltHex();
+    assert.notEqual(salt1, salt2);
+    const saltedAuth1 = await HybridChainAuth.fromPassword("mesma-senha", "obsidian-vault", salt1);
+    const saltedAuth2 = await HybridChainAuth.fromPassword("mesma-senha", "obsidian-vault", salt2);
+    const fpSalted1 = await saltedAuth1.getPublicKeyFingerprint();
+    const fpSalted2 = await saltedAuth2.getPublicKeyFingerprint();
+    assert.notEqual(fpSalted1, fpSalted2);
+
+    const encEngine = new DiskGitEngine({ storage: createInMemoryStorage(), deviceIpns: generateLocalDeviceIpns() });
+    await encEngine.init();
+    const encManager = new SyncChainManager(encEngine, createMockTransport(encEngine, "12D3KooWEnc"));
+    await encManager.connect(
+      { topic: "obsidian-vault", deviceIpns: encEngine.getDeviceIpns(), deviceName: "EncPC", chainSaltHex: salt1 },
+      { password: "mesma-senha" }
+    );
+    const v3InviteStr = await encManager.getInviteCode();
+    assert.equal(v3InviteStr.includes(salt1), false);
+    assert.equal(v3InviteStr.includes(fpSalted1), false);
+    const v3Parsed = SyncChainManager.parseInviteCode(v3InviteStr);
+    assert.equal(v3Parsed.version, 3);
+    await assert.rejects(
+      () => SyncChainManager.decryptInvite(v3Parsed, "senha-errada"),
+      /Senha incorreta/
+    );
+    const decryptedV3 = await SyncChainManager.decryptInvite(v3Parsed, "mesma-senha");
+    assert.equal(decryptedV3.chainSaltHex, salt1);
+    assert.equal(decryptedV3.chainFingerprint, fpSalted1);
+    await encManager.disconnect();
+    await encEngine.dispose();
 
     await managerA.disconnect();
     await managerB.disconnect();

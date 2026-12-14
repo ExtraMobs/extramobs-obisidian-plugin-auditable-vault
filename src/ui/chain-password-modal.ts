@@ -254,7 +254,7 @@ export class ChainSetupModal extends Modal {
     };
 
     new Setting(contentEl).setName("Código de convite").addText((text) => {
-      text.setPlaceholder("extramobs-sync://<sha256>").setValue(this.inviteCode);
+      text.setPlaceholder("extramobs-sync://...").setValue(this.inviteCode);
       text.onChange((val) => {
         this.inviteCode = val;
       });

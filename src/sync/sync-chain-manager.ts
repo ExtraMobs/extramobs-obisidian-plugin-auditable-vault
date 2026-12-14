@@ -23,16 +23,23 @@ import type {
 
 export const DEFAULT_SYNC_TOPIC = "obsidian-vault";
 
-export interface SyncChainInvite {
-  version: 2;
-  chainFingerprint: string;
-  topic: string;
-}
+export type SyncChainInvite =
+  | {
+      version: 3;
+      encryptedPayloadHex: string;
+      topic: string;
+    }
+  | {
+      version: 2;
+      chainFingerprint: string;
+      topic: string;
+    };
 
 export interface SyncChainConfig {
   topic: string;
   deviceIpns: string;
   deviceName: string;
+  chainSaltHex?: string;
   relayMultiaddrs?: string[];
   nodePrivateKeyBase64?: string;
   knownPeerEndpoints?: SyncPeerEndpoint[];
@@ -174,7 +181,7 @@ export class SyncChainManager {
     if (authInput.savedCredentials) {
       auth = HybridChainAuth.fromSerializedCredentials(authInput.savedCredentials);
     } else if (authInput.password) {
-      auth = await HybridChainAuth.fromPassword(authInput.password, cleanTopic);
+      auth = await HybridChainAuth.fromPassword(authInput.password, cleanTopic, config.chainSaltHex);
     } else {
       throw new Error("Informe a senha da cadeia para conectar.");
     }
@@ -337,10 +344,13 @@ export class SyncChainManager {
     const fingerprint =
       this.chainFingerprint ?? (await this.auth.getPublicKeyFingerprint());
     this.chainFingerprint = fingerprint;
+    const payload = this.auth.getChainSaltHex()
+      ? await this.auth.encryptInvitePayload(fingerprint)
+      : fingerprint;
     if (this.config.topic === DEFAULT_SYNC_TOPIC) {
-      return `${INVITE_PREFIX}${fingerprint}`;
+      return `${INVITE_PREFIX}${payload}`;
     }
-    return `${INVITE_PREFIX}${fingerprint}@${encodeURIComponent(this.config.topic)}`;
+    return `${INVITE_PREFIX}${payload}@${encodeURIComponent(this.config.topic)}`;
   }
 
   static parseInviteCode(raw: string): SyncChainInvite {
@@ -355,25 +365,46 @@ export class SyncChainManager {
     }
 
     const atIdx = body.indexOf("@");
-    const fp = (atIdx >= 0 ? body.slice(0, atIdx) : body).trim().toLowerCase();
+    const hexPart = (atIdx >= 0 ? body.slice(0, atIdx) : body).trim().toLowerCase();
     const rawTopic = atIdx >= 0 ? body.slice(atIdx + 1).trim() : "";
-
-    if (!/^[0-9a-f]{64}$/.test(fp)) {
-      throw new Error(
-        "Código de convite inválido. Use o formato extramobs-sync://<sha256> (64 caracteres hexadecimais)."
-      );
-    }
-
     const topic = rawTopic ? decodeURIComponent(rawTopic).trim() : DEFAULT_SYNC_TOPIC;
     if (!topic) {
       throw new Error("Canal do convite inválido.");
     }
 
-    return {
-      version: 2,
-      chainFingerprint: fp,
-      topic,
-    };
+    if (/^[0-9a-f]{152}$/.test(hexPart)) {
+      return {
+        version: 3,
+        encryptedPayloadHex: hexPart,
+        topic,
+      };
+    }
+
+    if (/^[0-9a-f]{64}$/.test(hexPart)) {
+      return {
+        version: 2,
+        chainFingerprint: hexPart,
+        topic,
+      };
+    }
+
+    throw new Error(
+      "Código de convite inválido. Use o formato extramobs-sync://<dados> gerado por um dispositivo atualizado."
+    );
+  }
+
+  static async decryptInvite(
+    invite: SyncChainInvite,
+    password: string
+  ): Promise<{ chainSaltHex?: string; chainFingerprint: string }> {
+    if (invite.version === 3) {
+      return HybridChainAuth.decryptInvitePayload(
+        invite.encryptedPayloadHex,
+        password,
+        invite.topic
+      );
+    }
+    return { chainFingerprint: invite.chainFingerprint };
   }
 
   /**

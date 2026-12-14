@@ -25,10 +25,69 @@ export interface IRootVerifier {
 export interface SerializedChainCredentials {
   ed25519SeedHex: string;
   mlDsaSeedHex: string;
+  chainSaltHex?: string;
+  inviteWrapKeyHex?: string;
 }
 
 const UTF8_ENCODER = new TextEncoder();
-const PBKDF2_ITERATIONS = 210_000;
+const PBKDF2_ITERATIONS_LEGACY = 210_000;
+const PBKDF2_ITERATIONS_STRONG = 600_000;
+
+export function generateChainSaltHex(): string {
+  const bytes = new Uint8Array(16);
+  globalThis.crypto.getRandomValues(bytes);
+  return bytesToHex(bytes);
+}
+
+function concatBytes(...parts: Uint8Array[]): Uint8Array {
+  let total = 0;
+  for (const p of parts) total += p.byteLength;
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const p of parts) {
+    out.set(p, off);
+    off += p.byteLength;
+  }
+  return out;
+}
+
+async function sha256Bytes(data: Uint8Array): Promise<Uint8Array> {
+  const digest = await globalThis.crypto.subtle.digest(
+    "SHA-256",
+    data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) as ArrayBuffer
+  );
+  return new Uint8Array(digest);
+}
+
+async function deriveMasterKey(password: string, topic: string): Promise<Uint8Array> {
+  const normalizedTopic = topic.trim();
+  if (!password) {
+    throw new Error("A senha da Sync Chain não pode ser vazia.");
+  }
+  if (!normalizedTopic) {
+    throw new Error("O tópico da Sync Chain não pode ser vazio.");
+  }
+
+  const keyMaterial = await globalThis.crypto.subtle.importKey(
+    "raw",
+    UTF8_ENCODER.encode(password),
+    "PBKDF2",
+    false,
+    ["deriveBits"]
+  );
+  const salt = UTF8_ENCODER.encode(`extramobs-master:${normalizedTopic}`);
+  const bits = await globalThis.crypto.subtle.deriveBits(
+    {
+      name: "PBKDF2",
+      salt,
+      iterations: PBKDF2_ITERATIONS_STRONG,
+      hash: "SHA-256",
+    },
+    keyMaterial,
+    256
+  );
+  return new Uint8Array(bits);
+}
 
 function bytesToHex(bytes: Uint8Array): string {
   let out = "";
@@ -88,7 +147,7 @@ export async function deriveHybridChainSeeds(
     {
       name: "PBKDF2",
       salt,
-      iterations: PBKDF2_ITERATIONS,
+      iterations: PBKDF2_ITERATIONS_LEGACY,
       hash: "SHA-256",
     },
     keyMaterial,
@@ -119,14 +178,23 @@ export function generateLocalDeviceIpns(): string {
 export class HybridChainAuth implements IRootSigner, IRootVerifier {
   private readonly ed25519Seed: Uint8Array;
   private readonly mlDsaSeed: Uint8Array;
+  private readonly chainSaltHex: string | null;
+  private readonly inviteWrapKey: Uint8Array | null;
   private readonly ed25519SecretKey: Uint8Array;
   private readonly ed25519PublicKey: Uint8Array;
   private readonly mlDsaSecretKey: Uint8Array;
   private readonly mlDsaPublicKey: Uint8Array;
 
-  private constructor(ed25519Seed: Uint8Array, mlDsaSeed: Uint8Array) {
+  private constructor(
+    ed25519Seed: Uint8Array,
+    mlDsaSeed: Uint8Array,
+    chainSaltHex?: string | null,
+    inviteWrapKey?: Uint8Array | null
+  ) {
     this.ed25519Seed = new Uint8Array(ed25519Seed);
     this.mlDsaSeed = new Uint8Array(mlDsaSeed);
+    this.chainSaltHex = chainSaltHex ? chainSaltHex.trim().toLowerCase() : null;
+    this.inviteWrapKey = inviteWrapKey ? new Uint8Array(inviteWrapKey) : null;
 
     const edKeys = ed25519.keygen(this.ed25519Seed);
     this.ed25519SecretKey = edKeys.secretKey;
@@ -137,9 +205,32 @@ export class HybridChainAuth implements IRootSigner, IRootVerifier {
     this.mlDsaPublicKey = pqKeys.publicKey;
   }
 
-  static async fromPassword(password: string, topic: string): Promise<HybridChainAuth> {
+  static async fromPassword(
+    password: string,
+    topic: string,
+    chainSaltHex?: string
+  ): Promise<HybridChainAuth> {
+    const cleanSalt = chainSaltHex?.trim().toLowerCase();
+    if (cleanSalt) {
+      if (!/^[0-9a-f]{32}$/.test(cleanSalt)) {
+        throw new Error("Salt da cadeia inválido.");
+      }
+      const saltBytes = hexToBytes(cleanSalt);
+      const masterKey = await deriveMasterKey(password, topic);
+      const inviteWrapKey = await sha256Bytes(
+        concatBytes(UTF8_ENCODER.encode("extramobs-invite-wrap:"), masterKey)
+      );
+      const ed25519Seed = await sha256Bytes(
+        concatBytes(UTF8_ENCODER.encode("extramobs-ed25519:"), saltBytes, masterKey)
+      );
+      const mlDsaSeed = await sha256Bytes(
+        concatBytes(UTF8_ENCODER.encode("extramobs-mldsa:"), saltBytes, masterKey)
+      );
+      return new HybridChainAuth(ed25519Seed, mlDsaSeed, cleanSalt, inviteWrapKey);
+    }
+
     const { ed25519Seed, mlDsaSeed } = await deriveHybridChainSeeds(password, topic);
-    return new HybridChainAuth(ed25519Seed, mlDsaSeed);
+    return new HybridChainAuth(ed25519Seed, mlDsaSeed, null, null);
   }
 
   static fromSerializedCredentials(creds: SerializedChainCredentials): HybridChainAuth {
@@ -148,13 +239,98 @@ export class HybridChainAuth implements IRootSigner, IRootVerifier {
     if (edSeed.byteLength !== 32 || pqSeed.byteLength !== 32) {
       throw new Error("Credenciais serializadas inválidas.");
     }
-    return new HybridChainAuth(edSeed, pqSeed);
+    const cleanSalt =
+      typeof creds.chainSaltHex === "string" && /^[0-9a-f]{32}$/.test(creds.chainSaltHex.trim().toLowerCase())
+        ? creds.chainSaltHex.trim().toLowerCase()
+        : null;
+    const wrapKey =
+      typeof creds.inviteWrapKeyHex === "string" && /^[0-9a-f]{64}$/.test(creds.inviteWrapKeyHex.trim().toLowerCase())
+        ? hexToBytes(creds.inviteWrapKeyHex)
+        : null;
+    return new HybridChainAuth(edSeed, pqSeed, cleanSalt, wrapKey);
   }
 
   exportCredentials(): SerializedChainCredentials {
     return {
       ed25519SeedHex: bytesToHex(this.ed25519Seed),
       mlDsaSeedHex: bytesToHex(this.mlDsaSeed),
+      ...(this.chainSaltHex ? { chainSaltHex: this.chainSaltHex } : {}),
+      ...(this.inviteWrapKey ? { inviteWrapKeyHex: bytesToHex(this.inviteWrapKey) } : {}),
+    };
+  }
+
+  getChainSaltHex(): string | null {
+    return this.chainSaltHex;
+  }
+
+  async encryptInvitePayload(chainFingerprintHex: string): Promise<string> {
+    if (!this.chainSaltHex || !this.inviteWrapKey) {
+      throw new Error("Esta cadeia não possui salt/chave de convite cifrada.");
+    }
+    const saltBytes = hexToBytes(this.chainSaltHex);
+    const fpBytes = hexToBytes(chainFingerprintHex);
+    if (saltBytes.byteLength !== 16 || fpBytes.byteLength !== 32) {
+      throw new Error("Dados inválidos para cifrar convite.");
+    }
+    const plain = concatBytes(saltBytes, fpBytes);
+    const iv = new Uint8Array(12);
+    globalThis.crypto.getRandomValues(iv);
+    const aesKey = await globalThis.crypto.subtle.importKey(
+      "raw",
+      this.inviteWrapKey.buffer.slice(
+        this.inviteWrapKey.byteOffset,
+        this.inviteWrapKey.byteOffset + this.inviteWrapKey.byteLength
+      ) as ArrayBuffer,
+      { name: "AES-GCM" },
+      false,
+      ["encrypt"]
+    );
+    const encrypted = new Uint8Array(
+      await globalThis.crypto.subtle.encrypt({ name: "AES-GCM", iv }, aesKey, plain as BufferSource)
+    );
+    return bytesToHex(concatBytes(iv, encrypted));
+  }
+
+  static async decryptInvitePayload(
+    encryptedHex: string,
+    password: string,
+    topic: string
+  ): Promise<{ chainSaltHex: string; chainFingerprint: string }> {
+    const clean = encryptedHex.trim().toLowerCase();
+    if (!/^[0-9a-f]{152}$/.test(clean)) {
+      throw new Error("Payload cifrado do convite inválido.");
+    }
+    const raw = hexToBytes(clean);
+    const iv = raw.slice(0, 12);
+    const ciphertext = raw.slice(12);
+    const masterKey = await deriveMasterKey(password, topic);
+    const inviteWrapKey = await sha256Bytes(
+      concatBytes(UTF8_ENCODER.encode("extramobs-invite-wrap:"), masterKey)
+    );
+    const aesKey = await globalThis.crypto.subtle.importKey(
+      "raw",
+      inviteWrapKey.buffer.slice(
+        inviteWrapKey.byteOffset,
+        inviteWrapKey.byteOffset + inviteWrapKey.byteLength
+      ) as ArrayBuffer,
+      { name: "AES-GCM" },
+      false,
+      ["decrypt"]
+    );
+    let plain: Uint8Array;
+    try {
+      plain = new Uint8Array(
+        await globalThis.crypto.subtle.decrypt({ name: "AES-GCM", iv }, aesKey, ciphertext)
+      );
+    } catch {
+      throw new Error("Senha incorreta para este convite.");
+    }
+    if (plain.byteLength !== 48) {
+      throw new Error("Convite corrompido.");
+    }
+    return {
+      chainSaltHex: bytesToHex(plain.slice(0, 16)),
+      chainFingerprint: bytesToHex(plain.slice(16, 48)),
     };
   }
 

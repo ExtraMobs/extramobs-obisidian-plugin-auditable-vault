@@ -4,6 +4,7 @@ import { AuditController, type PersistedAuditState } from "./audit/audit-control
 import { VaultNoteMaterializer } from "./audit/vault-note-materializer";
 import { NoopBlockTransform } from "./crypto/block-transform";
 import {
+  generateChainSaltHex,
   generateLocalDeviceIpns,
   HybridChainAuth,
   type SerializedChainCredentials,
@@ -235,6 +236,7 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
   async activateNewSyncChain(password: string): Promise<void> {
     const sc = this.settings.syncChain;
     sc.enabled = true;
+    sc.chainSaltHex = generateChainSaltHex();
     await this.initializeSyncChainPassword(password);
     await this.savePluginData();
     await this.connectSyncChain(password);
@@ -253,6 +255,7 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
     sc.rememberCredentials = false;
     sc.savedCredentials = null;
     sc.topic = DEFAULT_SYNC_CHAIN_SETTINGS.topic;
+    sc.chainSaltHex = "";
     sc.chainFingerprint = "";
     sc.relayMultiaddrs = [];
     sc.knownPeerEndpoints = [];
@@ -264,7 +267,11 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
   async initializeSyncChainPassword(password: string): Promise<void> {
     const sc = this.settings.syncChain;
     const topic = sc.topic || "obsidian-vault";
-    const auth = await HybridChainAuth.fromPassword(password, topic);
+    const auth = await HybridChainAuth.fromPassword(
+      password,
+      topic,
+      sc.chainSaltHex || undefined
+    );
     const creds = auth.exportCredentials();
     sc.chainFingerprint = await auth.getPublicKeyFingerprint();
     this.sessionChainCredentials = creds;
@@ -294,6 +301,7 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
         topic: sc.topic,
         deviceIpns: sc.deviceIpns,
         deviceName: sc.deviceName,
+        chainSaltHex: sc.chainSaltHex || undefined,
         relayMultiaddrs: sc.relayMultiaddrs,
         nodePrivateKeyBase64: sc.nodePrivateKeyBase64 || undefined,
         knownPeerEndpoints: sc.knownPeerEndpoints,
@@ -311,6 +319,10 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
     const activeFp = this.syncManager.getChainFingerprint();
     if (activeFp && !sc.chainFingerprint) {
       sc.chainFingerprint = activeFp;
+      dirty = true;
+    }
+    if (creds.chainSaltHex && !sc.chainSaltHex) {
+      sc.chainSaltHex = creds.chainSaltHex;
       dirty = true;
     }
     if (sc.rememberCredentials) {
@@ -360,16 +372,30 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
     const topicChanged = invite.topic !== sc.topic;
 
     let effectivePassword = password;
-    if (!effectivePassword && (topicChanged || (!this.sessionChainCredentials && !sc.savedCredentials))) {
+    if (
+      !effectivePassword &&
+      (invite.version === 3 || topicChanged || (!this.sessionChainCredentials && !sc.savedCredentials))
+    ) {
       effectivePassword = (await promptChainPassword(this.app, "unlock")) ?? undefined;
       if (!effectivePassword) return;
     }
 
-    // Valida senha ou credencial em cache contra o fingerprint SHA-256 antes de alterar estado/iniciar Helia
+    let resolvedSaltHex = "";
+    let resolvedFingerprint = "";
+
+    // Decifra o convite (v3: salt + sha256 cifrados com AES-GCM) ou valida contra sha256 (v2) antes de iniciar Helia
     if (effectivePassword) {
-      const candidateAuth = await HybridChainAuth.fromPassword(effectivePassword, invite.topic);
+      const decrypted = await SyncChainManager.decryptInvite(invite, effectivePassword);
+      resolvedSaltHex = decrypted.chainSaltHex ?? "";
+      resolvedFingerprint = decrypted.chainFingerprint;
+
+      const candidateAuth = await HybridChainAuth.fromPassword(
+        effectivePassword,
+        invite.topic,
+        resolvedSaltHex || undefined
+      );
       const candidateFp = await candidateAuth.getPublicKeyFingerprint();
-      if (candidateFp !== invite.chainFingerprint) {
+      if (candidateFp !== resolvedFingerprint) {
         throw new Error("Senha incorreta para este convite.");
       }
     } else {
@@ -378,11 +404,13 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
       if (!cached) {
         throw new Error("Informe a senha da cadeia para entrar.");
       }
+      resolvedFingerprint = invite.version === 2 ? invite.chainFingerprint : "";
       const candidateAuth = HybridChainAuth.fromSerializedCredentials(cached);
       const candidateFp = await candidateAuth.getPublicKeyFingerprint();
-      if (candidateFp !== invite.chainFingerprint) {
+      if (!resolvedFingerprint || candidateFp !== resolvedFingerprint) {
         throw new Error("Credencial salva não corresponde a este convite.");
       }
+      resolvedSaltHex = candidateAuth.getChainSaltHex() ?? "";
     }
 
     this.activeJoinProgress?.done();
@@ -409,15 +437,16 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
 
     sc.enabled = true;
     sc.topic = invite.topic;
-    sc.chainFingerprint = invite.chainFingerprint;
-    if (topicChanged) {
+    sc.chainSaltHex = resolvedSaltHex;
+    sc.chainFingerprint = resolvedFingerprint;
+    if (topicChanged || resolvedSaltHex) {
       this.sessionChainCredentials = null;
       sc.savedCredentials = null;
     }
     await this.savePluginData();
 
     progressModal.setStage(`Conectando ao canal "${invite.topic}" na rede IPFS...`);
-    await this.connectSyncChain(effectivePassword, invite.chainFingerprint);
+    await this.connectSyncChain(effectivePassword, resolvedFingerprint);
     this.settingTab?.display();
 
     progressModal.setStage("Solicitando último CID assinado no GossipSub...");
