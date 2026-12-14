@@ -1,7 +1,11 @@
 import { App, Notice, Plugin, PluginSettingTab, Setting } from "obsidian";
 import type { PersistedAuditState } from "../audit/audit-controller";
 import type { SerializedChainCredentials } from "../crypto/chain-auth";
-import type { SyncTransportStatus } from "../sync/sync-transport";
+import type {
+  SyncNetworkStats,
+  SyncPeerEndpoint,
+  SyncTransportStatus,
+} from "../sync/sync-transport";
 import {
   confirmLeaveChain,
   promptChainPassword,
@@ -17,6 +21,8 @@ export interface SyncChainSettings {
   rememberCredentials: boolean;
   savedCredentials: SerializedChainCredentials | null;
   relayMultiaddrs: string[];
+  nodePrivateKeyBase64: string;
+  knownPeerEndpoints: SyncPeerEndpoint[];
 }
 
 export interface SyncChainPeerView {
@@ -46,6 +52,8 @@ export const DEFAULT_SYNC_CHAIN_SETTINGS: SyncChainSettings = {
   rememberCredentials: false,
   savedCredentials: null,
   relayMultiaddrs: [],
+  nodePrivateKeyBase64: "",
+  knownPeerEndpoints: [],
 };
 
 export const DEFAULT_SETTINGS: AuditPluginSettings = {
@@ -99,6 +107,25 @@ function sanitizeSyncChainSettings(raw?: Partial<SyncChainSettings> | null): Syn
           .map((s) => s.trim())
           .filter(Boolean)
       : [],
+    nodePrivateKeyBase64:
+      typeof raw?.nodePrivateKeyBase64 === "string" ? raw.nodePrivateKeyBase64.trim() : "",
+    knownPeerEndpoints: Array.isArray(raw?.knownPeerEndpoints)
+      ? raw.knownPeerEndpoints
+          .filter((item): item is SyncPeerEndpoint => Boolean(item) && typeof item === "object")
+          .map((item) => ({
+            ...(typeof item.peerId === "string" && item.peerId.trim()
+              ? { peerId: item.peerId.trim() }
+              : {}),
+            ...(Array.isArray(item.multiaddrs)
+              ? {
+                  multiaddrs: item.multiaddrs
+                    .filter((m): m is string => typeof m === "string")
+                    .map((m) => m.trim())
+                    .filter(Boolean),
+                }
+              : {}),
+          }))
+      : [],
   };
 }
 
@@ -123,10 +150,12 @@ export interface AuditSettingsHost {
   saveSettings(): Promise<void>;
   onAuthorSettingsChanged(authorName: string, authorEmail: string): Promise<void>;
   getSyncChainStatus?(): SyncTransportStatus;
+  getSyncNetworkStats?(): SyncNetworkStats;
   getSyncChainPeers?(): SyncChainPeerView[];
   hasActiveSyncCredentials?(): boolean;
   activateNewSyncChain?(password: string): Promise<void>;
   connectSyncChain?(password?: string): Promise<void>;
+  syncChainNow?(): Promise<void>;
   leaveSyncChain?(): Promise<void>;
   copySyncChainInvite?(): Promise<void>;
   joinSyncChainWithInvite?(inviteCode: string, password?: string): Promise<void>;
@@ -237,11 +266,32 @@ export class AuditSettingTab extends PluginSettingTab {
       return;
     }
 
+    const stats = this.host.getSyncNetworkStats?.() ?? {
+      connectedPeers: 0,
+      channelSubscribers: 0,
+      listenMultiaddrs: [],
+    };
+    const statusDesc =
+      status === "connected"
+        ? `Conectado · ${stats.connectedPeers} peer(s) na rede · ${stats.channelSubscribers} no canal.`
+        : `Sincronização ativa em cadeia (${status}).`;
+
     const statusSetting = new Setting(section)
       .setName("Estado da cadeia")
-      .setDesc(`Sincronização ativa em cadeia (${status}).`);
+      .setDesc(statusDesc);
 
-    if (status !== "connected") {
+    if (status === "connected") {
+      statusSetting.addButton((btn) =>
+        btn.setButtonText("Sincronizar").onClick(async () => {
+          try {
+            await this.host.syncChainNow?.();
+            this.display();
+          } catch (err) {
+            new Notice(err instanceof Error ? err.message : "Erro ao sincronizar.");
+          }
+        })
+      );
+    } else {
       statusSetting.addButton((btn) =>
         btn
           .setButtonText("Desbloquear cadeia")

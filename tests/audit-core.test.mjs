@@ -131,6 +131,7 @@ let detectDefaultDeviceName;
 let VaultNoteMaterializer;
 let MockTFile;
 let HeliaP2pTransport;
+let generateNodePrivateKeyBase64;
 let createAuditEditorExtension;
 let EditorState;
 let history;
@@ -186,7 +187,7 @@ export { sanitizeSettings } from ${JSON.stringify(join(projectRoot, "src/setting
 export { detectDefaultDeviceName } from ${JSON.stringify(join(projectRoot, "src/settings/device-name.ts"))};
 export { VaultNoteMaterializer } from ${JSON.stringify(join(projectRoot, "src/audit/vault-note-materializer.ts"))};
 export { TFile as MockTFile } from "obsidian";
-export { HeliaP2pTransport } from ${JSON.stringify(join(projectRoot, "src/sync/helia-p2p-transport.ts"))};
+export { HeliaP2pTransport, generateNodePrivateKeyBase64 } from ${JSON.stringify(join(projectRoot, "src/sync/helia-p2p-transport.ts"))};
 export { createAuditEditorExtension } from ${JSON.stringify(join(projectRoot, "src/editor/cm6-audit-extension.ts"))};
 export { EditorState } from "@codemirror/state";
 export { history, undo, redo } from "@codemirror/commands";
@@ -244,6 +245,7 @@ export { computeLineDiff, computeDiffStats } from ${JSON.stringify(join(projectR
   VaultNoteMaterializer = loaded.VaultNoteMaterializer;
   MockTFile = loaded.MockTFile;
   HeliaP2pTransport = loaded.HeliaP2pTransport;
+  generateNodePrivateKeyBase64 = loaded.generateNodePrivateKeyBase64;
   createAuditEditorExtension = loaded.createAuditEditorExtension;
   EditorState = loaded.EditorState;
   history = loaded.history;
@@ -1422,9 +1424,10 @@ describe("v0.0.3 Hybrid PQC (Ed25519 + ML-DSA-65), <IPNS>/... namespace, IBlockT
 
     // Rede mock compartilhada simulando GossipSub + Bitswap entre A e B
     const topicListeners = new Set();
+    const peerSubListeners = new Set();
     const networkEngines = [engineA, engineB];
 
-    const createMockTransport = (ownEngine) => {
+    const createMockTransport = (ownEngine, peerIdStr) => {
       let status = "disconnected";
       return {
         async start() {
@@ -1437,7 +1440,16 @@ describe("v0.0.3 Hybrid PQC (Ed25519 + ML-DSA-65), <IPNS>/... namespace, IBlockT
           return status;
         },
         getPeerId() {
-          return "mock-peer";
+          return peerIdStr;
+        },
+        getMultiaddrs() {
+          return [`/p2p-circuit/p2p/${peerIdStr}`];
+        },
+        getNetworkStats() {
+          return { connectedPeers: 1, channelSubscribers: 1, listenMultiaddrs: this.getMultiaddrs() };
+        },
+        async dialPeer() {
+          return true;
         },
         async publishAnnouncement(ann) {
           for (const listener of topicListeners) {
@@ -1447,6 +1459,10 @@ describe("v0.0.3 Hybrid PQC (Ed25519 + ML-DSA-65), <IPNS>/... namespace, IBlockT
         onAnnouncement(listener) {
           topicListeners.add(listener);
           return () => topicListeners.delete(listener);
+        },
+        onPeerSubscribed(listener) {
+          peerSubListeners.add(listener);
+          return () => peerSubListeners.delete(listener);
         },
         async fetchBlock(cid) {
           for (const eng of networkEngines) {
@@ -1476,8 +1492,8 @@ describe("v0.0.3 Hybrid PQC (Ed25519 + ML-DSA-65), <IPNS>/... namespace, IBlockT
     const rejectionsB = [];
     const syncAppliedB = [];
 
-    const managerA = new SyncChainManager(engineA, createMockTransport(engineA));
-    const managerB = new SyncChainManager(engineB, createMockTransport(engineB), {
+    const managerA = new SyncChainManager(engineA, createMockTransport(engineA, "12D3KooWPeerA"));
+    const managerB = new SyncChainManager(engineB, createMockTransport(engineB, "12D3KooWPeerB"), {
       onSecurityRejection: (reason, cid) => rejectionsB.push({ reason, cid }),
       onSyncApplied: (evt) => syncAppliedB.push(evt),
     });
@@ -1510,6 +1526,21 @@ describe("v0.0.3 Hybrid PQC (Ed25519 + ML-DSA-65), <IPNS>/... namespace, IBlockT
     assert.equal(filesOnB[0].vaultPath, "NotaSync.md");
     assert.equal(filesOnB[0].content, "ola celular!");
     assert.equal(managerB.getPeers().some((p) => p.deviceName === "PC"), true);
+
+    // Convite carrega peerId + multiaddrs para discagem direta fora da LAN
+    const inviteCode = await managerA.getInviteCode();
+    const parsedInvite = SyncChainManager.parseInviteCode(inviteCode);
+    assert.equal(parsedInvite.peerId, "12D3KooWPeerA");
+    assert.deepEqual(parsedInvite.multiaddrs, ["/p2p-circuit/p2p/12D3KooWPeerA"]);
+
+    // Re-anúncio automático quando um novo peer assina o canal GossipSub
+    await engineA.commitFile("NotaAutoReannounce.md", "auto reannounce", "init: NotaAutoReannounce.md\n\nnote_created");
+    for (const subCb of peerSubListeners) {
+      subCb("12D3KooWPeerB");
+    }
+    await new Promise((r) => setTimeout(r, 40));
+    const filesAfterSub = await engineB.collectActiveVaultFiles(ipnsB);
+    assert.equal(filesAfterSub.some((f) => f.vaultPath === "NotaAutoReannounce.md"), true);
 
     await managerA.disconnect();
     await managerB.disconnect();
@@ -1637,9 +1668,23 @@ describe("v0.0.3 Hybrid PQC (Ed25519 + ML-DSA-65), <IPNS>/... namespace, IBlockT
     const transport = new HeliaP2pTransport(engine.getIpldBridge().getBlockstore());
 
     try {
-      await transport.start({ topic: "obsidian-vault", disableDiscovery: true });
+      const nodeKey = await generateNodePrivateKeyBase64();
+      await transport.start({
+        topic: "obsidian-vault",
+        nodePrivateKeyBase64: nodeKey,
+        disableDiscovery: true,
+      });
       assert.equal(transport.getStatus(), "connected");
-      assert.ok(transport.getPeerId());
+      const firstPeerId = transport.getPeerId();
+      assert.ok(firstPeerId);
+
+      await transport.stop();
+      await transport.start({
+        topic: "obsidian-vault",
+        nodePrivateKeyBase64: nodeKey,
+        disableDiscovery: true,
+      });
+      assert.equal(transport.getPeerId(), firstPeerId);
 
       const rootCid = await engine.getRootCidString();
       await transport.publishAnnouncement({

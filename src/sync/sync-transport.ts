@@ -10,13 +10,27 @@ export interface SyncAnnouncement {
   timestamp: number;
 }
 
+export interface SyncPeerEndpoint {
+  peerId?: string;
+  multiaddrs?: string[];
+}
+
+export interface SyncNetworkStats {
+  connectedPeers: number;
+  channelSubscribers: number;
+  listenMultiaddrs: string[];
+}
+
 export interface SyncTransportStartConfig {
   topic: string;
   relayMultiaddrs?: string[];
+  bootstrapPeers?: SyncPeerEndpoint[];
+  nodePrivateKeyBase64?: string;
   disableDiscovery?: boolean;
 }
 
 export type SyncAnnouncementListener = (announcement: SyncAnnouncement) => void;
+export type SyncPeerSubscribedListener = (peerId: string) => void;
 
 /**
  * Contrato agnóstico de transporte de rede para a Sync Chain.
@@ -27,8 +41,12 @@ export interface ISyncTransport {
   stop(): Promise<void>;
   getStatus(): SyncTransportStatus;
   getPeerId(): string | null;
+  getMultiaddrs(): string[];
+  getNetworkStats(): SyncNetworkStats;
+  dialPeer(peerId?: string | null, multiaddrs?: string[]): Promise<boolean>;
   publishAnnouncement(announcement: SyncAnnouncement): Promise<void>;
   onAnnouncement(listener: SyncAnnouncementListener): () => void;
+  onPeerSubscribed(listener: SyncPeerSubscribedListener): () => void;
   fetchBlock(cid: CID): Promise<Uint8Array>;
   fetchDag(rootCid: CID, stopAtCids?: Set<string>): Promise<number>;
 }

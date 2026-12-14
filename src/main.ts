@@ -25,9 +25,12 @@ import {
   type SyncChainPeerView,
 } from "./settings/audit-settings";
 import { detectDefaultDeviceName } from "./settings/device-name";
-import { HeliaP2pTransport } from "./sync/helia-p2p-transport";
+import {
+  generateNodePrivateKeyBase64,
+  HeliaP2pTransport,
+} from "./sync/helia-p2p-transport";
 import { SyncChainManager } from "./sync/sync-chain-manager";
-import type { SyncTransportStatus } from "./sync/sync-transport";
+import type { SyncNetworkStats, SyncTransportStatus } from "./sync/sync-transport";
 import { AuditHistoryModal } from "./ui/audit-modal";
 import { promptChainPassword } from "./ui/chain-password-modal";
 
@@ -66,6 +69,10 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
     }
     if (!this.settings.syncChain.deviceName || this.settings.syncChain.deviceName === "Obsidian") {
       this.settings.syncChain.deviceName = await detectDefaultDeviceName();
+      settingsDirty = true;
+    }
+    if (!this.settings.syncChain.nodePrivateKeyBase64) {
+      this.settings.syncChain.nodePrivateKeyBase64 = await generateNodePrivateKeyBase64();
       settingsDirty = true;
     }
 
@@ -183,6 +190,16 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
     return this.syncManager?.getStatus() ?? "disconnected";
   }
 
+  getSyncNetworkStats(): SyncNetworkStats {
+    return (
+      this.syncManager?.getNetworkStats() ?? {
+        connectedPeers: 0,
+        channelSubscribers: 0,
+        listenMultiaddrs: [],
+      }
+    );
+  }
+
   getSyncChainPeers(): SyncChainPeerView[] {
     const localIpns = this.settings.syncChain.deviceIpns;
     const peers = this.ipldBridge?.getPeers() ?? [];
@@ -223,6 +240,7 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
     sc.savedCredentials = null;
     sc.topic = DEFAULT_SYNC_CHAIN_SETTINGS.topic;
     sc.relayMultiaddrs = [];
+    sc.knownPeerEndpoints = [];
     this.ipldBridge?.setAuth(null);
     await this.savePluginData();
     new Notice("Dispositivo removido da cadeia de sincronização. O repositório local foi mantido.");
@@ -257,6 +275,8 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
         deviceIpns: sc.deviceIpns,
         deviceName: sc.deviceName,
         relayMultiaddrs: sc.relayMultiaddrs,
+        nodePrivateKeyBase64: sc.nodePrivateKeyBase64 || undefined,
+        knownPeerEndpoints: sc.knownPeerEndpoints,
       },
       {
         password,
@@ -341,10 +361,23 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
         new Set([...sc.relayMultiaddrs, ...invite.relayMultiaddrs])
       );
     }
+    if (invite.peerId || (invite.multiaddrs && invite.multiaddrs.length > 0)) {
+      const existing = sc.knownPeerEndpoints.filter((p) => p.peerId !== invite.peerId);
+      existing.push({
+        ...(invite.peerId ? { peerId: invite.peerId } : {}),
+        ...(invite.multiaddrs && invite.multiaddrs.length > 0
+          ? { multiaddrs: invite.multiaddrs }
+          : {}),
+      });
+      sc.knownPeerEndpoints = existing;
+    }
     await this.savePluginData();
 
     await this.connectSyncChain(effectivePassword);
     await this.syncManager?.addPeer(invite.ipnsKey, invite.deviceName);
+    if (invite.peerId || (invite.multiaddrs && invite.multiaddrs.length > 0)) {
+      await this.syncManager?.dialRemotePeer(invite.peerId, invite.multiaddrs);
+    }
     if (invite.rootCid) {
       await this.syncManager?.syncFromRemoteCid(invite.rootCid, {
         senderIpns: invite.ipnsKey,

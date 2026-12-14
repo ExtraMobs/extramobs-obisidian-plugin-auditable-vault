@@ -6,6 +6,8 @@ import { verifyRepoRootBytes, type RepoRootPeer } from "../ipld/repo-root";
 import type {
   ISyncTransport,
   SyncAnnouncement,
+  SyncNetworkStats,
+  SyncPeerEndpoint,
   SyncTransportStatus,
 } from "./sync-transport";
 
@@ -16,6 +18,8 @@ export interface SyncChainInvite {
   deviceName: string;
   rootCid: string | null;
   relayMultiaddrs: string[];
+  peerId?: string | null;
+  multiaddrs?: string[];
 }
 
 export interface SyncChainConfig {
@@ -23,6 +27,8 @@ export interface SyncChainConfig {
   deviceIpns: string;
   deviceName: string;
   relayMultiaddrs?: string[];
+  nodePrivateKeyBase64?: string;
+  knownPeerEndpoints?: SyncPeerEndpoint[];
 }
 
 export interface SyncAppliedEvent {
@@ -70,6 +76,7 @@ export class SyncChainManager {
   private auth: HybridChainAuth | null = null;
   private config: SyncChainConfig | null = null;
   private unsubscribeAnnouncement: (() => void) | null = null;
+  private unsubscribePeerSub: (() => void) | null = null;
   private processingQueue: Promise<void> = Promise.resolve();
 
   constructor(
@@ -80,6 +87,14 @@ export class SyncChainManager {
 
   getStatus(): SyncTransportStatus {
     return this.transport.getStatus();
+  }
+
+  getNetworkStats(): SyncNetworkStats {
+    return this.transport.getNetworkStats();
+  }
+
+  async dialRemotePeer(peerId?: string | null, multiaddrs?: string[]): Promise<boolean> {
+    return this.transport.dialPeer(peerId, multiaddrs);
   }
 
   getPeers(): RepoRootPeer[] {
@@ -128,11 +143,18 @@ export class SyncChainManager {
       await this.transport.start({
         topic: cleanTopic,
         relayMultiaddrs: config.relayMultiaddrs,
+        bootstrapPeers: config.knownPeerEndpoints,
+        nodePrivateKeyBase64: config.nodePrivateKeyBase64,
       });
 
       this.unsubscribeAnnouncement?.();
       this.unsubscribeAnnouncement = this.transport.onAnnouncement((ann) => {
         this.enqueueAnnouncement(ann);
+      });
+
+      this.unsubscribePeerSub?.();
+      this.unsubscribePeerSub = this.transport.onPeerSubscribed(() => {
+        void this.publishCurrentRoot().catch(() => {});
       });
 
       this.events.onStatusChange?.(this.transport.getStatus());
@@ -147,6 +169,8 @@ export class SyncChainManager {
   async disconnect(): Promise<void> {
     this.unsubscribeAnnouncement?.();
     this.unsubscribeAnnouncement = null;
+    this.unsubscribePeerSub?.();
+    this.unsubscribePeerSub = null;
     await this.transport.stop();
     this.auth = null;
     this.engine.getIpldBridge().setAuth(null);
@@ -196,6 +220,8 @@ export class SyncChainManager {
       deviceName: this.config.deviceName || "Obsidian",
       rootCid,
       relayMultiaddrs: this.config.relayMultiaddrs ?? [],
+      peerId: this.transport.getPeerId(),
+      multiaddrs: this.transport.getMultiaddrs(),
     };
     const encoded = toBase64Url(UTF8_ENCODER.encode(JSON.stringify(invite)));
     return `${INVITE_PREFIX}${encoded}`;
@@ -223,6 +249,10 @@ export class SyncChainManager {
       deviceName: decoded.deviceName,
       rootCid: typeof decoded.rootCid === "string" ? decoded.rootCid : null,
       relayMultiaddrs: Array.isArray(decoded.relayMultiaddrs) ? decoded.relayMultiaddrs : [],
+      peerId: typeof decoded.peerId === "string" ? decoded.peerId : null,
+      multiaddrs: Array.isArray(decoded.multiaddrs)
+        ? decoded.multiaddrs.filter((m): m is string => typeof m === "string")
+        : [],
     };
   }
 
