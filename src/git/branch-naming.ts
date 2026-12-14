@@ -42,6 +42,35 @@ export function isDeviceIpnsSegment(segment: string): boolean {
 }
 
 /**
+ * Classifica um namespace IPNS em relação ao dispositivo local:
+ * `0` = dispositivo atual, `1` = legado (sem IPNS), `2` = dispositivo remoto.
+ */
+export function rankDeviceIpns(
+  ipns: string | null | undefined,
+  localDeviceIpns?: string | null
+): number {
+  const cleanLocal = localDeviceIpns?.trim() || null;
+  if (cleanLocal && ipns === cleanLocal) return 0;
+  if (!ipns) return 1;
+  return 2;
+}
+
+/** Comparador reutilizável para ordenar branches/candidatos priorizando o dispositivo atual. */
+export function compareDevicePriority(
+  aIpns: string | null | undefined,
+  bIpns: string | null | undefined,
+  localDeviceIpns?: string | null
+): number {
+  const ra = rankDeviceIpns(aIpns, localDeviceIpns);
+  const rb = rankDeviceIpns(bIpns, localDeviceIpns);
+  if (ra !== rb) return ra - rb;
+  if ((aIpns ?? "") !== (bIpns ?? "")) {
+    return (aIpns ?? "").localeCompare(bIpns ?? "");
+  }
+  return 0;
+}
+
+/**
  * Formata o nome completo da branch de auditoria:
  * - Com IPNS: `<ipns>/<caminho-sanitizado>/<sequencia>`
  * - Legado/sem IPNS: `<caminho-sanitizado>/<sequencia>`

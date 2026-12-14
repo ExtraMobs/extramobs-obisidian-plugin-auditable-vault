@@ -1,7 +1,7 @@
 import { CID } from "multiformats/cid";
+import { randomHex } from "../core/encoding";
 import {
   HybridChainAuth,
-  type RepoRootHybridSignature,
   type SerializedChainCredentials,
 } from "../crypto/chain-auth";
 import type { DiskGitEngine } from "../git/disk-git-engine";
@@ -13,28 +13,27 @@ import {
   verifyRepoRootBytes,
   type RepoRootPeer,
 } from "../ipld/repo-root";
+import {
+  HybridEnvelopeCodec,
+  type IEnvelopeCodec,
+  type PubSubMessageBody,
+} from "./envelope-codec";
+import {
+  DEFAULT_SYNC_TOPIC,
+  decryptInvite,
+  formatInviteCode,
+  parseInviteCode,
+  type SyncChainInvite,
+} from "./invite-codec";
 import type {
   ISyncTransport,
   SecurePubSubEnvelope,
-  SerializedHybridSignature,
   SyncNetworkStats,
   SyncPeerEndpoint,
   SyncTransportStatus,
 } from "./sync-transport";
 
-export const DEFAULT_SYNC_TOPIC = "obsidian-vault";
-
-export type SyncChainInvite =
-  | {
-      version: 3;
-      encryptedPayloadHex: string;
-      topic: string;
-    }
-  | {
-      version: 2;
-      chainFingerprint: string;
-      topic: string;
-    };
+export { DEFAULT_SYNC_TOPIC, type SyncChainInvite };
 
 export interface SyncChainConfig {
   topic: string;
@@ -82,147 +81,41 @@ export interface SyncChainEvents {
   onSecurityRejection?: (reason: string, rootCid: string) => void;
 }
 
-type PubSubMessageBody =
-  | {
-      type: "root_request";
-      requestId: string;
-      senderIpns: string;
-      deviceName: string;
-      knownRootCid: string | null;
-    }
-  | {
-      type: "root_response";
-      requestId: string;
-      targetIpns: string;
-      senderIpns: string;
-      deviceName: string;
-      status: "ok" | "empty" | "error";
-      rootCid: string | null;
-      errorMessage?: string;
-    }
-  | {
-      type: "root_announce";
-      rootCid: string;
-      senderIpns: string;
-      deviceName: string;
-    }
-  | {
-      type: "file_request";
-      requestId: string;
-      senderIpns: string;
-      deviceName: string;
-      filePath: string;
-      renameHistory: string[];
-      branchCid: string | null;
-    }
-  | {
-      type: "file_response";
-      requestId: string;
-      targetIpns: string;
-      senderIpns: string;
-      deviceName: string;
-      filePath: string;
-      branchName: string;
-      branchCid: string;
-      rootCid: string | null;
-    }
-  | {
-      type: "peer_removed";
-      targetIpns: string;
-      removedAt: number;
-      senderIpns: string;
-      deviceName: string;
-    };
+export type EnvelopeCodecFactory = (
+  auth: HybridChainAuth,
+  chainFingerprint: string
+) => IEnvelopeCodec;
 
-const INVITE_PREFIX = "extramobs-sync://";
-const ALT_INVITE_PREFIX = "extramobs://";
-const ENVELOPE_MAX_SKEW_MS = 5 * 60 * 1000;
-const NONCE_TTL_MS = 10 * 60 * 1000;
 const RETRY_DELAYS_MS = [4_000, 10_000];
-const UTF8_ENCODER = new TextEncoder();
-const UTF8_DECODER = new TextDecoder("utf-8");
-
-function toBase64(bytes: Uint8Array): string {
-  let binary = "";
-  for (let i = 0; i < bytes.length; i++) {
-    binary += String.fromCharCode(bytes[i]);
-  }
-  return btoa(binary);
-}
-
-function fromBase64(str: string): Uint8Array {
-  const binary = atob(str);
-  const out = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
-    out[i] = binary.charCodeAt(i);
-  }
-  return out;
-}
-
-function serializeSignature(sig: RepoRootHybridSignature): SerializedHybridSignature {
-  return {
-    alg: sig.alg,
-    ed25519PubKeyB64: toBase64(sig.ed25519PubKey),
-    mlDsaPubKeyB64: toBase64(sig.mlDsaPubKey),
-    ed25519SigB64: toBase64(sig.ed25519Sig),
-    mlDsaSigB64: toBase64(sig.mlDsaSig),
-  };
-}
-
-function deserializeSignature(sig: SerializedHybridSignature): RepoRootHybridSignature {
-  return {
-    alg: sig.alg as RepoRootHybridSignature["alg"],
-    ed25519PubKey: fromBase64(sig.ed25519PubKeyB64),
-    mlDsaPubKey: fromBase64(sig.mlDsaPubKeyB64),
-    ed25519Sig: fromBase64(sig.ed25519SigB64),
-    mlDsaSig: fromBase64(sig.mlDsaSigB64),
-  };
-}
-
-function buildEnvelopeSigPayload(
-  chainFingerprint: string,
-  timestamp: number,
-  nonce: string,
-  ivB64: string,
-  ciphertextB64: string
-): Uint8Array {
-  return UTF8_ENCODER.encode(
-    `envelope|v1|${chainFingerprint}|${timestamp}|${nonce}|${ivB64}|${ciphertextB64}`
-  );
-}
-
-function randomNonceHex(): string {
-  const bytes = new Uint8Array(16);
-  globalThis.crypto.getRandomValues(bytes);
-  let hex = "";
-  for (let i = 0; i < bytes.length; i++) {
-    hex += bytes[i].toString(16).padStart(2, "0");
-  }
-  return hex;
-}
 
 /**
  * Fachada de alto nível da Sync Chain:
  * orquestra autenticação híbrida (`Ed25519 + ML-DSA-65`), transporte P2P (`ISyncTransport`),
- * envelope cifrado (`AES-256-GCM`), convergência sem loop e sincronização reativa por arquivo.
+ * codec de envelope injetável (`IEnvelopeCodec`), convergência sem loop e sincronização reativa por arquivo.
  */
 export class SyncChainManager {
   private auth: HybridChainAuth | null = null;
+  private envelopeCodec: IEnvelopeCodec | null = null;
   private chainFingerprint: string | null = null;
   private config: SyncChainConfig | null = null;
   private unsubscribeEnvelope: (() => void) | null = null;
   private unsubscribePeerSub: (() => void) | null = null;
   private unsubscribeRootDiscovered: (() => void) | null = null;
   private processingQueue: Promise<void> = Promise.resolve();
-  private readonly seenNonces = new Map<string, number>();
   private readonly announcedForRemote = new Map<string, string>();
   private readonly retryTimers = new Set<number>();
+  private readonly createEnvelopeCodec: EnvelopeCodecFactory;
 
   constructor(
     private readonly engine: DiskGitEngine,
     private readonly transport: ISyncTransport,
-    private readonly events: SyncChainEvents = {}
-  ) {}
+    private readonly events: SyncChainEvents = {},
+    options?: { createEnvelopeCodec?: EnvelopeCodecFactory }
+  ) {
+    this.createEnvelopeCodec =
+      options?.createEnvelopeCodec ??
+      ((auth, fingerprint) => new HybridEnvelopeCodec(auth, fingerprint));
+  }
 
   getStatus(): SyncTransportStatus {
     return this.transport.getStatus();
@@ -288,6 +181,7 @@ export class SyncChainManager {
 
     this.auth = auth;
     this.chainFingerprint = fingerprint;
+    this.envelopeCodec = this.createEnvelopeCodec(auth, fingerprint);
     this.config = {
       ...config,
       topic: cleanTopic,
@@ -349,7 +243,8 @@ export class SyncChainManager {
       globalThis.clearTimeout(timer);
     }
     this.retryTimers.clear();
-    this.seenNonces.clear();
+    this.envelopeCodec?.reset();
+    this.envelopeCodec = null;
     this.announcedForRemote.clear();
     await this.transport.stop();
     this.auth = null;
@@ -359,7 +254,9 @@ export class SyncChainManager {
   }
 
   async publishCurrentRoot(): Promise<string | null> {
-    if (!this.config || !this.auth || this.transport.getStatus() !== "connected") return null;
+    if (!this.config || !this.envelopeCodec || this.transport.getStatus() !== "connected") {
+      return null;
+    }
     const bridge = this.engine.getIpldBridge();
     const rootCid = await bridge.syncRoot();
     const rootStr = rootCid.toString();
@@ -376,11 +273,11 @@ export class SyncChainManager {
   }
 
   async requestRootSync(): Promise<string | null> {
-    if (!this.config || !this.auth || this.transport.getStatus() !== "connected") {
+    if (!this.config || !this.envelopeCodec || this.transport.getStatus() !== "connected") {
       return null;
     }
 
-    const requestId = randomNonceHex();
+    const requestId = randomHex(16);
     const knownRootCid = await this.engine.getRootCidString();
     await this.publishSecureMessage({
       type: "root_request",
@@ -397,14 +294,14 @@ export class SyncChainManager {
   }
 
   async requestFileSync(vaultPath: string): Promise<string | null> {
-    if (!this.config || !this.auth || this.transport.getStatus() !== "connected") {
+    if (!this.config || !this.envelopeCodec || this.transport.getStatus() !== "connected") {
       return null;
     }
 
     const ctx = await this.engine.getFileSyncContext(vaultPath);
     if (!ctx.filePath) return null;
 
-    const requestId = randomNonceHex();
+    const requestId = randomHex(16);
     await this.publishSecureMessage({
       type: "file_request",
       requestId,
@@ -438,7 +335,7 @@ export class SyncChainManager {
     const removedAt = Date.now();
     bridge.removePeer(cleanTarget, removedAt);
     await bridge.syncRoot();
-    if (this.config && this.auth && this.transport.getStatus() === "connected") {
+    if (this.config && this.envelopeCodec && this.transport.getStatus() === "connected") {
       await this.publishSecureMessage({
         type: "peer_removed",
         targetIpns: cleanTarget,
@@ -458,162 +355,35 @@ export class SyncChainManager {
     const fingerprint =
       this.chainFingerprint ?? (await this.auth.getPublicKeyFingerprint());
     this.chainFingerprint = fingerprint;
-    const payload = this.auth.getChainSaltHex()
-      ? await this.auth.encryptInvitePayload(fingerprint)
-      : fingerprint;
-    if (this.config.topic === DEFAULT_SYNC_TOPIC) {
-      return `${INVITE_PREFIX}${payload}`;
-    }
-    return `${INVITE_PREFIX}${payload}@${encodeURIComponent(this.config.topic)}`;
+    return formatInviteCode(this.auth, fingerprint, this.config.topic);
   }
 
   static parseInviteCode(raw: string): SyncChainInvite {
-    const trimmed = raw.trim();
-    const body = trimmed.startsWith(INVITE_PREFIX)
-      ? trimmed.slice(INVITE_PREFIX.length)
-      : trimmed.startsWith(ALT_INVITE_PREFIX)
-        ? trimmed.slice(ALT_INVITE_PREFIX.length)
-        : trimmed;
-    if (!body) {
-      throw new Error("Código de convite da cadeia de sincronização inválido.");
-    }
-
-    const atIdx = body.indexOf("@");
-    const hexPart = (atIdx >= 0 ? body.slice(0, atIdx) : body).trim().toLowerCase();
-    const rawTopic = atIdx >= 0 ? body.slice(atIdx + 1).trim() : "";
-    const topic = rawTopic ? decodeURIComponent(rawTopic).trim() : DEFAULT_SYNC_TOPIC;
-    if (!topic) {
-      throw new Error("Canal do convite inválido.");
-    }
-
-    if (/^[0-9a-f]{152}$/.test(hexPart)) {
-      return {
-        version: 3,
-        encryptedPayloadHex: hexPart,
-        topic,
-      };
-    }
-
-    if (/^[0-9a-f]{64}$/.test(hexPart)) {
-      return {
-        version: 2,
-        chainFingerprint: hexPart,
-        topic,
-      };
-    }
-
-    throw new Error(
-      "Código de convite inválido. Use o formato extramobs-sync://<dados> gerado por um dispositivo atualizado."
-    );
+    return parseInviteCode(raw);
   }
 
   static async decryptInvite(
     invite: SyncChainInvite,
     password: string
   ): Promise<{ chainSaltHex?: string; chainFingerprint: string }> {
-    if (invite.version === 3) {
-      return HybridChainAuth.decryptInvitePayload(
-        invite.encryptedPayloadHex,
-        password,
-        invite.topic
-      );
-    }
-    return { chainFingerprint: invite.chainFingerprint };
+    return decryptInvite(invite, password);
   }
 
   async sealEnvelope(body: PubSubMessageBody): Promise<SecurePubSubEnvelope> {
-    if (!this.auth || !this.chainFingerprint) {
+    if (!this.envelopeCodec) {
       throw new Error("Sincronização não autenticada.");
     }
-    const timestamp = Date.now();
-    const nonce = randomNonceHex();
-    const plaintext = UTF8_ENCODER.encode(JSON.stringify(body));
-    const { iv, ciphertext } = await this.auth.encryptEnvelopePayload(plaintext);
-    const ivB64 = toBase64(iv);
-    const ciphertextB64 = toBase64(ciphertext);
-    const sigPayload = buildEnvelopeSigPayload(
-      this.chainFingerprint,
-      timestamp,
-      nonce,
-      ivB64,
-      ciphertextB64
-    );
-    const sig = await this.auth.signPayload(sigPayload);
-    return {
-      v: 1,
-      chainFingerprint: this.chainFingerprint,
-      timestamp,
-      nonce,
-      ivB64,
-      ciphertextB64,
-      signature: serializeSignature(sig),
-    };
+    return this.envelopeCodec.seal(body);
   }
 
   async openEnvelope(envelope: SecurePubSubEnvelope): Promise<PubSubMessageBody | null> {
-    if (!this.auth || !this.chainFingerprint) return null;
-
-    if (envelope.v !== 1 || envelope.chainFingerprint !== this.chainFingerprint) {
-      this.events.onSecurityRejection?.(
-        "Envelope PubSub com fingerprint ou versão incompatível.",
-        envelope.chainFingerprint
-      );
+    if (!this.envelopeCodec) return null;
+    const result = await this.envelopeCodec.open(envelope);
+    if (!result.ok) {
+      this.events.onSecurityRejection?.(result.reason, envelope.chainFingerprint);
       return null;
     }
-
-    const now = Date.now();
-    if (Math.abs(now - envelope.timestamp) > ENVELOPE_MAX_SKEW_MS) {
-      this.events.onSecurityRejection?.(
-        "Envelope PubSub fora da janela de tempo permitida.",
-        envelope.chainFingerprint
-      );
-      return null;
-    }
-
-    for (const [seen, seenAt] of this.seenNonces.entries()) {
-      if (now - seenAt > NONCE_TTL_MS) {
-        this.seenNonces.delete(seen);
-      }
-    }
-    if (this.seenNonces.has(envelope.nonce)) {
-      this.events.onSecurityRejection?.(
-        "Envelope PubSub com nonce repetido (replay).",
-        envelope.chainFingerprint
-      );
-      return null;
-    }
-
-    try {
-      const sigPayload = buildEnvelopeSigPayload(
-        envelope.chainFingerprint,
-        envelope.timestamp,
-        envelope.nonce,
-        envelope.ivB64,
-        envelope.ciphertextB64
-      );
-      const sig = deserializeSignature(envelope.signature);
-      const valid = await this.auth.verifyPayload(sigPayload, sig);
-      if (!valid) {
-        this.events.onSecurityRejection?.(
-          "Envelope PubSub com assinatura híbrida inválida.",
-          envelope.chainFingerprint
-        );
-        return null;
-      }
-
-      const plaintext = await this.auth.decryptEnvelopePayload(
-        fromBase64(envelope.ivB64),
-        fromBase64(envelope.ciphertextB64)
-      );
-      this.seenNonces.set(envelope.nonce, now);
-      return JSON.parse(UTF8_DECODER.decode(plaintext)) as PubSubMessageBody;
-    } catch {
-      this.events.onSecurityRejection?.(
-        "Falha ao decifrar ou validar envelope PubSub.",
-        envelope.chainFingerprint
-      );
-      return null;
-    }
+    return result.body;
   }
 
   private async publishSecureMessage(body: PubSubMessageBody): Promise<void> {
@@ -726,16 +496,9 @@ export class SyncChainManager {
     let remoteHasNewRefs = false;
     for (const [refName, remoteSha] of Object.entries(remoteRefs)) {
       const localSha = localRefs[refName];
-      if (!localSha) {
+      if (!localSha || (localSha !== remoteSha && !(await objects.isAncestor(remoteSha, localSha)))) {
         remoteHasNewRefs = true;
         break;
-      }
-      if (localSha !== remoteSha) {
-        const alreadyHave = await objects.isAncestor(remoteSha, localSha);
-        if (!alreadyHave) {
-          remoteHasNewRefs = true;
-          break;
-        }
       }
     }
 
@@ -747,8 +510,7 @@ export class SyncChainManager {
         );
         const localHasPeerDiff = localAllPeers.some((lp) => {
           const rp = remotePeersByIpns.get(lp.ipnsKey);
-          if (!rp) return true;
-          return (lp.removedAt ?? 0) > (rp.removedAt ?? 0);
+          return !rp || (lp.removedAt ?? 0) > (rp.removedAt ?? 0);
         });
         const weHaveDiffForRemote =
           !remoteHasUs ||
@@ -798,7 +560,7 @@ export class SyncChainManager {
   private async handleRootRequest(
     req: Extract<PubSubMessageBody, { type: "root_request" }>
   ): Promise<void> {
-    if (!this.config || !this.auth) return;
+    if (!this.config || !this.envelopeCodec) return;
     if (req.senderIpns === this.config.deviceIpns) return;
 
     const bridge = this.engine.getIpldBridge();
@@ -881,7 +643,7 @@ export class SyncChainManager {
   private async handleFileRequest(
     req: Extract<PubSubMessageBody, { type: "file_request" }>
   ): Promise<void> {
-    if (!this.config || !this.auth) return;
+    if (!this.config || !this.envelopeCodec) return;
     if (req.senderIpns === this.config.deviceIpns) return;
 
     const match = await this.engine.findBranchForFileRequest(req.filePath, req.renameHistory);

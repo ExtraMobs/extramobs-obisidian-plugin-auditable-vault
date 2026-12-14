@@ -1,5 +1,12 @@
 import { ed25519 } from "@noble/curves/ed25519.js";
 import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
+import {
+  bytesToHex,
+  concatBytes,
+  hexToBytes as decodeHex,
+  toArrayBuffer,
+  UTF8_ENCODER,
+} from "../core/encoding";
 
 export const HYBRID_SIG_ALG = "ed25519+ml-dsa-65" as const;
 
@@ -29,7 +36,6 @@ export interface SerializedChainCredentials {
   inviteWrapKeyHex?: string;
 }
 
-const UTF8_ENCODER = new TextEncoder();
 const PBKDF2_ITERATIONS_LEGACY = 210_000;
 const PBKDF2_ITERATIONS_STRONG = 600_000;
 
@@ -39,23 +45,8 @@ export function generateChainSaltHex(): string {
   return bytesToHex(bytes);
 }
 
-function concatBytes(...parts: Uint8Array[]): Uint8Array {
-  let total = 0;
-  for (const p of parts) total += p.byteLength;
-  const out = new Uint8Array(total);
-  let off = 0;
-  for (const p of parts) {
-    out.set(p, off);
-    off += p.byteLength;
-  }
-  return out;
-}
-
 async function sha256Bytes(data: Uint8Array): Promise<Uint8Array> {
-  const digest = await globalThis.crypto.subtle.digest(
-    "SHA-256",
-    data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) as ArrayBuffer
-  );
+  const digest = await globalThis.crypto.subtle.digest("SHA-256", toArrayBuffer(data));
   return new Uint8Array(digest);
 }
 
@@ -89,24 +80,8 @@ async function deriveMasterKey(password: string, topic: string): Promise<Uint8Ar
   return new Uint8Array(bits);
 }
 
-function bytesToHex(bytes: Uint8Array): string {
-  let out = "";
-  for (let i = 0; i < bytes.length; i++) {
-    out += bytes[i].toString(16).padStart(2, "0");
-  }
-  return out;
-}
-
 function hexToBytes(hex: string): Uint8Array {
-  const clean = hex.trim().toLowerCase();
-  if (clean.length % 2 !== 0 || !/^[0-9a-f]+$/.test(clean)) {
-    throw new Error("Seed hexadecimal inválida.");
-  }
-  const out = new Uint8Array(clean.length / 2);
-  for (let i = 0; i < out.length; i++) {
-    out[i] = Number.parseInt(clean.slice(i * 2, i * 2 + 2), 16);
-  }
-  return out;
+  return decodeHex(hex, "Seed hexadecimal inválida.");
 }
 
 function constantTimeBytesEqual(a: Uint8Array, b: Uint8Array): boolean {

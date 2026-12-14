@@ -2277,4 +2277,39 @@ describe("Encrypted PubSub Protocol (root_request, zero-loop convergence, file_r
     await engineA.dispose();
     await engineB.dispose();
   });
+
+  it("supports custom IBranchReconcileStrategy injection and parseRenameTransition helper", async () => {
+    assert.deepEqual(
+      parseCommitMessage(formatCommitMessage("rename", "note_renamed", "A.md -> Pasta/B.md")).context,
+      "A.md -> Pasta/B.md"
+    );
+
+    let customCalled = 0;
+    const customReconciler = {
+      async reconcile() {
+        customCalled++;
+        return [];
+      },
+    };
+
+    const ipnsA = generateLocalDeviceIpns();
+    const ipnsB = generateLocalDeviceIpns();
+    const engineA = new DiskGitEngine({
+      storage: createInMemoryStorage(),
+      deviceIpns: ipnsA,
+      reconciler: customReconciler,
+    });
+    const engineB = new DiskGitEngine({ storage: createInMemoryStorage(), deviceIpns: ipnsB });
+    await engineA.init();
+    await engineB.init();
+
+    await engineB.commitFile("Ext.md", "v1", "init\n\nnote_created\nExt.md");
+    const carBytes = await engineB.exportCar();
+    await engineA.importCar(carBytes);
+    await engineA.autoRebaseConflictFreeBranches();
+    assert.equal(customCalled, 1);
+
+    await engineA.dispose();
+    await engineB.dispose();
+  });
 });

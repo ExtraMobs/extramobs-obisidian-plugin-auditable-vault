@@ -3,12 +3,7 @@ import { MarkdownView, Notice, Plugin, TFile } from "obsidian";
 import { AuditController, type PersistedAuditState } from "./audit/audit-controller";
 import { VaultNoteMaterializer } from "./audit/vault-note-materializer";
 import { NoopBlockTransform } from "./crypto/block-transform";
-import {
-  generateChainSaltHex,
-  generateLocalDeviceIpns,
-  HybridChainAuth,
-  type SerializedChainCredentials,
-} from "./crypto/chain-auth";
+import { generateLocalDeviceIpns } from "./crypto/chain-auth";
 import { createAuditEditorExtension, replaceEditorContent } from "./editor/cm6-audit-extension";
 import { formatCommitMessage } from "./git/commit-message";
 import { DiskGitEngine } from "./git/disk-git-engine";
@@ -20,20 +15,16 @@ import {
   type AuditSettingsHost,
   AuditSettingTab,
   DEFAULT_SETTINGS,
-  DEFAULT_SYNC_CHAIN_SETTINGS,
   sanitizeSettings,
   type StoredPluginData,
   type SyncChainPeerView,
 } from "./settings/audit-settings";
 import { detectDefaultDeviceName } from "./settings/device-name";
-import {
-  generateNodePrivateKeyBase64,
-  HeliaP2pTransport,
-} from "./sync/helia-p2p-transport";
-import { SyncChainManager } from "./sync/sync-chain-manager";
+import { generateNodePrivateKeyBase64 } from "./sync/helia-p2p-transport";
+import type { SyncChainManager } from "./sync/sync-chain-manager";
+import { SyncOrchestrator } from "./sync/sync-orchestrator";
 import type { SyncNetworkStats, SyncTransportStatus } from "./sync/sync-transport";
 import { AuditHistoryModal } from "./ui/audit-modal";
-import { ChainJoinProgressModal, promptChainPassword } from "./ui/chain-password-modal";
 
 function isMarkdownFile(file: unknown): file is TFile {
   return file instanceof TFile && file.extension.toLowerCase() === "md";
@@ -47,19 +38,8 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
   private ipldBridge: IpldRepoBridge | null = null;
   private controller: AuditController | null = null;
   private materializer: VaultNoteMaterializer | null = null;
-  private syncManager: SyncChainManager | null = null;
-  private sessionChainCredentials: SerializedChainCredentials | null = null;
-  private autoSyncTimer: number | null = null;
-  private idleSealTimer: number | null = null;
-  private idleSealPath: string | null = null;
+  private sync: SyncOrchestrator | null = null;
   private lastActiveMdPath: string | null = null;
-  private readonly lastFileRequestAt = new Map<string, number>();
-  private lastAppResumeAt = 0;
-  private activeJoinProgress: {
-    modal: ChainJoinProgressModal;
-    timer: number | null;
-    done: () => void;
-  } | null = null;
   private settingTab: AuditSettingTab | null = null;
 
   getIpldBridge(): IpldRepoBridge | null {
@@ -67,7 +47,7 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
   }
 
   getSyncChainManager(): SyncChainManager | null {
-    return this.syncManager;
+    return this.sync?.getSyncChainManager() ?? null;
   }
 
   async onload(): Promise<void> {
@@ -121,66 +101,17 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
     });
     this.materializer = new VaultNoteMaterializer(this.app, engine, this.controller);
 
-    const transport = new HeliaP2pTransport(this.ipldBridge.getBlockstore());
-    this.syncManager = new SyncChainManager(engine, transport, {
-      onSyncApplied: async (evt) => {
-        if (!this.materializer) return;
-        const mat = await this.materializer.materializeActiveFiles(
-          this.settings.syncChain.deviceIpns
-        );
-        const nonConflictUpdates = (mat.updatedFiles ?? []).filter(
-          (f) => !mat.conflicts.includes(f.vaultPath)
-        );
-        await this.refreshOpenEditors(nonConflictUpdates);
-        const hasVaultChanges =
-          mat.createdCount > 0 || mat.updatedCount > 0 || mat.conflicts.length > 0;
-        if (hasVaultChanges) {
-          const conflictHint =
-            mat.conflicts.length > 0
-              ? ` (${mat.conflicts.length} conflito(s) no histórico Ctrl+Shift+H)`
-              : "";
-          new Notice(
-            `Sincronização (${evt.deviceName}): ${mat.createdCount} criada(s), ${mat.updatedCount} atualizada(s)${conflictHint}.`
-          );
-        }
-        if (this.activeJoinProgress) {
-          this.activeJoinProgress.done();
-        }
-        this.settingTab?.display();
-      },
-      onRootResponse: (evt) => {
-        if (this.activeJoinProgress && (evt.status === "empty" || evt.alreadyInSync)) {
-          this.activeJoinProgress.done();
-        }
-        this.settingTab?.display();
-      },
-      onFileSyncApplied: async (evt) => {
-        if (!this.materializer || !this.controller) return;
-        const mat = await this.materializer.materializeSingleFile(
-          evt.filePath,
-          this.settings.syncChain.deviceIpns
-        );
-        const nonConflictUpdates = (mat.updatedFiles ?? []).filter(
-          (f) => !mat.conflicts.includes(f.vaultPath)
-        );
-        await this.refreshOpenEditors(nonConflictUpdates);
-        const hasVaultChanges =
-          mat.createdCount > 0 || mat.updatedCount > 0 || mat.conflicts.length > 0;
-        if (hasVaultChanges) {
-          const conflictHint =
-            mat.conflicts.length > 0
-              ? ` (${mat.conflicts.length} conflito(s) no histórico Ctrl+Shift+H)`
-              : "";
-          new Notice(`Nota sincronizada (${evt.deviceName}): ${evt.filePath}${conflictHint}.`);
-        }
-        this.settingTab?.display();
-      },
-      onSecurityRejection: (reason) => {
-        console.warn("Sincronização rejeitou pacote inválido:", reason);
-      },
-      onPeersChanged: () => {
-        this.settingTab?.display();
-      },
+    this.sync = new SyncOrchestrator({
+      app: this.app,
+      engine,
+      controller: this.controller,
+      materializer: this.materializer,
+      getSettings: () => this.settings,
+      savePluginData: () => this.savePluginData(),
+      refreshSettingsTab: () => this.settingTab?.display(),
+      onBifurcation: (branchName) => this.notifyBifurcation(branchName),
+      getActiveMarkdownFile: () => this.getActiveMarkdownFile(),
+      getCmView: (mdView) => this.getCmView(mdView),
     });
 
     if (settingsDirty) {
@@ -190,7 +121,6 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
     this.registerEditorAndWorkspaceHooks();
     this.registerCommandsAndUi();
 
-    // Garante rastreamento da nota já aberta ao iniciar o plugin
     const initialFile = this.getActiveMarkdownFile();
     if (initialFile) {
       this.lastActiveMdPath = initialFile.path;
@@ -198,26 +128,15 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
       await this.controller.ensureFileTracked(initialFile.path, content);
     }
 
-    // Reconexão automática opcional quando sincronização ativa e credencial salva
-    const sc = this.settings.syncChain;
-    if (sc.enabled && sc.rememberCredentials && sc.savedCredentials && sc.topic) {
-      void this.connectSyncChain().catch((err) => {
-        console.warn("Reconexão automática da sincronização falhou:", err);
-      });
-    }
+    this.sync.tryAutoReconnect();
   }
 
   async onunload(): Promise<void> {
-    this.clearIdleSealTimer();
-    if (this.autoSyncTimer !== null) {
-      window.clearTimeout(this.autoSyncTimer);
-      this.autoSyncTimer = null;
-    }
+    this.sync?.clearTimers();
     await this.flushActiveEditor(formatCommitMessage("edit", "unload"));
-    await this.syncManager?.disconnect();
+    await this.sync?.dispose();
     await this.engine?.dispose();
-    this.sessionChainCredentials = null;
-    this.syncManager = null;
+    this.sync = null;
     this.materializer = null;
     this.engine = null;
     this.diskEngine = null;
@@ -241,12 +160,12 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
   }
 
   getSyncChainStatus(): SyncTransportStatus {
-    return this.syncManager?.getStatus() ?? "disconnected";
+    return this.sync?.getStatus() ?? "disconnected";
   }
 
   getSyncNetworkStats(): SyncNetworkStats {
     return (
-      this.syncManager?.getNetworkStats() ?? {
+      this.sync?.getNetworkStats() ?? {
         connectedPeers: 0,
         channelSubscribers: 0,
         listenMultiaddrs: [],
@@ -255,280 +174,56 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
   }
 
   getSyncChainPeers(): SyncChainPeerView[] {
-    const localIpns = this.settings.syncChain.deviceIpns;
-    const peers = this.ipldBridge?.getPeers() ?? [];
-    const mapped = peers.map((p) => ({
-      ipnsKey: p.ipnsKey,
-      deviceName: p.deviceName || p.ipnsKey.slice(0, 12),
-      isCurrent: Boolean(localIpns) && p.ipnsKey === localIpns,
-      lastActiveAt: p.lastActiveAt ?? p.addedAt,
-    }));
-    return mapped.sort((a, b) => {
-      if (a.isCurrent !== b.isCurrent) return a.isCurrent ? -1 : 1;
-      return a.deviceName.localeCompare(b.deviceName);
-    });
+    return this.sync?.getPeers() ?? [];
   }
 
   async removeSyncChainPeer(ipnsKey: string): Promise<void> {
-    if (this.syncManager) {
-      await this.syncManager.removePeer(ipnsKey);
-    } else if (this.ipldBridge) {
-      this.ipldBridge.removePeer(ipnsKey);
-      await this.ipldBridge.syncRoot();
-    }
-    new Notice("Dispositivo removido da cadeia.");
+    await this.sync?.removePeer(ipnsKey);
   }
 
   hasActiveSyncCredentials(): boolean {
-    return Boolean(this.sessionChainCredentials || this.syncManager?.isAuthenticated());
+    return this.sync?.hasActiveCredentials() ?? false;
   }
 
   async activateNewSyncChain(password: string): Promise<void> {
-    const sc = this.settings.syncChain;
-    sc.enabled = true;
-    sc.chainSaltHex = generateChainSaltHex();
-    await this.initializeSyncChainPassword(password);
-    await this.savePluginData();
-    await this.connectSyncChain(password);
+    await this.sync?.activateNewChain(password);
   }
 
   async leaveSyncChain(): Promise<void> {
-    this.clearIdleSealTimer();
-    if (this.autoSyncTimer !== null) {
-      window.clearTimeout(this.autoSyncTimer);
-      this.autoSyncTimer = null;
-    }
-    await this.syncManager?.disconnect();
-    this.sessionChainCredentials = null;
-    const sc = this.settings.syncChain;
-    sc.enabled = false;
-    sc.autoConnect = false;
-    sc.rememberCredentials = false;
-    sc.savedCredentials = null;
-    sc.topic = DEFAULT_SYNC_CHAIN_SETTINGS.topic;
-    sc.chainSaltHex = "";
-    sc.chainFingerprint = "";
-    sc.relayMultiaddrs = [];
-    sc.knownPeerEndpoints = [];
-    this.ipldBridge?.setAuth(null);
-    await this.savePluginData();
-    new Notice("Dispositivo removido da cadeia de sincronização. O repositório local foi mantido.");
+    await this.sync?.leaveChain();
   }
 
   async initializeSyncChainPassword(password: string): Promise<void> {
-    const sc = this.settings.syncChain;
-    const topic = sc.topic || "obsidian-vault";
-    const auth = await HybridChainAuth.fromPassword(
-      password,
-      topic,
-      sc.chainSaltHex || undefined
-    );
-    const creds = auth.exportCredentials();
-    sc.chainFingerprint = await auth.getPublicKeyFingerprint();
-    this.sessionChainCredentials = creds;
-    this.ipldBridge?.setAuth(auth);
-    if (sc.rememberCredentials) {
-      sc.savedCredentials = creds;
-      await this.savePluginData();
-    }
+    await this.sync?.initializePassword(password);
   }
 
   async persistSessionCredentials(): Promise<void> {
-    if (this.sessionChainCredentials) {
-      this.settings.syncChain.savedCredentials = this.sessionChainCredentials;
-      await this.savePluginData();
-    }
+    await this.sync?.persistSessionCredentials();
   }
 
-  async connectSyncChain(
-    password?: string,
-    expectedChainFingerprint?: string
-  ): Promise<void> {
-    if (!this.syncManager) throw new Error("SyncChainManager não inicializado.");
-    const sc = this.settings.syncChain;
-    const expectedFp = expectedChainFingerprint || sc.chainFingerprint || undefined;
-    const creds = await this.syncManager.connect(
-      {
-        topic: sc.topic,
-        deviceIpns: sc.deviceIpns,
-        deviceName: sc.deviceName,
-        chainSaltHex: sc.chainSaltHex || undefined,
-        relayMultiaddrs: sc.relayMultiaddrs,
-        nodePrivateKeyBase64: sc.nodePrivateKeyBase64 || undefined,
-        knownPeerEndpoints: sc.knownPeerEndpoints,
-      },
-      {
-        password,
-        savedCredentials:
-          this.sessionChainCredentials ?? (sc.rememberCredentials ? sc.savedCredentials : null),
-        expectedChainFingerprint: expectedFp,
-      }
-    );
-
-    this.sessionChainCredentials = creds;
-    let dirty = false;
-    const activeFp = this.syncManager.getChainFingerprint();
-    if (activeFp && !sc.chainFingerprint) {
-      sc.chainFingerprint = activeFp;
-      dirty = true;
-    }
-    if (creds.chainSaltHex && !sc.chainSaltHex) {
-      sc.chainSaltHex = creds.chainSaltHex;
-      dirty = true;
-    }
-    if (sc.rememberCredentials) {
-      sc.savedCredentials = creds;
-      dirty = true;
-    }
-    if (dirty) {
-      await this.savePluginData();
-    }
-    new Notice(`Sincronização conectada no canal "${sc.topic}".`);
+  async connectSyncChain(password?: string, expectedChainFingerprint?: string): Promise<void> {
+    if (!this.sync) throw new Error("SyncOrchestrator não inicializado.");
+    await this.sync.connect(password, expectedChainFingerprint);
   }
 
   async disconnectSyncChain(): Promise<void> {
-    await this.syncManager?.disconnect();
+    await this.sync?.getSyncChainManager().disconnect();
   }
 
   async syncChainNow(): Promise<void> {
-    if (!this.syncManager || this.syncManager.getStatus() !== "connected") {
-      new Notice("Conecte a sincronização nas configurações primeiro.");
-      return;
-    }
-    await this.flushActiveEditor(formatCommitMessage("edit", "group_closed"));
-    const cid = await this.syncManager.syncNow();
-    new Notice(cid ? `Sincronização publicada: ${cid}` : "Sincronização concluída.");
+    await this.sync?.syncNow(() => this.flushActiveEditor(formatCommitMessage("edit", "group_closed")));
   }
 
   async copySyncChainInvite(): Promise<void> {
-    if (!this.syncManager) return;
-    if (!this.settings.syncChain.topic) {
-      new Notice("Configure o nome do canal antes de gerar um convite.");
-      return;
-    }
-
-    const invite = await this.syncManager.getInviteCode();
-
-    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(invite);
-      new Notice("Convite da cadeia de sincronização copiado para a área de transferência.");
-    } else {
-      new Notice(invite);
-    }
+    await this.sync?.copyInvite();
   }
 
   async joinSyncChainWithInvite(inviteCode: string, password?: string): Promise<void> {
-    const invite = SyncChainManager.parseInviteCode(inviteCode);
-    const sc = this.settings.syncChain;
-    const topicChanged = invite.topic !== sc.topic;
-
-    let effectivePassword = password;
-    if (
-      !effectivePassword &&
-      (invite.version === 3 || topicChanged || (!this.sessionChainCredentials && !sc.savedCredentials))
-    ) {
-      effectivePassword = (await promptChainPassword(this.app, "unlock")) ?? undefined;
-      if (!effectivePassword) return;
-    }
-
-    let resolvedSaltHex = "";
-    let resolvedFingerprint = "";
-
-    // Decifra o convite (v3: salt + sha256 cifrados com AES-GCM) ou valida contra sha256 (v2) antes de iniciar Helia
-    if (effectivePassword) {
-      const decrypted = await SyncChainManager.decryptInvite(invite, effectivePassword);
-      resolvedSaltHex = decrypted.chainSaltHex ?? "";
-      resolvedFingerprint = decrypted.chainFingerprint;
-
-      const candidateAuth = await HybridChainAuth.fromPassword(
-        effectivePassword,
-        invite.topic,
-        resolvedSaltHex || undefined
-      );
-      const candidateFp = await candidateAuth.getPublicKeyFingerprint();
-      if (candidateFp !== resolvedFingerprint) {
-        throw new Error("Senha incorreta para este convite.");
-      }
-    } else {
-      const cached =
-        this.sessionChainCredentials ?? (sc.rememberCredentials ? sc.savedCredentials : null);
-      if (!cached) {
-        throw new Error("Informe a senha da cadeia para entrar.");
-      }
-      resolvedFingerprint = invite.version === 2 ? invite.chainFingerprint : "";
-      const candidateAuth = HybridChainAuth.fromSerializedCredentials(cached);
-      const candidateFp = await candidateAuth.getPublicKeyFingerprint();
-      if (!resolvedFingerprint || candidateFp !== resolvedFingerprint) {
-        throw new Error("Credencial salva não corresponde a este convite.");
-      }
-      resolvedSaltHex = candidateAuth.getChainSaltHex() ?? "";
-    }
-
-    this.activeJoinProgress?.done();
-    let timer: number | null = null;
-    const progressModal = new ChainJoinProgressModal(this.app, () => {
-      if (timer !== null) {
-        window.clearInterval(timer);
-        timer = null;
-      }
-      this.activeJoinProgress = null;
-      this.settingTab?.display();
-    });
-    const done = () => {
-      if (timer !== null) {
-        window.clearInterval(timer);
-        timer = null;
-      }
-      this.activeJoinProgress = null;
-      progressModal.finish();
-      this.settingTab?.display();
-    };
-    this.activeJoinProgress = { modal: progressModal, timer, done };
-    progressModal.open();
-
-    sc.enabled = true;
-    sc.topic = invite.topic;
-    sc.chainSaltHex = resolvedSaltHex;
-    sc.chainFingerprint = resolvedFingerprint;
-    if (topicChanged || resolvedSaltHex) {
-      this.sessionChainCredentials = null;
-      sc.savedCredentials = null;
-    }
-    await this.savePluginData();
-
-    progressModal.setStage(`Conectando ao canal "${invite.topic}" na rede IPFS...`);
-    await this.connectSyncChain(effectivePassword, resolvedFingerprint);
-    this.settingTab?.display();
-
-    progressModal.setStage("Solicitando último CID assinado no GossipSub...");
-    await this.syncManager?.requestLatestRoot().catch(() => {});
-
-    let elapsed = 0;
-    timer = window.setInterval(() => {
-      elapsed += 5;
-      const stats = this.getSyncNetworkStats();
-      const hasRelay = stats.listenMultiaddrs.some((a) => a.includes("/p2p-circuit"));
-      progressModal.setPeerInfo(
-        `Rede IPFS: ${stats.connectedPeers} peer(s) · Relay: ${hasRelay ? "OK" : "aguardando"} · No canal: ${stats.channelSubscribers}`
-      );
-      if (elapsed >= 60) {
-        progressModal.setStage("Aguardando outros dispositivos ficarem online...");
-        if (timer !== null) {
-          window.clearInterval(timer);
-          timer = null;
-        }
-        return;
-      }
-      void this.syncManager?.requestLatestRoot().catch(() => {});
-    }, 5_000);
-    if (this.activeJoinProgress) {
-      this.activeJoinProgress.timer = timer;
-    }
+    await this.sync?.joinWithInvite(inviteCode, password);
   }
 
   async clearSavedSyncCredentials(): Promise<void> {
-    this.settings.syncChain.savedCredentials = null;
-    await this.savePluginData();
+    await this.sync?.clearSavedCredentials();
   }
 
   private registerEditorAndWorkspaceHooks(): void {
@@ -545,7 +240,7 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
               this.notifyBifurcation(branchName);
             }
           );
-          this.scheduleIdleSealAndPublish(vaultPath, 1_500);
+          this.sync?.scheduleIdleSealAndPublish(vaultPath, 1_500);
         },
         onGroupBoundary: (vaultPath, closedContent, nextContent) => {
           void this.handleGroupBoundary(vaultPath, closedContent, nextContent);
@@ -553,12 +248,12 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
         onNativeUndo: (vaultPath, beforeContent, afterContent) => {
           void this.controller
             ?.syncAfterNativeUndo(vaultPath, beforeContent, afterContent)
-            .then(() => this.scheduleAutoSyncPublish(400));
+            .then(() => this.sync?.scheduleAutoSyncPublish(400));
         },
         onNativeRedo: (vaultPath, afterContent) => {
           void this.controller
             ?.syncAfterNativeRedo(vaultPath, afterContent)
-            .then(() => this.scheduleAutoSyncPublish(400));
+            .then(() => this.sync?.scheduleAutoSyncPublish(400));
         },
       })
     );
@@ -588,7 +283,7 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
         void this.readCurrentNoteContent(file)
           .then((content) => this.controller?.ensureFileTracked(file.path, content))
           .then(() => {
-            this.scheduleAutoSyncPublish();
+            this.sync?.scheduleAutoSyncPublish();
           })
           .catch(() => {});
       })
@@ -598,7 +293,7 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
       this.app.vault.on("delete", (file) => {
         if (!isMarkdownFile(file)) return;
         void this.controller?.handleDelete(file.path).then(() => {
-          this.scheduleAutoSyncPublish();
+          this.sync?.scheduleAutoSyncPublish();
         });
       })
     );
@@ -608,20 +303,17 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
     });
 
     this.registerDomEvent(window, "focus", () => {
-      this.handleAppResume();
+      this.sync?.handleAppResume();
     });
 
     this.registerDomEvent(document, "visibilitychange", () => {
       if (document.visibilityState === "visible") {
-        this.handleAppResume();
+        this.sync?.handleAppResume();
       }
     });
 
     this.registerDomEvent(window, "online", () => {
-      if (this.syncManager?.getStatus() === "connected") {
-        void this.syncManager.requestRootSync().catch(() => {});
-        void this.syncManager.publishCurrentRoot().catch(() => {});
-      }
+      this.sync?.handleNetworkOnline();
     });
   }
 
@@ -717,106 +409,6 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
     }
   }
 
-  private async refreshOpenEditors(
-    updatedFiles: Array<{ vaultPath: string; content: string }>
-  ): Promise<void> {
-    if (!this.controller || updatedFiles.length === 0) return;
-    const byPath = new Map(updatedFiles.map((f) => [f.vaultPath, f.content]));
-    for (const leaf of this.app.workspace.getLeavesOfType("markdown")) {
-      if (!(leaf.view instanceof MarkdownView) || !leaf.view.file) continue;
-      const nextContent = byPath.get(leaf.view.file.path);
-      if (nextContent === undefined) continue;
-      const cmView = this.getCmView(leaf.view);
-      if (!cmView) continue;
-      await this.controller.withSuppressed(leaf.view.file.path, () => {
-        replaceEditorContent(cmView, nextContent);
-      });
-    }
-  }
-
-  private clearIdleSealTimer(): void {
-    if (this.idleSealTimer !== null) {
-      window.clearTimeout(this.idleSealTimer);
-      this.idleSealTimer = null;
-    }
-    this.idleSealPath = null;
-  }
-
-  private scheduleIdleSealAndPublish(vaultPath: string, delayMs = 1_500): void {
-    if (this.idleSealTimer !== null) {
-      window.clearTimeout(this.idleSealTimer);
-    }
-    this.idleSealPath = vaultPath;
-    this.idleSealTimer = window.setTimeout(() => {
-      const targetPath = this.idleSealPath;
-      this.idleSealTimer = null;
-      this.idleSealPath = null;
-      if (!targetPath || !this.controller) return;
-      void (async () => {
-        try {
-          await this.controller?.closeEditGroup(
-            targetPath,
-            undefined,
-            formatCommitMessage("edit", "group_closed"),
-            (branchName) => this.notifyBifurcation(branchName)
-          );
-          await this.controller?.waitForIdle();
-          if (this.settings.syncChain.enabled && this.syncManager?.getStatus() === "connected") {
-            await this.syncManager.syncNow();
-          }
-        } catch {
-          // erro transitório não interrompe edição local
-        }
-      })();
-    }, delayMs);
-  }
-
-  private scheduleAutoSyncPublish(delayMs = 600): void {
-    if (!this.settings.syncChain.enabled || this.syncManager?.getStatus() !== "connected") {
-      return;
-    }
-    if (this.autoSyncTimer !== null) {
-      window.clearTimeout(this.autoSyncTimer);
-    }
-    this.autoSyncTimer = window.setTimeout(() => {
-      this.autoSyncTimer = null;
-      if (this.syncManager?.getStatus() !== "connected") return;
-      void (async () => {
-        try {
-          await this.controller?.waitForIdle();
-          await this.syncManager?.syncNow();
-        } catch {
-          // erro transitório de rede P2P não interrompe edição local
-        }
-      })();
-    }, delayMs);
-  }
-
-  private requestFileSyncThrottled(vaultPath: string): void {
-    if (!this.settings.syncChain.enabled || this.syncManager?.getStatus() !== "connected") {
-      return;
-    }
-    const now = Date.now();
-    const last = this.lastFileRequestAt.get(vaultPath) ?? 0;
-    if (now - last < 2_000) return;
-    this.lastFileRequestAt.set(vaultPath, now);
-    void this.syncManager.requestFileSync(vaultPath).catch(() => {});
-  }
-
-  private handleAppResume(): void {
-    if (!this.settings.syncChain.enabled || this.syncManager?.getStatus() !== "connected") {
-      return;
-    }
-    const now = Date.now();
-    if (now - this.lastAppResumeAt < 5_000) return;
-    this.lastAppResumeAt = now;
-    void this.syncManager.requestRootSync().catch(() => {});
-    const activeFile = this.getActiveMarkdownFile();
-    if (activeFile) {
-      this.requestFileSyncThrottled(activeFile.path);
-    }
-  }
-
   private async handleGroupBoundary(
     vaultPath: string,
     closedContent: string,
@@ -826,8 +418,8 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
     await this.controller.recordGroupBoundary(vaultPath, closedContent, nextContent, (branchName) => {
       this.notifyBifurcation(branchName);
     });
-    this.scheduleAutoSyncPublish(400);
-    this.scheduleIdleSealAndPublish(vaultPath, 1_500);
+    this.sync?.scheduleAutoSyncPublish(400);
+    this.sync?.scheduleIdleSealAndPublish(vaultPath, 1_500);
   }
 
   private async flushActiveEditor(reason: string): Promise<void> {
@@ -835,15 +427,13 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
     const file = mdView?.file;
     if (!mdView || !isMarkdownFile(file) || !this.controller) return;
 
-    if (this.idleSealPath === file.path) {
-      this.clearIdleSealTimer();
-    }
+    this.sync?.clearIdleSealIfPath(file.path);
     const content = mdView.editor.getValue();
     await this.controller.ensureFileTracked(file.path, content);
     await this.controller.closeEditGroup(file.path, content, reason, (branchName) => {
       this.notifyBifurcation(branchName);
     });
-    this.scheduleAutoSyncPublish();
+    this.sync?.scheduleAutoSyncPublish();
   }
 
   private async handleActiveLeafChange(): Promise<void> {
@@ -855,7 +445,7 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
     if (currentPath && currentPath === this.lastActiveMdPath) {
       const content = await this.readCurrentNoteContent(currentFile!);
       await this.controller.ensureFileTracked(currentPath, content);
-      this.requestFileSyncThrottled(currentPath);
+      this.sync?.requestFileSyncThrottled(currentPath);
       return;
     }
 
@@ -868,7 +458,7 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
           formatCommitMessage("edit", "switch_note"),
           (branchName) => this.notifyBifurcation(branchName)
         );
-        this.scheduleAutoSyncPublish();
+        this.sync?.scheduleAutoSyncPublish();
       }
     }
 
@@ -876,7 +466,7 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
     if (currentFile) {
       const content = await this.readCurrentNoteContent(currentFile);
       await this.controller.ensureFileTracked(currentFile.path, content);
-      this.requestFileSyncThrottled(currentFile.path);
+      this.sync?.requestFileSyncThrottled(currentFile.path);
     }
   }
 
@@ -887,7 +477,7 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
     if (this.lastActiveMdPath === oldPath) {
       this.lastActiveMdPath = file.path;
     }
-    this.scheduleAutoSyncPublish();
+    this.sync?.scheduleAutoSyncPublish();
   }
 
   private async copyIpldRootCid(): Promise<void> {
@@ -928,7 +518,7 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
       return;
     }
 
-    this.requestFileSyncThrottled(activeFile.path);
+    this.sync?.requestFileSyncThrottled(activeFile.path);
 
     try {
       if (mdView?.file?.path === activeFile.path) {

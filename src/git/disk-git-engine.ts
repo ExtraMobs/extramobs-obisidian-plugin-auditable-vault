@@ -1,7 +1,9 @@
 import { AsyncSerialQueue } from "../core/async-queue";
+import { UTF8_ENCODER } from "../core/encoding";
 import type { IBlockTransform } from "../crypto/block-transform";
 import { IpldRepoBridge, type ImportCarResult, type MergeRefsResult } from "../ipld/ipld-repo-bridge";
 import {
+  compareDevicePriority,
   EDIT_BRANCH_PREFIX,
   formatArchivedBranchName,
   formatBranchName,
@@ -9,7 +11,13 @@ import {
   normalizeVaultPath,
   parseAuditBranchName,
 } from "./branch-naming";
-import { formatCommitMessage, parseCommitMessage } from "./commit-message";
+import {
+  collectFileSyncContext,
+  findMatchingBranchForFileRequest,
+  type IBranchReconcileStrategy,
+  TimestampMergeReconciler,
+} from "./branch-reconciler";
+import { formatCommitMessage } from "./commit-message";
 import { GitObjectStore } from "./git-object-store";
 import { GitRefStore } from "./git-ref-store";
 import type { IBinaryStorageAdapter } from "./storage-adapter";
@@ -31,6 +39,8 @@ export interface DiskGitEngineOptions {
   deviceIpns?: string | null;
   /** Pipeline opcional de transformação de blocos IPLD (extensível para criptografia). */
   blockTransform?: IBlockTransform;
+  /** Estratégia injetável de reconciliação/merge entre dispositivos. */
+  reconciler?: IBranchReconcileStrategy;
 }
 
 export interface MaterializedVaultFile {
@@ -55,8 +65,6 @@ export interface MatchedFileBranch {
   branchCid: string;
 }
 
-const UTF8_ENCODER = new TextEncoder();
-
 const DEFAULT_GIT_CONFIG =
   "[core]\n\trepositoryformatversion = 0\n\tfilemode = false\n\tbare = false\n";
 const DEFAULT_GIT_DESCRIPTION = "ExtraMobs Auditable Vault repository\n";
@@ -72,6 +80,7 @@ export class DiskGitEngine implements IGitAuditEngine {
   private readonly objects: GitObjectStore;
   private readonly refs: GitRefStore;
   private readonly ipld: IpldRepoBridge;
+  private readonly reconciler: IBranchReconcileStrategy;
   private authorName: string;
   private authorEmail: string;
   private deviceIpns: string | null;
@@ -90,6 +99,7 @@ export class DiskGitEngine implements IGitAuditEngine {
       options.storage,
       options.blockTransform
     );
+    this.reconciler = options.reconciler ?? new TimestampMergeReconciler();
   }
 
   getDeviceIpns(): string | null {
@@ -208,340 +218,42 @@ export class DiskGitEngine implements IGitAuditEngine {
     preferredDeviceIpns?: string | null
   ): Promise<string[]> {
     const localIpns = preferredDeviceIpns?.trim() || this.deviceIpns;
-    const allRefs = await this.refs.listAllHeadRefs();
-
-    type BranchEntry = {
-      pathKey: string;
-      deviceIpns: string | null;
-      branchName: string;
-      sha: string;
-      seq: number;
-    };
-
-    const byPathKey = new Map<string, BranchEntry[]>();
-    const editByBranch = new Map<string, string>();
-
-    for (const [refName, sha] of Object.entries(allRefs)) {
-      if (!refName.startsWith("refs/heads/")) continue;
-      const branch = refName.slice("refs/heads/".length);
-      if (branch.startsWith("deleted-")) continue;
-
-      if (branch.startsWith(EDIT_BRANCH_PREFIX)) {
-        editByBranch.set(branch.slice(EDIT_BRANCH_PREFIX.length), sha);
-        continue;
-      }
-
-      const parsed = parseAuditBranchName(branch);
-      if (!parsed) continue;
-      const list = byPathKey.get(parsed.pathKey) ?? [];
-      list.push({
-        pathKey: parsed.pathKey,
-        deviceIpns: parsed.deviceIpns,
-        branchName: branch,
-        sha,
-        seq: parsed.sequence,
-      });
-      byPathKey.set(parsed.pathKey, list);
-    }
-
-    const rebased: string[] = [];
-
-    for (const entries of byPathKey.values()) {
-      // 1. Atualiza ponteiro edit_ se o tip da própria branch avançou sem conflito
-      for (const entry of entries) {
-        const editSha = editByBranch.get(entry.branchName);
-        if (editSha && editSha !== entry.sha && (await this.objects.isAncestor(editSha, entry.sha))) {
-          const resolved = await this.objects.readSingleMarkdownFileAtCommit(entry.sha);
-          if (resolved) {
-            await this.refs.setEditPointer(
-              resolved.vaultPath,
-              entry.branchName,
-              entry.sha,
-              entry.deviceIpns
-            );
-            editByBranch.set(entry.branchName, entry.sha);
-          }
-        }
-      }
-
-      if (!localIpns) continue;
-      const localBranches = entries
-        .filter((e) => e.deviceIpns === localIpns)
-        .sort((a, b) => b.seq - a.seq);
-      if (localBranches.length === 0) continue;
-
-      const localBest = localBranches[0];
-      const localEffectiveSha = editByBranch.get(localBest.branchName) ?? localBest.sha;
-
-      let currentLocalSha = localEffectiveSha;
-      let changed = false;
-
-      // 2. Fast-forward quando a ponta remota é descendente direta da ponta local
-      const ffCandidates: string[] = [];
-      for (const entry of entries) {
-        if (entry.deviceIpns === localIpns) continue;
-        const remoteSha = editByBranch.get(entry.branchName) ?? entry.sha;
-        if (remoteSha === currentLocalSha) continue;
-        if (await this.objects.isAncestor(currentLocalSha, remoteSha)) {
-          ffCandidates.push(remoteSha);
-        }
-      }
-
-      if (ffCandidates.length > 0) {
-        let targetSha = ffCandidates[0];
-        for (let i = 1; i < ffCandidates.length; i++) {
-          const cand = ffCandidates[i];
-          if (cand !== targetSha && (await this.objects.isAncestor(targetSha, cand))) {
-            targetSha = cand;
-          }
-        }
-        await this.refs.createBranchAt(localBest.branchName, targetSha);
-        const resolved = await this.objects.readSingleMarkdownFileAtCommit(targetSha);
-        if (resolved) {
-          await this.refs.setEditPointer(
-            resolved.vaultPath,
-            localBest.branchName,
-            targetSha,
-            localIpns
-          );
-        }
-        currentLocalSha = targetSha;
-        changed = true;
-      }
-
-      // 3. Merge automático de edições divergentes entre dispositivos (mantém a mais recente
-      //    e cria commit de merge de 2 pais mesmo quando o conteúdo é idêntico)
-      const divergentEntries: Array<{ branchName: string; sha: string; ts: number }> = [];
-      for (const entry of entries) {
-        if (entry.deviceIpns === localIpns) continue;
-        const remoteSha = editByBranch.get(entry.branchName) ?? entry.sha;
-        if (remoteSha === currentLocalSha) continue;
-        const remoteIsDescendant = await this.objects.isAncestor(currentLocalSha, remoteSha);
-        const localIsDescendant = await this.objects.isAncestor(remoteSha, currentLocalSha);
-        if (!remoteIsDescendant && !localIsDescendant) {
-          const ts = await this.objects.getCommitTimestampSec(remoteSha);
-          divergentEntries.push({ branchName: entry.branchName, sha: remoteSha, ts });
-        }
-      }
-
-      divergentEntries.sort((a, b) => {
-        if (b.ts !== a.ts) return b.ts - a.ts;
-        return b.sha.localeCompare(a.sha);
-      });
-
-      for (const remoteEntry of divergentEntries) {
-        if (remoteEntry.sha === currentLocalSha) continue;
-        if (await this.objects.isAncestor(remoteEntry.sha, currentLocalSha)) continue;
-
-        // Se ambos já criaram um commit de merge simultaneamente para os mesmos pais,
-        // converge deterministicamente para o maior SHA sem gerar um 3º merge commit.
-        const remoteParents = await this.objects.getCommitParents(remoteEntry.sha);
-        const localParents = await this.objects.getCommitParents(currentLocalSha);
-        if (remoteParents.length >= 2 && localParents.length >= 2) {
-          let allRemoteParentsKnown = true;
-          for (const rp of remoteParents) {
-            if (!(await this.objects.isAncestor(rp, currentLocalSha))) {
-              allRemoteParentsKnown = false;
-              break;
-            }
-          }
-          if (allRemoteParentsKnown) {
-            if (remoteEntry.sha > currentLocalSha) {
-              await this.refs.createBranchAt(localBest.branchName, remoteEntry.sha);
-              const resolvedWinner = await this.objects.readSingleMarkdownFileAtCommit(
-                remoteEntry.sha
-              );
-              if (resolvedWinner) {
-                await this.refs.setEditPointer(
-                  resolvedWinner.vaultPath,
-                  localBest.branchName,
-                  remoteEntry.sha,
-                  localIpns
-                );
-              }
-              currentLocalSha = remoteEntry.sha;
-              changed = true;
-            }
-            continue;
-          }
-        }
-
-        const localTs = await this.objects.getCommitTimestampSec(currentLocalSha);
-        const remoteWins =
-          remoteEntry.ts > localTs ||
-          (remoteEntry.ts === localTs && remoteEntry.sha > currentLocalSha);
-
-        const resolvedLocal = await this.objects.readSingleMarkdownFileAtCommit(currentLocalSha);
-        const resolvedRemote = await this.objects.readSingleMarkdownFileAtCommit(remoteEntry.sha);
-        const winning = remoteWins
-          ? (resolvedRemote ?? resolvedLocal)
-          : (resolvedLocal ?? resolvedRemote);
-        if (!winning) continue;
-
-        const mergeSha = await this.createAndPointBranchCommit(
-          normalizeVaultPath(winning.vaultPath),
-          winning.content,
-          formatCommitMessage("merge", "conflict_merged", remoteEntry.branchName),
-          localBest.branchName,
-          [currentLocalSha, remoteEntry.sha]
-        );
-        await this.refs.setEditPointer(
-          winning.vaultPath,
-          localBest.branchName,
-          mergeSha,
-          localIpns
-        );
-        currentLocalSha = mergeSha;
-        changed = true;
-      }
-
-      if (changed) {
-        rebased.push(localBest.branchName);
-      }
-    }
-
-    return rebased;
+    return this.reconciler.reconcile({
+      localIpns,
+      objects: this.objects,
+      refs: this.refs,
+      createMergeCommit: ({ vaultPath, content, message, branchName, parentShas }) =>
+        this.createAndPointBranchCommit(vaultPath, content, message, branchName, parentShas),
+    });
   }
 
   async getFileSyncContext(vaultPath: string): Promise<FileSyncContext> {
-    return this.queue.enqueue(async () => {
-      const normalized = normalizeVaultPath(vaultPath);
-      const editMatches = await this.refs.findEditBranches(normalized, this.deviceIpns);
-      let branchName: string | null = null;
-      let tipSha: string | null = null;
-
-      if (editMatches.length > 0) {
-        const latestEdit = editMatches[editMatches.length - 1];
-        branchName = latestEdit.targetBranch;
-        tipSha = latestEdit.tipSha;
-      } else {
-        const branches = await this.refs.listBranches(normalized, this.deviceIpns);
-        if (branches.length > 0) {
-          const topNs = branches[0].deviceIpns ?? null;
-          const inTopNs = branches.filter((b) => (b.deviceIpns ?? null) === topNs);
-          const best = inTopNs[inTopNs.length - 1];
-          branchName = best.name;
-          tipSha = best.tipSha;
-        }
-      }
-
-      const renameHistory = new Set<string>();
-      if (branchName) {
-        const log = await this.getLogInternal(branchName, 50);
-        for (const entry of log) {
-          const parsed = parseCommitMessage(entry.message);
-          if (
-            parsed.group === "rename" &&
-            parsed.detail === "note_renamed" &&
-            parsed.context &&
-            parsed.context.includes(" -> ")
-          ) {
-            const [oldRaw, newRaw] = parsed.context.split(" -> ");
-            for (const rawPath of [oldRaw, newRaw]) {
-              const p = rawPath ? normalizeVaultPath(rawPath.trim()) : "";
-              if (p && p !== normalized) {
-                renameHistory.add(p);
-              }
-            }
-          }
-        }
-      }
-
-      return {
-        filePath: normalized,
-        branchName,
-        branchCid: tipSha ? this.ipld.getCommitCid(tipSha).toString() : null,
-        renameHistory: Array.from(renameHistory),
-      };
-    });
+    return this.queue.enqueue(() =>
+      collectFileSyncContext({
+        vaultPath,
+        deviceIpns: this.deviceIpns,
+        refs: this.refs,
+        getLog: (branchName, limit) => this.getLogInternal(branchName, limit),
+        getCommitCid: (sha) => this.ipld.getCommitCid(sha),
+      })
+    );
   }
 
   async findBranchForFileRequest(
     filePath: string,
     renameHistory: string[] = []
   ): Promise<MatchedFileBranch | null> {
-    return this.queue.enqueue(async () => {
-      const candidates: string[] = [];
-      const seen = new Set<string>();
-      for (const raw of [filePath, ...renameHistory]) {
-        const norm = normalizeVaultPath(raw);
-        if (norm && !seen.has(norm)) {
-          seen.add(norm);
-          candidates.push(norm);
-        }
-      }
-
-      const resolveCandidate = async (targetPath: string): Promise<MatchedFileBranch | null> => {
-        const editMatches = await this.refs.findEditBranches(targetPath, this.deviceIpns);
-        let branchName: string | null = null;
-        let tipSha: string | null = null;
-
-        if (editMatches.length > 0) {
-          const latestEdit = editMatches[editMatches.length - 1];
-          branchName = latestEdit.targetBranch;
-          tipSha = latestEdit.tipSha;
-        } else {
-          const branches = await this.refs.listBranches(targetPath, this.deviceIpns);
-          if (branches.length > 0) {
-            const topNs = branches[0].deviceIpns ?? null;
-            const inTopNs = branches.filter((b) => (b.deviceIpns ?? null) === topNs);
-            const best = inTopNs[inTopNs.length - 1];
-            branchName = best.name;
-            tipSha = best.tipSha;
-          }
-        }
-
-        if (!branchName || !tipSha) return null;
-        const resolved = await this.objects.readSingleMarkdownFileAtCommit(tipSha);
-        return {
-          filePath: resolved?.vaultPath ?? targetPath,
-          branchName,
-          tipSha,
-          branchCid: this.ipld.getCommitCid(tipSha).toString(),
-        };
-      };
-
-      // Primeiro verifica se algum caminho solicitado foi renomeado/movido para uma branch mais recente
-      const allRefs = await this.refs.listAllHeadRefs();
-      for (const [refName, rawTipSha] of Object.entries(allRefs)) {
-        if (!refName.startsWith("refs/heads/")) continue;
-        const branch = refName.slice("refs/heads/".length);
-        if (branch.startsWith("deleted-") || branch.startsWith(EDIT_BRANCH_PREFIX)) continue;
-        const log = await this.getLogInternal(branch, 30);
-        for (const entry of log) {
-          const parsed = parseCommitMessage(entry.message);
-          if (
-            parsed.group === "rename" &&
-            parsed.detail === "note_renamed" &&
-            parsed.context &&
-            parsed.context.includes(" -> ")
-          ) {
-            const [oldRaw, newRaw] = parsed.context.split(" -> ");
-            const oldNorm = oldRaw ? normalizeVaultPath(oldRaw.trim()) : "";
-            const newNorm = newRaw ? normalizeVaultPath(newRaw.trim()) : "";
-            if ((oldNorm && seen.has(oldNorm)) || (newNorm && seen.has(newNorm))) {
-              const targetPath = newNorm || oldNorm;
-              const editSha = allRefs[`refs/heads/${EDIT_BRANCH_PREFIX}${branch}`];
-              const tipSha = editSha ?? rawTipSha;
-              const resolved = await this.objects.readSingleMarkdownFileAtCommit(tipSha);
-              return {
-                filePath: resolved?.vaultPath ?? targetPath,
-                branchName: branch,
-                tipSha,
-                branchCid: this.ipld.getCommitCid(tipSha).toString(),
-              };
-            }
-          }
-        }
-      }
-
-      for (const cand of candidates) {
-        const direct = await resolveCandidate(cand);
-        if (direct) return direct;
-      }
-
-      return null;
-    });
+    return this.queue.enqueue(() =>
+      findMatchingBranchForFileRequest({
+        filePath,
+        renameHistory,
+        deviceIpns: this.deviceIpns,
+        refs: this.refs,
+        objects: this.objects,
+        getLog: (branchName, limit) => this.getLogInternal(branchName, limit),
+        getCommitCid: (sha) => this.ipld.getCommitCid(sha),
+      })
+    );
   }
 
   /**
@@ -592,21 +304,11 @@ export class DiskGitEngine implements IGitAuditEngine {
         candidatesByPathKey.set(parsed.pathKey, list);
       }
 
-      const rankOf = (ipns: string | null): number => {
-        if (localIpns && ipns === localIpns) return 0;
-        if (!ipns) return 1;
-        return 2;
-      };
-
       const files: MaterializedVaultFile[] = [];
       for (const list of candidatesByPathKey.values()) {
         list.sort((a, b) => {
-          const ra = rankOf(a.deviceIpns);
-          const rb = rankOf(b.deviceIpns);
-          if (ra !== rb) return ra - rb;
-          if ((a.deviceIpns ?? "") !== (b.deviceIpns ?? "")) {
-            return (a.deviceIpns ?? "").localeCompare(b.deviceIpns ?? "");
-          }
+          const cmp = compareDevicePriority(a.deviceIpns, b.deviceIpns, localIpns);
+          if (cmp !== 0) return cmp;
           return b.seq - a.seq;
         });
 

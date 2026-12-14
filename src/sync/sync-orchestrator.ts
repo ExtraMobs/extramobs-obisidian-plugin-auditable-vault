@@ -1,0 +1,522 @@
+import type { EditorView } from "@codemirror/view";
+import { type App, MarkdownView, Notice, type TFile } from "obsidian";
+import type { AuditController } from "../audit/audit-controller";
+import type { VaultNoteMaterializer } from "../audit/vault-note-materializer";
+import {
+  generateChainSaltHex,
+  HybridChainAuth,
+  type SerializedChainCredentials,
+} from "../crypto/chain-auth";
+import { replaceEditorContent } from "../editor/cm6-audit-extension";
+import { formatCommitMessage } from "../git/commit-message";
+import type { DiskGitEngine } from "../git/disk-git-engine";
+import type { IpldRepoBridge } from "../ipld/ipld-repo-bridge";
+import {
+  type AuditPluginSettings,
+  DEFAULT_SYNC_CHAIN_SETTINGS,
+  type SyncChainPeerView,
+} from "../settings/audit-settings";
+import { ChainJoinProgressModal, promptChainPassword } from "../ui/chain-password-modal";
+import { HeliaP2pTransport } from "./helia-p2p-transport";
+import { SyncChainManager } from "./sync-chain-manager";
+import type { SyncNetworkStats, SyncTransportStatus } from "./sync-transport";
+
+export interface SyncOrchestratorDeps {
+  app: App;
+  engine: DiskGitEngine;
+  controller: AuditController;
+  materializer: VaultNoteMaterializer;
+  getSettings: () => AuditPluginSettings;
+  savePluginData: () => Promise<void>;
+  refreshSettingsTab: () => void;
+  onBifurcation: (branchName: string) => void;
+  getActiveMarkdownFile: () => TFile | null;
+  getCmView: (mdView: MarkdownView) => EditorView | null;
+}
+
+/**
+ * Orquestrador da Sync Chain no ciclo de vida do plugin Obsidian (SRP).
+ * Centraliza conexão P2P, fluxo de entrada/saída/convite, temporizadores de publicação
+ * e atualização ao vivo das abas abertas quando chegam mudanças remotas.
+ */
+export class SyncOrchestrator {
+  private readonly ipldBridge: IpldRepoBridge;
+  private readonly syncManager: SyncChainManager;
+  private sessionChainCredentials: SerializedChainCredentials | null = null;
+  private autoSyncTimer: number | null = null;
+  private idleSealTimer: number | null = null;
+  private idleSealPath: string | null = null;
+  private readonly lastFileRequestAt = new Map<string, number>();
+  private lastAppResumeAt = 0;
+  private activeJoinProgress: {
+    modal: ChainJoinProgressModal;
+    timer: number | null;
+    done: () => void;
+  } | null = null;
+
+  constructor(private readonly deps: SyncOrchestratorDeps) {
+    this.ipldBridge = deps.engine.getIpldBridge();
+    const transport = new HeliaP2pTransport(this.ipldBridge.getBlockstore());
+    this.syncManager = new SyncChainManager(deps.engine, transport, {
+      onSyncApplied: async (evt) => {
+        const sc = deps.getSettings().syncChain;
+        const mat = await deps.materializer.materializeActiveFiles(sc.deviceIpns);
+        const nonConflictUpdates = (mat.updatedFiles ?? []).filter(
+          (f) => !mat.conflicts.includes(f.vaultPath)
+        );
+        await this.refreshOpenEditors(nonConflictUpdates);
+        const hasVaultChanges =
+          mat.createdCount > 0 || mat.updatedCount > 0 || mat.conflicts.length > 0;
+        if (hasVaultChanges) {
+          const conflictHint =
+            mat.conflicts.length > 0
+              ? ` (${mat.conflicts.length} conflito(s) no histórico Ctrl+Shift+H)`
+              : "";
+          new Notice(
+            `Sincronização (${evt.deviceName}): ${mat.createdCount} criada(s), ${mat.updatedCount} atualizada(s)${conflictHint}.`
+          );
+        }
+        if (this.activeJoinProgress) {
+          this.activeJoinProgress.done();
+        }
+        deps.refreshSettingsTab();
+      },
+      onRootResponse: (evt) => {
+        if (this.activeJoinProgress && (evt.status === "empty" || evt.alreadyInSync)) {
+          this.activeJoinProgress.done();
+        }
+        deps.refreshSettingsTab();
+      },
+      onFileSyncApplied: async (evt) => {
+        const sc = deps.getSettings().syncChain;
+        const mat = await deps.materializer.materializeSingleFile(evt.filePath, sc.deviceIpns);
+        const nonConflictUpdates = (mat.updatedFiles ?? []).filter(
+          (f) => !mat.conflicts.includes(f.vaultPath)
+        );
+        await this.refreshOpenEditors(nonConflictUpdates);
+        const hasVaultChanges =
+          mat.createdCount > 0 || mat.updatedCount > 0 || mat.conflicts.length > 0;
+        if (hasVaultChanges) {
+          const conflictHint =
+            mat.conflicts.length > 0
+              ? ` (${mat.conflicts.length} conflito(s) no histórico Ctrl+Shift+H)`
+              : "";
+          new Notice(`Nota sincronizada (${evt.deviceName}): ${evt.filePath}${conflictHint}.`);
+        }
+        deps.refreshSettingsTab();
+      },
+      onSecurityRejection: (reason) => {
+        console.warn("Sincronização rejeitou pacote inválido:", reason);
+      },
+      onPeersChanged: () => {
+        deps.refreshSettingsTab();
+      },
+    });
+  }
+
+  getIpldBridge(): IpldRepoBridge {
+    return this.ipldBridge;
+  }
+
+  getSyncChainManager(): SyncChainManager {
+    return this.syncManager;
+  }
+
+  getStatus(): SyncTransportStatus {
+    return this.syncManager.getStatus();
+  }
+
+  getNetworkStats(): SyncNetworkStats {
+    return this.syncManager.getNetworkStats();
+  }
+
+  getPeers(): SyncChainPeerView[] {
+    const localIpns = this.deps.getSettings().syncChain.deviceIpns;
+    const peers = this.ipldBridge.getPeers();
+    const mapped = peers.map((p) => ({
+      ipnsKey: p.ipnsKey,
+      deviceName: p.deviceName || p.ipnsKey.slice(0, 12),
+      isCurrent: Boolean(localIpns) && p.ipnsKey === localIpns,
+      lastActiveAt: p.lastActiveAt ?? p.addedAt,
+    }));
+    return mapped.sort((a, b) => {
+      if (a.isCurrent !== b.isCurrent) return a.isCurrent ? -1 : 1;
+      return a.deviceName.localeCompare(b.deviceName);
+    });
+  }
+
+  hasActiveCredentials(): boolean {
+    return Boolean(this.sessionChainCredentials || this.syncManager.isAuthenticated());
+  }
+
+  tryAutoReconnect(): void {
+    const sc = this.deps.getSettings().syncChain;
+    if (sc.enabled && sc.rememberCredentials && sc.savedCredentials && sc.topic) {
+      void this.connect().catch((err) => {
+        console.warn("Reconexão automática da sincronização falhou:", err);
+      });
+    }
+  }
+
+  async dispose(): Promise<void> {
+    this.clearTimers();
+    await this.syncManager.disconnect();
+    this.sessionChainCredentials = null;
+  }
+
+  async activateNewChain(password: string): Promise<void> {
+    const sc = this.deps.getSettings().syncChain;
+    sc.enabled = true;
+    sc.chainSaltHex = generateChainSaltHex();
+    await this.initializePassword(password);
+    await this.deps.savePluginData();
+    await this.connect(password);
+  }
+
+  async leaveChain(): Promise<void> {
+    this.clearTimers();
+    await this.syncManager.disconnect();
+    this.sessionChainCredentials = null;
+    const sc = this.deps.getSettings().syncChain;
+    sc.enabled = false;
+    sc.autoConnect = false;
+    sc.rememberCredentials = false;
+    sc.savedCredentials = null;
+    sc.topic = DEFAULT_SYNC_CHAIN_SETTINGS.topic;
+    sc.chainSaltHex = "";
+    sc.chainFingerprint = "";
+    sc.relayMultiaddrs = [];
+    sc.knownPeerEndpoints = [];
+    this.ipldBridge.setAuth(null);
+    await this.deps.savePluginData();
+    new Notice("Dispositivo removido da cadeia de sincronização. O repositório local foi mantido.");
+  }
+
+  async initializePassword(password: string): Promise<void> {
+    const sc = this.deps.getSettings().syncChain;
+    const topic = sc.topic || "obsidian-vault";
+    const auth = await HybridChainAuth.fromPassword(
+      password,
+      topic,
+      sc.chainSaltHex || undefined
+    );
+    const creds = auth.exportCredentials();
+    sc.chainFingerprint = await auth.getPublicKeyFingerprint();
+    this.sessionChainCredentials = creds;
+    this.ipldBridge.setAuth(auth);
+    if (sc.rememberCredentials) {
+      sc.savedCredentials = creds;
+      await this.deps.savePluginData();
+    }
+  }
+
+  async persistSessionCredentials(): Promise<void> {
+    if (this.sessionChainCredentials) {
+      this.deps.getSettings().syncChain.savedCredentials = this.sessionChainCredentials;
+      await this.deps.savePluginData();
+    }
+  }
+
+  async clearSavedCredentials(): Promise<void> {
+    this.deps.getSettings().syncChain.savedCredentials = null;
+    await this.deps.savePluginData();
+  }
+
+  async connect(password?: string, expectedChainFingerprint?: string): Promise<void> {
+    const sc = this.deps.getSettings().syncChain;
+    const expectedFp = expectedChainFingerprint || sc.chainFingerprint || undefined;
+    const creds = await this.syncManager.connect(
+      {
+        topic: sc.topic,
+        deviceIpns: sc.deviceIpns,
+        deviceName: sc.deviceName,
+        chainSaltHex: sc.chainSaltHex || undefined,
+        relayMultiaddrs: sc.relayMultiaddrs,
+        nodePrivateKeyBase64: sc.nodePrivateKeyBase64 || undefined,
+        knownPeerEndpoints: sc.knownPeerEndpoints,
+      },
+      {
+        password,
+        savedCredentials:
+          this.sessionChainCredentials ?? (sc.rememberCredentials ? sc.savedCredentials : null),
+        expectedChainFingerprint: expectedFp,
+      }
+    );
+
+    this.sessionChainCredentials = creds;
+    let dirty = false;
+    const activeFp = this.syncManager.getChainFingerprint();
+    if (activeFp && !sc.chainFingerprint) {
+      sc.chainFingerprint = activeFp;
+      dirty = true;
+    }
+    if (creds.chainSaltHex && !sc.chainSaltHex) {
+      sc.chainSaltHex = creds.chainSaltHex;
+      dirty = true;
+    }
+    if (sc.rememberCredentials) {
+      sc.savedCredentials = creds;
+      dirty = true;
+    }
+    if (dirty) {
+      await this.deps.savePluginData();
+    }
+    new Notice(`Sincronização conectada no canal "${sc.topic}".`);
+  }
+
+  async syncNow(flushBeforeSync: () => Promise<void>): Promise<void> {
+    if (this.syncManager.getStatus() !== "connected") {
+      new Notice("Conecte a sincronização nas configurações primeiro.");
+      return;
+    }
+    await flushBeforeSync();
+    const cid = await this.syncManager.syncNow();
+    new Notice(cid ? `Sincronização publicada: ${cid}` : "Sincronização concluída.");
+  }
+
+  async removePeer(ipnsKey: string): Promise<void> {
+    await this.syncManager.removePeer(ipnsKey);
+    new Notice("Dispositivo removido da cadeia.");
+  }
+
+  async copyInvite(): Promise<void> {
+    if (!this.deps.getSettings().syncChain.topic) {
+      new Notice("Configure o nome do canal antes de gerar um convite.");
+      return;
+    }
+    const invite = await this.syncManager.getInviteCode();
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(invite);
+      new Notice("Convite da cadeia de sincronização copiado para a área de transferência.");
+    } else {
+      new Notice(invite);
+    }
+  }
+
+  async joinWithInvite(inviteCode: string, password?: string): Promise<void> {
+    const invite = SyncChainManager.parseInviteCode(inviteCode);
+    const sc = this.deps.getSettings().syncChain;
+    const topicChanged = invite.topic !== sc.topic;
+
+    let effectivePassword = password;
+    if (
+      !effectivePassword &&
+      (invite.version === 3 || topicChanged || (!this.sessionChainCredentials && !sc.savedCredentials))
+    ) {
+      effectivePassword = (await promptChainPassword(this.deps.app, "unlock")) ?? undefined;
+      if (!effectivePassword) return;
+    }
+
+    let resolvedSaltHex = "";
+    let resolvedFingerprint = "";
+
+    if (effectivePassword) {
+      const decrypted = await SyncChainManager.decryptInvite(invite, effectivePassword);
+      resolvedSaltHex = decrypted.chainSaltHex ?? "";
+      resolvedFingerprint = decrypted.chainFingerprint;
+
+      const candidateAuth = await HybridChainAuth.fromPassword(
+        effectivePassword,
+        invite.topic,
+        resolvedSaltHex || undefined
+      );
+      const candidateFp = await candidateAuth.getPublicKeyFingerprint();
+      if (candidateFp !== resolvedFingerprint) {
+        throw new Error("Senha incorreta para este convite.");
+      }
+    } else {
+      const cached =
+        this.sessionChainCredentials ?? (sc.rememberCredentials ? sc.savedCredentials : null);
+      if (!cached) {
+        throw new Error("Informe a senha da cadeia para entrar.");
+      }
+      resolvedFingerprint = invite.version === 2 ? invite.chainFingerprint : "";
+      const candidateAuth = HybridChainAuth.fromSerializedCredentials(cached);
+      const candidateFp = await candidateAuth.getPublicKeyFingerprint();
+      if (!resolvedFingerprint || candidateFp !== resolvedFingerprint) {
+        throw new Error("Credencial salva não corresponde a este convite.");
+      }
+      resolvedSaltHex = candidateAuth.getChainSaltHex() ?? "";
+    }
+
+    this.activeJoinProgress?.done();
+    let timer: number | null = null;
+    const progressModal = new ChainJoinProgressModal(this.deps.app, () => {
+      if (timer !== null) {
+        window.clearInterval(timer);
+        timer = null;
+      }
+      this.activeJoinProgress = null;
+      this.deps.refreshSettingsTab();
+    });
+    const done = () => {
+      if (timer !== null) {
+        window.clearInterval(timer);
+        timer = null;
+      }
+      this.activeJoinProgress = null;
+      progressModal.finish();
+      this.deps.refreshSettingsTab();
+    };
+    this.activeJoinProgress = { modal: progressModal, timer, done };
+    progressModal.open();
+
+    sc.enabled = true;
+    sc.topic = invite.topic;
+    sc.chainSaltHex = resolvedSaltHex;
+    sc.chainFingerprint = resolvedFingerprint;
+    if (topicChanged || resolvedSaltHex) {
+      this.sessionChainCredentials = null;
+      sc.savedCredentials = null;
+    }
+    await this.deps.savePluginData();
+
+    progressModal.setStage(`Conectando ao canal "${invite.topic}" na rede IPFS...`);
+    await this.connect(effectivePassword, resolvedFingerprint);
+    this.deps.refreshSettingsTab();
+
+    progressModal.setStage("Solicitando último CID assinado no GossipSub...");
+    await this.syncManager.requestLatestRoot().catch(() => {});
+
+    let elapsed = 0;
+    timer = window.setInterval(() => {
+      elapsed += 5;
+      const stats = this.getNetworkStats();
+      const hasRelay = stats.listenMultiaddrs.some((a) => a.includes("/p2p-circuit"));
+      progressModal.setPeerInfo(
+        `Rede IPFS: ${stats.connectedPeers} peer(s) · Relay: ${hasRelay ? "OK" : "aguardando"} · No canal: ${stats.channelSubscribers}`
+      );
+      if (elapsed >= 60) {
+        progressModal.setStage("Aguardando outros dispositivos ficarem online...");
+        if (timer !== null) {
+          window.clearInterval(timer);
+          timer = null;
+        }
+        return;
+      }
+      void this.syncManager.requestLatestRoot().catch(() => {});
+    }, 5_000);
+    if (this.activeJoinProgress) {
+      this.activeJoinProgress.timer = timer;
+    }
+  }
+
+  clearTimers(): void {
+    if (this.idleSealTimer !== null) {
+      window.clearTimeout(this.idleSealTimer);
+      this.idleSealTimer = null;
+    }
+    this.idleSealPath = null;
+    if (this.autoSyncTimer !== null) {
+      window.clearTimeout(this.autoSyncTimer);
+      this.autoSyncTimer = null;
+    }
+  }
+
+  clearIdleSealIfPath(vaultPath: string): void {
+    if (this.idleSealPath === vaultPath && this.idleSealTimer !== null) {
+      window.clearTimeout(this.idleSealTimer);
+      this.idleSealTimer = null;
+      this.idleSealPath = null;
+    }
+  }
+
+  scheduleIdleSealAndPublish(vaultPath: string, delayMs = 1_500): void {
+    if (this.idleSealTimer !== null) {
+      window.clearTimeout(this.idleSealTimer);
+    }
+    this.idleSealPath = vaultPath;
+    this.idleSealTimer = window.setTimeout(() => {
+      const targetPath = this.idleSealPath;
+      this.idleSealTimer = null;
+      this.idleSealPath = null;
+      if (!targetPath) return;
+      void (async () => {
+        try {
+          await this.deps.controller.closeEditGroup(
+            targetPath,
+            undefined,
+            formatCommitMessage("edit", "group_closed"),
+            this.deps.onBifurcation
+          );
+          await this.deps.controller.waitForIdle();
+          if (this.deps.getSettings().syncChain.enabled && this.syncManager.getStatus() === "connected") {
+            await this.syncManager.syncNow();
+          }
+        } catch {
+          // erro transitório não interrompe edição local
+        }
+      })();
+    }, delayMs);
+  }
+
+  scheduleAutoSyncPublish(delayMs = 600): void {
+    if (!this.deps.getSettings().syncChain.enabled || this.syncManager.getStatus() !== "connected") {
+      return;
+    }
+    if (this.autoSyncTimer !== null) {
+      window.clearTimeout(this.autoSyncTimer);
+    }
+    this.autoSyncTimer = window.setTimeout(() => {
+      this.autoSyncTimer = null;
+      if (this.syncManager.getStatus() !== "connected") return;
+      void (async () => {
+        try {
+          await this.deps.controller.waitForIdle();
+          await this.syncManager.syncNow();
+        } catch {
+          // erro transitório de rede P2P não interrompe edição local
+        }
+      })();
+    }, delayMs);
+  }
+
+  requestFileSyncThrottled(vaultPath: string): void {
+    if (!this.deps.getSettings().syncChain.enabled || this.syncManager.getStatus() !== "connected") {
+      return;
+    }
+    const now = Date.now();
+    const last = this.lastFileRequestAt.get(vaultPath) ?? 0;
+    if (now - last < 2_000) return;
+    this.lastFileRequestAt.set(vaultPath, now);
+    void this.syncManager.requestFileSync(vaultPath).catch(() => {});
+  }
+
+  handleAppResume(): void {
+    if (!this.deps.getSettings().syncChain.enabled || this.syncManager.getStatus() !== "connected") {
+      return;
+    }
+    const now = Date.now();
+    if (now - this.lastAppResumeAt < 5_000) return;
+    this.lastAppResumeAt = now;
+    void this.syncManager.requestRootSync().catch(() => {});
+    const activeFile = this.deps.getActiveMarkdownFile();
+    if (activeFile) {
+      this.requestFileSyncThrottled(activeFile.path);
+    }
+  }
+
+  handleNetworkOnline(): void {
+    if (this.syncManager.getStatus() === "connected") {
+      void this.syncManager.requestRootSync().catch(() => {});
+      void this.syncManager.publishCurrentRoot().catch(() => {});
+    }
+  }
+
+  private async refreshOpenEditors(
+    updatedFiles: Array<{ vaultPath: string; content: string }>
+  ): Promise<void> {
+    if (updatedFiles.length === 0) return;
+    const byPath = new Map(updatedFiles.map((f) => [f.vaultPath, f.content]));
+    for (const leaf of this.deps.app.workspace.getLeavesOfType("markdown")) {
+      if (!(leaf.view instanceof MarkdownView) || !leaf.view.file) continue;
+      const nextContent = byPath.get(leaf.view.file.path);
+      if (nextContent === undefined) continue;
+      const cmView = this.deps.getCmView(leaf.view);
+      if (!cmView) continue;
+      await this.deps.controller.withSuppressed(leaf.view.file.path, () => {
+        replaceEditorContent(cmView, nextContent);
+      });
+    }
+  }
+}

@@ -1,4 +1,11 @@
 import { unzlibSync, zlibSync } from "fflate";
+import {
+  bytesToHex,
+  hexToBytes as decodeHex,
+  toArrayBuffer,
+  UTF8_DECODER,
+  UTF8_ENCODER,
+} from "../core/encoding";
 import { normalizeVaultPath } from "./branch-naming";
 import { joinPosix, type IBinaryStorageAdapter } from "./storage-adapter";
 import type { AuditCommit } from "./types";
@@ -28,9 +35,6 @@ export interface WriteCommitParams {
   tzOffset?: string;
 }
 
-const UTF8_ENCODER = new TextEncoder();
-const UTF8_DECODER = new TextDecoder("utf-8");
-
 function indexOfByte(buf: Uint8Array, byte: number, start = 0): number {
   for (let i = start; i < buf.length; i++) {
     if (buf[i] === byte) return i;
@@ -38,24 +42,8 @@ function indexOfByte(buf: Uint8Array, byte: number, start = 0): number {
   return -1;
 }
 
-export function bytesToHex(bytes: Uint8Array): string {
-  let out = "";
-  for (let i = 0; i < bytes.length; i++) {
-    out += bytes[i].toString(16).padStart(2, "0");
-  }
-  return out;
-}
-
-export function hexToBytes(hex: string): Uint8Array {
-  const clean = hex.trim().toLowerCase();
-  if (!/^[0-9a-f]{40}$/.test(clean)) {
-    throw new Error(`SHA-1 inválido: ${hex}`);
-  }
-  const out = new Uint8Array(20);
-  for (let i = 0; i < 20; i++) {
-    out[i] = Number.parseInt(clean.slice(i * 2, i * 2 + 2), 16);
-  }
-  return out;
+function hexToBytes(hex: string): Uint8Array {
+  return decodeHex(hex, `SHA-1 inválido: ${hex}`);
 }
 
 function compareGitTreeEntries(
@@ -96,8 +84,7 @@ export function encodeGitObject(type: GitObjectType, body: Uint8Array): Uint8Arr
 }
 
 export async function hashGitRawBytes(raw: Uint8Array): Promise<string> {
-  const buffer = raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength) as ArrayBuffer;
-  const digest = await globalThis.crypto.subtle.digest("SHA-1", buffer);
+  const digest = await globalThis.crypto.subtle.digest("SHA-1", toArrayBuffer(raw));
   return bytesToHex(new Uint8Array(digest));
 }
 

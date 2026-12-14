@@ -80,3 +80,23 @@ export function parseCommitMessage(raw: string): ParsedCommitMessage {
     raw,
   };
 }
+
+/** Extrai `{ oldPath, newPath }` de um commit `rename / note_renamed`, ou `null`. */
+export function parseRenameTransition(
+  rawMessage: string
+): { oldPath: string; newPath: string } | null {
+  const parsed = parseCommitMessage(rawMessage);
+  if (
+    parsed.group !== "rename" ||
+    parsed.detail !== "note_renamed" ||
+    !parsed.context ||
+    !parsed.context.includes(" -> ")
+  ) {
+    return null;
+  }
+  const [oldRaw, newRaw] = parsed.context.split(" -> ");
+  const oldPath = oldRaw?.trim() ?? "";
+  const newPath = newRaw?.trim() ?? "";
+  if (!oldPath || !newPath) return null;
+  return { oldPath, newPath };
+}

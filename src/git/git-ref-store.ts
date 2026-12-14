@@ -1,4 +1,5 @@
 import {
+  compareDevicePriority,
   formatBranchName,
   formatEditBranchName,
   isDeviceIpnsSegment,
@@ -102,19 +103,9 @@ export class GitRefStore {
       }
     }
 
-    const rankOf = (ipns: string | null | undefined): number => {
-      if (cleanLocal && ipns === cleanLocal) return 0;
-      if (!ipns) return 1;
-      return 2;
-    };
-
     return all.sort((a, b) => {
-      const ra = rankOf(a.deviceIpns);
-      const rb = rankOf(b.deviceIpns);
-      if (ra !== rb) return ra - rb;
-      if ((a.deviceIpns ?? "") !== (b.deviceIpns ?? "")) {
-        return (a.deviceIpns ?? "").localeCompare(b.deviceIpns ?? "");
-      }
+      const cmp = compareDevicePriority(a.deviceIpns, b.deviceIpns, cleanLocal);
+      if (cmp !== 0) return cmp;
       return a.sequence - b.sequence;
     });
   }
