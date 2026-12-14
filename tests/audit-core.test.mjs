@@ -1641,6 +1641,21 @@ describe("v0.0.3 Hybrid PQC (Ed25519 + ML-DSA-65), <IPNS>/... namespace, IBlockT
     const filesAfterSub = await engineB.collectActiveVaultFiles(ipnsB);
     assert.equal(filesAfterSub.some((f) => f.vaultPath === "NotaAutoReannounce.md"), true);
 
+    // Convergência bidirecional: Celular cria nota offline -> PC publica -> Celular mescla e re-publica -> PC recebe nota e lista Celular
+    await engineB.commitFile("NotaDoCelular.md", "criada no celular", "init: NotaDoCelular.md\n\nnote_created");
+    await engineA.commitFile("NotaTriggerPC.md", "gatilho pc", "init: NotaTriggerPC.md\n\nnote_created");
+    await managerA.syncNow();
+    for (let i = 0; i < 60; i++) {
+      const filesA = await engineA.collectActiveVaultFiles(ipnsA);
+      if (filesA.some((f) => f.vaultPath === "NotaDoCelular.md") && managerA.getPeers().some((p) => p.deviceName === "Celular")) {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    const filesOnA = await engineA.collectActiveVaultFiles(ipnsA);
+    assert.equal(filesOnA.some((f) => f.vaultPath === "NotaDoCelular.md" && f.content === "criada no celular"), true);
+    assert.equal(managerA.getPeers().some((p) => p.deviceName === "Celular"), true);
+
     await managerA.disconnect();
     await managerB.disconnect();
     await engineA.dispose();

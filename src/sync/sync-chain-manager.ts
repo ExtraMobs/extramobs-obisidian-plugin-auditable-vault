@@ -6,7 +6,11 @@ import {
 } from "../crypto/chain-auth";
 import type { DiskGitEngine } from "../git/disk-git-engine";
 import type { ImportCarResult } from "../ipld/ipld-repo-bridge";
-import { verifyRepoRootBytes, type RepoRootPeer } from "../ipld/repo-root";
+import {
+  repoRootRefsToShaMap,
+  verifyRepoRootBytes,
+  type RepoRootPeer,
+} from "../ipld/repo-root";
 import type {
   ISyncTransport,
   SerializedHybridSignature,
@@ -423,6 +427,24 @@ export class SyncChainManager {
     };
 
     await this.events.onSyncApplied?.(event);
+
+    // Convergência bidirecional sem ping-pong:
+    // Se o RepoRoot remoto ainda não conhecia este dispositivo ou alguma ref local nossa,
+    // re-publicamos o RepoRoot mesclado de volta para que o outro aparelho também receba nossas notas e nome.
+    if (this.config && this.transport.getStatus() === "connected") {
+      const remoteHasUs = (verification.root.peers ?? []).some(
+        (p) => p.ipnsKey === this.config!.deviceIpns
+      );
+      const remoteRefs = repoRootRefsToShaMap(verification.root);
+      const localRefs = await bridge.listHeadRefs();
+      const hasLocalDiff =
+        !remoteHasUs ||
+        Object.keys(localRefs).some((refName) => remoteRefs[refName] !== localRefs[refName]);
+      if (hasLocalDiff) {
+        void this.publishCurrentRoot().catch(() => {});
+      }
+    }
+
     return event;
   }
 

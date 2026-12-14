@@ -129,6 +129,10 @@ export class IpldRepoBridge {
     return readCurrentRootCid(this.storage);
   }
 
+  async listHeadRefs(): Promise<Record<string, string>> {
+    return this.refs.listAllHeadRefs();
+  }
+
   async syncRoot(): Promise<CID> {
     const [head, allRefs] = await Promise.all([
       this.refs.readHeadTarget(),

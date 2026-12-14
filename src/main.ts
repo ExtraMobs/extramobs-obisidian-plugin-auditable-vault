@@ -123,13 +123,17 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
         const mat = await this.materializer.materializeActiveFiles(
           this.settings.syncChain.deviceIpns
         );
-        const conflictHint =
-          mat.conflicts.length > 0
-            ? ` (${mat.conflicts.length} conflito(s) no histórico Ctrl+Shift+H)`
-            : "";
-        new Notice(
-          `Sincronização (${evt.deviceName}): ${mat.createdCount} criada(s), ${mat.updatedCount} atualizada(s)${conflictHint}.`
-        );
+        const hasVaultChanges =
+          mat.createdCount > 0 || mat.updatedCount > 0 || mat.conflicts.length > 0;
+        if (hasVaultChanges) {
+          const conflictHint =
+            mat.conflicts.length > 0
+              ? ` (${mat.conflicts.length} conflito(s) no histórico Ctrl+Shift+H)`
+              : "";
+          new Notice(
+            `Sincronização (${evt.deviceName}): ${mat.createdCount} criada(s), ${mat.updatedCount} atualizada(s)${conflictHint}.`
+          );
+        }
         if (this.activeJoinProgress) {
           this.activeJoinProgress.done();
         }

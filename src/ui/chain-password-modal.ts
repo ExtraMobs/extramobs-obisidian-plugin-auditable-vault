@@ -341,6 +341,8 @@ export class ChainJoinProgressModal extends Modal {
   private stageEl: HTMLElement | null = null;
   private peerEl: HTMLElement | null = null;
   private isOpen = false;
+  private finishedNormally = false;
+  private notifiedBackground = false;
   private stageText = "Validando convite e preparando nó P2P...";
   private peerText = "Aguardando descoberta de dispositivos na rede IPFS...";
 
@@ -353,6 +355,8 @@ export class ChainJoinProgressModal extends Modal {
 
   onOpen(): void {
     this.isOpen = true;
+    this.finishedNormally = false;
+    this.notifiedBackground = false;
     const { contentEl } = this;
     contentEl.empty();
 
@@ -374,7 +378,6 @@ export class ChainJoinProgressModal extends Modal {
     new Setting(contentEl).addButton((btn) =>
       btn.setButtonText("Continuar em segundo plano").onClick(() => {
         this.close();
-        this.onContinueInBackground?.();
       })
     );
   }
@@ -394,6 +397,7 @@ export class ChainJoinProgressModal extends Modal {
   }
 
   finish(): void {
+    this.finishedNormally = true;
     if (this.isOpen) {
       this.close();
     }
@@ -404,6 +408,10 @@ export class ChainJoinProgressModal extends Modal {
     this.stageEl = null;
     this.peerEl = null;
     this.contentEl.empty();
+    if (!this.finishedNormally && !this.notifiedBackground) {
+      this.notifiedBackground = true;
+      this.onContinueInBackground?.();
+    }
   }
 }
 

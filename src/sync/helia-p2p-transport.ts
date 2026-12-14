@@ -18,6 +18,7 @@ import { createIPNSRecord, marshalIPNSRecord, unmarshalIPNSRecord } from "ipns";
 import { CID } from "multiformats/cid";
 import * as rawCodec from "multiformats/codecs/raw";
 import { sha256 } from "multiformats/hashes/sha2";
+import { decodeCarV1, encodeCarV1 } from "../ipld/car-codec";
 import { DAG_CBOR_CODEC, extractGitObjectLinks, GIT_RAW_CODEC } from "../ipld/git-cid";
 import type { GitIpldBlockstore } from "../ipld/git-ipld-blockstore";
 import type {
@@ -40,6 +41,31 @@ const PRESENCE_PUBLISH_THROTTLE_MS = 10_000;
 const IPNS_RECORD_LIFETIME_MS = 6 * 60 * 60 * 1000;
 const DELEGATED_ROUTING_URL = "https://delegated-ipfs.dev";
 const BLOCK_PROTOCOL = "/extramobs/block/1.0.0";
+const CAR_PROTOCOL = "/extramobs/car/1.0.0";
+
+type RawLibp2pStream = {
+  [Symbol.asyncIterator]: () => AsyncIterator<Uint8Array | { subarray: () => Uint8Array }>;
+  send: (data: Uint8Array) => boolean;
+  close: () => Promise<void>;
+};
+
+async function readStreamBytes(stream: RawLibp2pStream, maxBytes?: number): Promise<Uint8Array> {
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for await (const chunk of stream) {
+    const part = chunk instanceof Uint8Array ? chunk : chunk.subarray();
+    chunks.push(part);
+    total += part.byteLength;
+    if (maxBytes && total >= maxBytes) break;
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    out.set(c, offset);
+    offset += c.byteLength;
+  }
+  return out;
+}
 
 function topicChannel(topic: string, chainFingerprint?: string): string {
   const clean = topic.trim();
@@ -492,26 +518,9 @@ export class HeliaP2pTransport implements ISyncTransport {
       await heliaNode.libp2p.handle(
         BLOCK_PROTOCOL,
         async (stream) => {
-          const s = stream as unknown as {
-            [Symbol.asyncIterator]: () => AsyncIterator<Uint8Array | { subarray: () => Uint8Array }>;
-            send: (data: Uint8Array) => boolean;
-            close: () => Promise<void>;
-          };
+          const s = stream as unknown as RawLibp2pStream;
           try {
-            const reqChunks: Uint8Array[] = [];
-            let reqTotal = 0;
-            for await (const chunk of s) {
-              const part = chunk instanceof Uint8Array ? chunk : chunk.subarray();
-              reqChunks.push(part);
-              reqTotal += part.byteLength;
-              if (reqTotal > 512) break;
-            }
-            const reqBytes = new Uint8Array(reqTotal);
-            let off = 0;
-            for (const c of reqChunks) {
-              reqBytes.set(c, off);
-              off += c.byteLength;
-            }
+            const reqBytes = await readStreamBytes(s, 512);
             const cidStr = UTF8_DECODER.decode(reqBytes).trim();
             const parsedCid = CID.parse(cidStr);
             if (await this.blockstore.has(parsedCid)) {
@@ -523,6 +532,50 @@ export class HeliaP2pTransport implements ISyncTransport {
             } else {
               s.send(new Uint8Array([0]));
             }
+          } catch {
+            try {
+              s.send(new Uint8Array([0]));
+            } catch {
+              // ignore stream send error
+            }
+          } finally {
+            await s.close().catch(() => {});
+          }
+        },
+        { runOnLimitedConnection: true }
+      );
+
+      await heliaNode.libp2p.handle(
+        CAR_PROTOCOL,
+        async (stream) => {
+          const s = stream as unknown as RawLibp2pStream;
+          try {
+            const reqBytes = await readStreamBytes(s, 256 * 1024);
+            const parsed = JSON.parse(UTF8_DECODER.decode(reqBytes)) as {
+              rootCid?: string;
+              knownCids?: string[];
+            };
+            if (typeof parsed.rootCid !== "string") {
+              s.send(new Uint8Array([0]));
+              return;
+            }
+            const rootCid = CID.parse(parsed.rootCid.trim());
+            if (!(await this.blockstore.has(rootCid))) {
+              s.send(new Uint8Array([0]));
+              return;
+            }
+            const stopAt = Array.isArray(parsed.knownCids)
+              ? new Set(parsed.knownCids.filter((x): x is string => typeof x === "string"))
+              : undefined;
+            const blocks: Array<{ cid: CID; bytes: Uint8Array }> = [];
+            for await (const blk of this.blockstore.walkDag(rootCid, stopAt)) {
+              blocks.push(blk);
+            }
+            const carBytes = encodeCarV1([rootCid], blocks);
+            const resp = new Uint8Array(1 + carBytes.byteLength);
+            resp[0] = 1;
+            resp.set(carBytes, 1);
+            s.send(resp);
           } catch {
             try {
               s.send(new Uint8Array([0]));
@@ -612,6 +665,7 @@ export class HeliaP2pTransport implements ISyncTransport {
           node.libp2p.removeEventListener("self:peer:update", this.selfUpdateHandler);
         }
         await node.libp2p.unhandle(BLOCK_PROTOCOL).catch(() => {});
+        await node.libp2p.unhandle(CAR_PROTOCOL).catch(() => {});
         await node.stop();
       } catch {
         // ignore stop cleanup error
@@ -681,9 +735,8 @@ export class HeliaP2pTransport implements ISyncTransport {
     }
   }
 
-  private async fetchBlockDirect(cid: CID): Promise<Uint8Array | null> {
-    if (!this.helia) return null;
-
+  private getDirectPeerCandidates(): string[] {
+    if (!this.helia) return [];
     const candidates = new Set<string>(this.discoveredPeers.keys());
     const pubsub = (this.helia.libp2p.services as Record<string, unknown>).pubsub as
       | { getSubscribers?: (topic: string) => Array<{ toString: () => string }> }
@@ -693,52 +746,76 @@ export class HeliaP2pTransport implements ISyncTransport {
         candidates.add(sub.toString());
       }
     }
-
     const ownId = this.getPeerId();
-    for (const peerIdStr of candidates) {
-      if (!peerIdStr || peerIdStr === ownId) continue;
-      try {
-        const targetPeer = peerIdFromString(peerIdStr);
-        const existingConns = this.helia.libp2p.getConnections(targetPeer as never);
-        const stream = (
-          existingConns.length > 0
-            ? await existingConns[0].newStream(BLOCK_PROTOCOL, {
-                runOnLimitedConnection: true,
-                signal: AbortSignal.timeout(8_000),
-              } as never)
-            : await this.helia.libp2p.dialProtocol(targetPeer as never, BLOCK_PROTOCOL, {
-                runOnLimitedConnection: true,
-                signal: AbortSignal.timeout(8_000),
-              } as never)
-        ) as unknown as {
-          [Symbol.asyncIterator]: () => AsyncIterator<Uint8Array | { subarray: () => Uint8Array }>;
-          send: (data: Uint8Array) => boolean;
-          close: () => Promise<void>;
-        };
+    return Array.from(candidates).filter((id) => Boolean(id) && id !== ownId);
+  }
 
+  private async openPeerProtocolStream(
+    peerIdStr: string,
+    protocol: string,
+    timeoutMs: number
+  ): Promise<RawLibp2pStream> {
+    const targetPeer = peerIdFromString(peerIdStr);
+    const existingConns = this.helia!.libp2p.getConnections(targetPeer as never);
+    const stream =
+      existingConns.length > 0
+        ? await existingConns[0].newStream(protocol, {
+            runOnLimitedConnection: true,
+            signal: AbortSignal.timeout(timeoutMs),
+          } as never)
+        : await this.helia!.libp2p.dialProtocol(targetPeer as never, protocol, {
+            runOnLimitedConnection: true,
+            signal: AbortSignal.timeout(timeoutMs),
+          } as never);
+    return stream as unknown as RawLibp2pStream;
+  }
+
+  private async fetchBlockDirect(cid: CID): Promise<Uint8Array | null> {
+    if (!this.helia) return null;
+    for (const peerIdStr of this.getDirectPeerCandidates()) {
+      try {
+        const stream = await this.openPeerProtocolStream(peerIdStr, BLOCK_PROTOCOL, 8_000);
         stream.send(UTF8_ENCODER.encode(cid.toString()));
         await stream.close();
-
-        const chunks: Uint8Array[] = [];
-        let total = 0;
-        for await (const chunk of stream) {
-          const part = chunk instanceof Uint8Array ? chunk : chunk.subarray();
-          chunks.push(part);
-          total += part.byteLength;
-        }
-        if (total < 1) continue;
-        const full = new Uint8Array(total);
-        let offset = 0;
-        for (const c of chunks) {
-          full.set(c, offset);
-          offset += c.byteLength;
-        }
-        if (full[0] !== 1) continue;
+        const full = await readStreamBytes(stream);
+        if (full.byteLength < 1 || full[0] !== 1) continue;
         const blockBytes = full.slice(1);
         await this.blockstore.put(cid, blockBytes);
         return blockBytes;
       } catch {
         // tenta próximo peer ou fallback Bitswap
+      }
+    }
+    return null;
+  }
+
+  private async fetchDagViaCar(rootCid: CID, stopAtCids?: Set<string>): Promise<number | null> {
+    if (!this.helia) return null;
+    const reqPayload = UTF8_ENCODER.encode(
+      JSON.stringify({
+        rootCid: rootCid.toString(),
+        knownCids: stopAtCids ? Array.from(stopAtCids).slice(0, 2000) : [],
+      })
+    );
+
+    for (const peerIdStr of this.getDirectPeerCandidates()) {
+      try {
+        const stream = await this.openPeerProtocolStream(peerIdStr, CAR_PROTOCOL, 30_000);
+        stream.send(reqPayload);
+        await stream.close();
+        const full = await readStreamBytes(stream);
+        if (full.byteLength < 2 || full[0] !== 1) continue;
+        const { blocks } = decodeCarV1(full.slice(1));
+        let fetchedCount = 0;
+        for (const blk of blocks) {
+          if (!(await this.blockstore.has(blk.cid))) {
+            await this.blockstore.put(blk.cid, blk.bytes);
+            fetchedCount++;
+          }
+        }
+        return fetchedCount;
+      } catch {
+        // tenta próximo peer ou fallback bloco-a-bloco
       }
     }
     return null;
@@ -786,6 +863,11 @@ export class HeliaP2pTransport implements ISyncTransport {
   }
 
   async fetchDag(rootCid: CID, stopAtCids?: Set<string>): Promise<number> {
+    const viaCar = await this.fetchDagViaCar(rootCid, stopAtCids);
+    if (viaCar !== null) {
+      return viaCar;
+    }
+
     const queue: CID[] = [rootCid];
     const visited = new Set<string>();
     let fetchedCount = 0;
