@@ -198,6 +198,25 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
     await this.sync?.removePeer(ipnsKey);
   }
 
+  async resetAuditRepository(clearVault: boolean): Promise<void> {
+    if (this.sync) {
+      await this.sync.resetRepository(clearVault);
+      return;
+    }
+    await this.controller?.clearAllState();
+    await this.diskEngine?.resetRepository();
+    let deletedNotes = 0;
+    if (clearVault && this.materializer) {
+      deletedNotes = await this.materializer.clearAllMarkdownFiles();
+    }
+    new Notice(
+      clearVault
+        ? `Repositório e vault resetados (${deletedNotes} nota(s) apagada(s)).`
+        : "Repositório de auditoria resetado."
+    );
+    this.settingTab?.display();
+  }
+
   hasActiveSyncCredentials(): boolean {
     return this.sync?.hasActiveCredentials() ?? false;
   }
@@ -272,6 +291,7 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
           this.sync?.scheduleIdleSealAndPublish(vaultPath, 1_500);
         },
         onGroupBoundary: (vaultPath, closedContent, nextContent) => {
+          this.sync?.noteLocalActivity(vaultPath);
           void this.handleGroupBoundary(vaultPath, closedContent, nextContent);
         },
         onNativeUndo: (vaultPath, beforeContent, afterContent) => {
@@ -283,6 +303,9 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
           void this.controller
             ?.syncAfterNativeRedo(vaultPath, afterContent)
             .then(() => this.sync?.scheduleAutoSyncPublish(400));
+        },
+        onCursorActivity: (vaultPath) => {
+          this.sync?.noteLocalActivity(vaultPath);
         },
       })
     );

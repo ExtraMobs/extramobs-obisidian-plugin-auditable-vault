@@ -1,4 +1,5 @@
 import { App, Notice, Plugin, PluginSettingTab, Setting } from "obsidian";
+import { promptResetRepository } from "../ui/reset-repo-modal";
 import type { PersistedAuditState } from "../audit/audit-controller";
 import type {
   SerializedChainCredentials,
@@ -186,6 +187,7 @@ export interface AuditSettingsHost {
   clearSavedSyncCredentials?(): Promise<void>;
   removeSyncChainPeer?(ipnsKey: string): Promise<void>;
   openRecentLogsModal?(): void;
+  resetAuditRepository?(clearVault: boolean): Promise<void>;
 }
 
 function formatLastActive(ts: number, isCurrent: boolean, isConnected: boolean): string {
@@ -229,9 +231,7 @@ export class AuditSettingTab extends PluginSettingTab {
 
     this.renderGeneralSection(containerEl);
     this.renderSyncSection(containerEl);
-    if (this.host.settings.syncChain.enabled) {
-      this.renderAdvancedSection(containerEl);
-    }
+    this.renderAdvancedSection(containerEl);
   }
 
   private renderGeneralSection(containerEl: HTMLElement): void {
@@ -506,42 +506,64 @@ export class AuditSettingTab extends PluginSettingTab {
 
     const sync = this.host.settings.syncChain;
 
-    new Setting(section)
-      .setName("Nome do canal")
-      .setDesc(
-        "Canal vinculado à chave desta cadeia. Para usar outro canal, saia da cadeia e entre ou crie novamente."
-      )
-      .addText((text) => {
-        text.setValue(sync.topic);
-        text.inputEl.readOnly = true;
-        text.inputEl.addClass("audit-ipns-readonly");
-      });
+    if (sync.enabled) {
+      new Setting(section)
+        .setName("Nome do canal")
+        .setDesc(
+          "Canal vinculado à chave desta cadeia. Para usar outro canal, saia da cadeia e entre ou crie novamente."
+        )
+        .addText((text) => {
+          text.setValue(sync.topic);
+          text.inputEl.readOnly = true;
+          text.inputEl.addClass("audit-ipns-readonly");
+        });
 
-    new Setting(section)
-      .setName("Servidores de apoio (relays opcionais)")
-      .setDesc("Um endereço por linha. A conexão direta entre aparelhos é sempre tentada primeiro.")
-      .addTextArea((area) =>
-        area
-          .setPlaceholder("/dns4/relay.exemplo/tcp/443/wss/p2p/...")
-          .setValue(sync.relayMultiaddrs.join("\n"))
-          .onChange(async (value) => {
-            sync.relayMultiaddrs = value
-              .split(/\r?\n/)
-              .map((s) => s.trim())
-              .filter(Boolean);
-            await this.host.saveSettings();
+      new Setting(section)
+        .setName("Servidores de apoio (relays opcionais)")
+        .setDesc("Um endereço por linha. A conexão direta entre aparelhos é sempre tentada primeiro.")
+        .addTextArea((area) =>
+          area
+            .setPlaceholder("/dns4/relay.exemplo/tcp/443/wss/p2p/...")
+            .setValue(sync.relayMultiaddrs.join("\n"))
+            .onChange(async (value) => {
+              sync.relayMultiaddrs = value
+                .split(/\r?\n/)
+                .map((s) => s.trim())
+                .filter(Boolean);
+              await this.host.saveSettings();
+            })
+        );
+
+      new Setting(section)
+        .setName("Logs da cadeia de sincronização (última semana)")
+        .setDesc(
+          "Logs locais de todas as operações de sincronização nos últimos 7 dias, separados em páginas."
+        )
+        .addButton((btn) =>
+          btn.setButtonText("Ver logs").onClick(() => {
+            this.host.openRecentLogsModal?.();
           })
-      );
+        );
+    }
 
     new Setting(section)
-      .setName("Logs da cadeia de sincronização (última semana)")
+      .setName("Resetar repositório")
       .setDesc(
-        "Logs locais de todas as operações de sincronização nos últimos 7 dias, separados em páginas."
+        sync.enabled
+          ? "Apaga todo o histórico de auditoria (commits e branches) para recomeçar do zero. Este reset será replicado para a cadeia de dispositivos."
+          : "Apaga todo o histórico de auditoria (commits e branches) para recomeçar do zero."
       )
       .addButton((btn) =>
-        btn.setButtonText("Ver logs").onClick(() => {
-          this.host.openRecentLogsModal?.();
-        })
+        btn
+          .setButtonText("Resetar repositório")
+          .setWarning()
+          .onClick(async () => {
+            const choice = await promptResetRepository(this.app, {
+              inSyncChain: sync.enabled,
+            });
+            if (!choice.confirmed) return;
+            await this.host.resetAuditRepository?.(choice.clearVault);
+          })
       );
   }
 }

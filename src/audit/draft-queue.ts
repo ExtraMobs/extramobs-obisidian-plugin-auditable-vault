@@ -21,6 +21,14 @@ export class DraftQueue {
     return ++this.seqCounter;
   }
 
+  hasPending(key: string): boolean {
+    return this.pending.has(key) || this.draining.has(key);
+  }
+
+  clearAll(): void {
+    this.pending.clear();
+  }
+
   enqueueDraft(
     vaultPath: string,
     draft: Omit<PendingDraft, "seq">,

@@ -79,6 +79,23 @@ export interface PeerRemovedAckEvent {
   alreadyApplied: boolean;
 }
 
+export interface RepoResetEvent {
+  resetId: string;
+  resetAt: number;
+  clearVault: boolean;
+  senderIpns: string;
+  deviceName: string;
+}
+
+export interface RepoResetAckEvent {
+  resetId: string;
+  resetAt: number;
+  clearVault: boolean;
+  senderIpns: string;
+  deviceName: string;
+  alreadyApplied: boolean;
+}
+
 export interface SyncChainEvents<TApplyResult = unknown> {
   onStatusChange?: (status: SyncTransportStatus) => void;
   onSyncApplied?: (event: SyncAppliedEvent<TApplyResult>) => Promise<void> | void;
@@ -87,6 +104,8 @@ export interface SyncChainEvents<TApplyResult = unknown> {
   onPeersChanged?: () => void;
   onSelfRemoved?: (event: SelfRemovedEvent) => Promise<void> | void;
   onPeerRemovedAck?: (event: PeerRemovedAckEvent) => void;
+  onRepoReset?: (event: RepoResetEvent) => Promise<void> | void;
+  onRepoResetAck?: (event: RepoResetAckEvent) => void;
   onSecurityRejection?: (reason: string, rootCid: string) => void;
 }
 
@@ -134,6 +153,7 @@ export class SyncChainManager<TApplyResult = unknown> {
   private connectedAt = 0;
   private readonly announcedForRemote = new Map<string, string>();
   private readonly ackedRemovals = new Set<string>();
+  private readonly appliedResets = new Set<string>();
   private readonly retryTimers = new Set<number>();
   private readonly inFlightRootCids = new Set<string>();
   private readonly failedDiscoveredCids = new Map<string, number>();
@@ -200,6 +220,18 @@ export class SyncChainManager<TApplyResult = unknown> {
         return {
           summary: `Confirmação de remoção (${body.deviceName || body.senderIpns.slice(0, 12)})`,
           details: `Alvo: ${body.targetIpns.slice(0, 16)}... · já aplicado: ${body.alreadyApplied ? "sim" : "não"}`,
+        };
+      case "repo_reset":
+        return {
+          summary: `Reset de repositório (${body.deviceName || body.senderIpns.slice(0, 12)})`,
+          details: body.clearVault
+            ? `Limpar auditoria e notas do vault · id: ${body.resetId}`
+            : `Limpar apenas auditoria · id: ${body.resetId}`,
+        };
+      case "repo_reset_ack":
+        return {
+          summary: `Confirmação de reset (${body.deviceName || body.senderIpns.slice(0, 12)})`,
+          details: `id: ${body.resetId} · vault: ${body.clearVault ? "sim" : "não"} · já aplicado: ${body.alreadyApplied ? "sim" : "não"}`,
         };
     }
   }
@@ -342,6 +374,13 @@ export class SyncChainManager<TApplyResult = unknown> {
     }
   }
 
+  private clearRetryTimers(): void {
+    for (const timer of this.retryTimers) {
+      globalThis.clearTimeout(timer);
+    }
+    this.retryTimers.clear();
+  }
+
   async disconnect(): Promise<void> {
     this.unsubscribeEnvelope?.();
     this.unsubscribeEnvelope = null;
@@ -349,15 +388,13 @@ export class SyncChainManager<TApplyResult = unknown> {
     this.unsubscribePeerSub = null;
     this.unsubscribeRootDiscovered?.();
     this.unsubscribeRootDiscovered = null;
-    for (const timer of this.retryTimers) {
-      globalThis.clearTimeout(timer);
-    }
-    this.retryTimers.clear();
+    this.clearRetryTimers();
     this.envelopeCodec?.reset();
     this.envelopeCodec = null;
     this.connectedAt = 0;
     this.announcedForRemote.clear();
     this.ackedRemovals.clear();
+    this.appliedResets.clear();
     this.inFlightRootCids.clear();
     this.failedDiscoveredCids.clear();
     await this.transport.stop();
@@ -460,6 +497,33 @@ export class SyncChainManager<TApplyResult = unknown> {
       await this.publishCurrentRoot();
     }
     this.events.onPeersChanged?.();
+  }
+
+  async broadcastRepoReset(clearVault: boolean): Promise<string> {
+    if (!this.config || !this.envelopeCodec) {
+      throw new Error("Sincronização não conectada.");
+    }
+    const resetId = randomHex(12);
+    const resetAt = Date.now();
+    addBoundedSetEntry(this.appliedResets, resetId);
+    this.clearRetryTimers();
+    this.announcedForRemote.clear();
+    this.inFlightRootCids.clear();
+    this.failedDiscoveredCids.clear();
+
+    await this.publishSecureMessage({
+      type: "repo_reset",
+      resetId,
+      resetAt,
+      clearVault,
+      senderIpns: this.config.deviceIpns,
+      deviceName: this.config.deviceName || "Obsidian",
+    });
+    const newRootCid = await this.state.getRootCidString();
+    if (newRootCid) {
+      void this.transport.publishChainRootPointer?.(newRootCid).catch(() => {});
+    }
+    return resetId;
   }
 
   async getInviteCode(): Promise<string> {
@@ -605,6 +669,61 @@ export class SyncChainManager<TApplyResult = unknown> {
             this.events.onPeersChanged?.();
           }
         }
+        break;
+      }
+      case "repo_reset": {
+        if (body.senderIpns === this.config.deviceIpns) return;
+        if (!body.resetId || body.resetAt < this.connectedAt - 60_000) return;
+        const alreadyApplied = this.appliedResets.has(body.resetId);
+        if (!alreadyApplied) {
+          addBoundedSetEntry(this.appliedResets, body.resetId);
+          this.clearRetryTimers();
+          this.announcedForRemote.clear();
+          this.inFlightRootCids.clear();
+          this.failedDiscoveredCids.clear();
+          const deviceName = body.deviceName || body.senderIpns.slice(0, 12);
+          const clearVault = Boolean(body.clearVault);
+          this.processingQueue = this.processingQueue
+            .then(async () => {
+              await this.events.onRepoReset?.({
+                resetId: body.resetId,
+                resetAt: body.resetAt,
+                clearVault,
+                senderIpns: body.senderIpns,
+                deviceName,
+              });
+            })
+            .catch((err) => {
+              this.logOp(
+                "error",
+                "in",
+                "repo_reset_error",
+                "Falha ao aplicar reset remoto do repositório",
+                err instanceof Error ? err.message : String(err)
+              );
+            });
+        }
+        void this.publishSecureMessage({
+          type: "repo_reset_ack",
+          resetId: body.resetId,
+          resetAt: body.resetAt,
+          clearVault: Boolean(body.clearVault),
+          senderIpns: this.config.deviceIpns,
+          deviceName: this.config.deviceName || "Obsidian",
+          alreadyApplied,
+        }).catch(() => {});
+        break;
+      }
+      case "repo_reset_ack": {
+        if (body.senderIpns === this.config.deviceIpns) return;
+        this.events.onRepoResetAck?.({
+          resetId: body.resetId,
+          resetAt: body.resetAt,
+          clearVault: Boolean(body.clearVault),
+          senderIpns: body.senderIpns,
+          deviceName: body.deviceName,
+          alreadyApplied: body.alreadyApplied,
+        });
         break;
       }
     }

@@ -53,6 +53,7 @@ export class SyncOrchestrator {
   private idleSealTimer: number | null = null;
   private idleSealPath: string | null = null;
   private readonly lastFileRequestAt = new Map<string, number>();
+  private readonly lastLocalActivityAt = new Map<string, number>();
   private lastAppResumeAt = 0;
   private activeJoinProgress: {
     modal: ChainJoinProgressModal;
@@ -150,6 +151,24 @@ export class SyncOrchestrator {
           );
           await this.leaveChain(
             `Este dispositivo foi removido da cadeia por ${evt.removedByDeviceName}. O repositório local foi mantido.`
+          );
+          deps.refreshSettingsTab();
+        },
+        onRepoReset: async (evt) => {
+          const deletedNotes = await this.executeLocalReset(evt.clearVault);
+          this.logOp(
+            "warn",
+            "in",
+            "repo_reset",
+            `Repositório resetado remotamente por ${evt.deviceName}`,
+            evt.clearVault
+              ? `Auditoria e vault limpos (${deletedNotes} nota(s) apagada(s))`
+              : "Apenas auditoria limpa (notas preservadas)"
+          );
+          new Notice(
+            evt.clearVault
+              ? `Repositório e vault resetados por ${evt.deviceName} (${deletedNotes} nota(s) apagada(s)).`
+              : `Repositório de auditoria resetado por ${evt.deviceName}.`
           );
           deps.refreshSettingsTab();
         },
@@ -489,7 +508,15 @@ export class SyncOrchestrator {
     }
   }
 
+  noteLocalActivity(vaultPath: string, idleDelayMs = 1_500): void {
+    this.lastLocalActivityAt.set(vaultPath, Date.now());
+    if (this.idleSealTimer !== null && this.idleSealPath === vaultPath) {
+      this.scheduleIdleSealAndPublish(vaultPath, idleDelayMs);
+    }
+  }
+
   scheduleIdleSealAndPublish(vaultPath: string, delayMs = 1_500): void {
+    this.lastLocalActivityAt.set(vaultPath, Date.now());
     if (this.idleSealTimer !== null) {
       window.clearTimeout(this.idleSealTimer);
     }
@@ -577,6 +604,51 @@ export class SyncOrchestrator {
     }
   }
 
+  async resetRepository(clearVault: boolean): Promise<void> {
+    const deletedNotes = await this.executeLocalReset(clearVault);
+    const connected = this.syncManager.getStatus() === "connected";
+
+    this.logOp(
+      "warn",
+      "local",
+      "repo_reset",
+      clearVault ? "Repositório e vault resetados localmente" : "Repositório resetado localmente",
+      `${clearVault ? `notas apagadas=${deletedNotes}` : "notas preservadas"} · cadeia=${connected ? "replicado" : "offline"}`
+    );
+
+    if (connected) {
+      await this.syncManager.broadcastRepoReset(clearVault);
+    }
+
+    new Notice(
+      clearVault
+        ? `Repositório e vault resetados (${deletedNotes} nota(s) apagada(s))${connected ? " e replicado para a cadeia" : ""}.`
+        : `Repositório de auditoria resetado${connected ? " e replicado para a cadeia" : ""}.`
+    );
+    this.deps.refreshSettingsTab();
+  }
+
+  private async executeLocalReset(clearVault: boolean): Promise<number> {
+    if (this.autoSyncTimer !== null) {
+      window.clearTimeout(this.autoSyncTimer);
+      this.autoSyncTimer = null;
+    }
+    if (this.idleSealTimer !== null) {
+      window.clearTimeout(this.idleSealTimer);
+      this.idleSealTimer = null;
+    }
+    this.idleSealPath = null;
+    this.lastFileRequestAt.clear();
+    this.lastLocalActivityAt.clear();
+
+    await this.deps.controller.clearAllState();
+    await this.deps.engine.resetRepository();
+    if (clearVault) {
+      return await this.deps.materializer.clearAllMarkdownFiles();
+    }
+    return 0;
+  }
+
   private async refreshOpenEditors(
     updatedFiles: Array<{ vaultPath: string; content: string }>
   ): Promise<void> {
@@ -584,11 +656,19 @@ export class SyncOrchestrator {
     const byPath = new Map(updatedFiles.map((f) => [f.vaultPath, f.content]));
     for (const leaf of this.deps.app.workspace.getLeavesOfType("markdown")) {
       if (!(leaf.view instanceof MarkdownView) || !leaf.view.file) continue;
-      const nextContent = byPath.get(leaf.view.file.path);
+      const filePath = leaf.view.file.path;
+      const nextContent = byPath.get(filePath);
       if (nextContent === undefined) continue;
+      if (
+        this.deps.controller.isEditingActive(filePath) ||
+        Date.now() - (this.lastLocalActivityAt.get(filePath) ?? 0) < 2_500
+      ) {
+        continue;
+      }
       const cmView = this.deps.getCmView(leaf.view);
       if (!cmView) continue;
-      await this.deps.controller.withSuppressed(leaf.view.file.path, () => {
+      if (cmView.state.doc.toString() === nextContent) continue;
+      await this.deps.controller.withSuppressed(filePath, () => {
         replaceEditorContent(cmView, nextContent);
       });
     }

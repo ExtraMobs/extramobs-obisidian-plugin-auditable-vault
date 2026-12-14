@@ -105,6 +105,10 @@ export class GitIpldBlockstore implements IpldBlockstore, IDagBlockstore {
     return joinPosix(IPLD_BLOCKS_DIR, `${cid.toString()}.cbor`);
   }
 
+  clearRecentCborCache(): void {
+    this.recentCborCache.clear();
+  }
+
   async has(cid: CID): Promise<boolean> {
     if (cid.code === GIT_RAW_CODEC) {
       const sha = cidToGitSha(cid);

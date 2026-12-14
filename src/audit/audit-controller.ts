@@ -58,6 +58,26 @@ export class AuditController {
     return this.cursors.has(vaultPath);
   }
 
+  getCursorCommitSha(vaultPath: string): string | null {
+    return this.cursors.get(vaultPath)?.activeCommitSha ?? null;
+  }
+
+  isEditingActive(vaultPath: string): boolean {
+    return this.openGroups.has(vaultPath) || this.drafts.hasPending(vaultPath);
+  }
+
+  async clearAllState(): Promise<void> {
+    this.drafts.clearAll();
+    return this.queue.enqueue(async () => {
+      this.drafts.clearAll();
+      this.openGroups.clear();
+      this.openGroupMessages.clear();
+      this.cursors.clear();
+      this.lastCommittedContent.clear();
+      await this.flushPersistedState();
+    });
+  }
+
   async withSuppressed<T>(vaultPath: string, fn: () => Promise<T> | T): Promise<T> {
     this.suppressingFiles.add(vaultPath);
     try {

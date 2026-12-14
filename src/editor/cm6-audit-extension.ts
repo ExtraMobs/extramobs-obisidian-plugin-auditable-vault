@@ -10,6 +10,7 @@ export interface AuditEditorHooks {
   onGroupBoundary(vaultPath: string, closedContent: string, nextContent: string): void;
   onNativeUndo(vaultPath: string, beforeContent: string, afterContent: string): void;
   onNativeRedo(vaultPath: string, afterContent: string): void;
+  onCursorActivity?(vaultPath: string): void;
 }
 
 export function replaceEditorContent(view: EditorView, content: string): void {
@@ -24,14 +25,19 @@ export function replaceEditorContent(view: EditorView, content: string): void {
 
 export function createAuditEditorExtension(hooks: AuditEditorHooks): Extension[] {
   const updateListener = EditorView.updateListener.of((update) => {
-    if (!update.docChanged) return;
-
     const infoFile = update.state.field(editorInfoField, false)?.file;
     const path =
       infoFile && infoFile.extension.toLowerCase() === "md"
         ? infoFile.path
         : hooks.getActiveMarkdownPath();
     if (!path || hooks.isSuppressed(path)) return;
+
+    if (!update.docChanged) {
+      if (update.selectionSet) {
+        hooks.onCursorActivity?.(path);
+      }
+      return;
+    }
 
     const prevUndoDepth = undoDepth(update.startState);
     const nextUndoDepth = undoDepth(update.state);

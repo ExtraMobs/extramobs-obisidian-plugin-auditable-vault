@@ -3307,4 +3307,295 @@ describe("Encrypted PubSub Protocol (root_request, zero-loop convergence, file_r
     await engineA.dispose();
     await engineB.dispose();
   });
+
+  it("não sobrescreve nota em edição ativa durante materialização e dispara onCursorActivity ao mover cursor", async () => {
+    const ipns = "k51qzi5uqu5dh6b0nooverwrite0000000000000000000000000000000001";
+    const engine = new DiskGitEngine({ storage: createInMemoryStorage(), deviceIpns: ipns });
+    await engine.init();
+
+    const vault = new Map([["Editando.md", "texto mais novo no disco"]]);
+    let modifyCalls = 0;
+    const mockApp = {
+      vault: {
+        adapter: { exists: async (p) => vault.has(p) },
+        getAbstractFileByPath: (p) => (vault.has(p) ? new MockTFile(p) : null),
+        read: async (file) => vault.get(file.path),
+        modify: async (file, content) => {
+          modifyCalls++;
+          vault.set(file.path, content);
+        },
+        create: async (p, content) => {
+          vault.set(p, content);
+          return new MockTFile(p);
+        },
+        delete: async (file) => {
+          vault.delete(file.path);
+        },
+        createFolder: async () => {},
+      },
+    };
+
+    const controller = new AuditController(engine, { cursors: {} }, async () => {}, 0);
+    const mat = new VaultNoteMaterializer(mockApp, engine, controller);
+
+    const c1 = await engine.commitFile("Editando.md", "v1 commit", "init\n\nnote_created\nEditando.md");
+    await controller.syncExternalCursor("Editando.md", c1.branchName, c1.commitSha, "v1 commit");
+
+    // 1. Mesmo commitSha no cursor -> não sobrescreve edição local em andamento
+    const res1 = await mat.materializeActiveFiles(ipns);
+    assert.equal(res1.updatedCount, 0);
+    assert.equal(modifyCalls, 0);
+    assert.equal(vault.get("Editando.md"), "texto mais novo no disco");
+
+    // 2. Commit diferente (simulando atualização remota), mas com grupo de edição aberto -> também não sobrescreve
+    const c2 = await engine.commitFile("Editando.md", "v2 remoto", "edit\n\ngroup_closed", c1.commitSha);
+    assert.notEqual(c2.commitSha, c1.commitSha);
+    controller.recordLiveEdit("Editando.md", "digitando agora");
+    await controller.waitForIdle();
+    assert.equal(controller.isEditingActive("Editando.md"), true);
+
+    const res2 = await mat.materializeActiveFiles(ipns);
+    assert.equal(res2.updatedCount, 0);
+    assert.equal(modifyCalls, 0);
+
+    // 3. Movimento de cursor sem alteração de documento dispara onCursorActivity
+    const cursorEvents = [];
+    const ext = createAuditEditorExtension({
+      getActiveMarkdownPath: () => "Editando.md",
+      isSuppressed: () => false,
+      onLiveEdit: () => {},
+      onGroupBoundary: () => {},
+      onNativeUndo: () => {},
+      onNativeRedo: () => {},
+      onCursorActivity: (p) => cursorEvents.push(p),
+    });
+    const st0 = EditorState.create({ doc: "abc def", extensions: [ext] });
+    const trMove = st0.update({ selection: { anchor: 3 } });
+    const listener = ext[0];
+    const fakeUpdate = {
+      docChanged: false,
+      selectionSet: trMove.selection !== st0.selection,
+      startState: st0,
+      state: trMove.state,
+      transactions: [trMove],
+    };
+    if (typeof listener === "function") {
+      listener(fakeUpdate);
+    } else if (listener && typeof listener.value === "function") {
+      listener.value(fakeUpdate);
+    } else if (listener && typeof listener.extension?.value === "function") {
+      listener.extension.value(fakeUpdate);
+    }
+    assert.deepEqual(cursorEvents, ["Editando.md"]);
+
+    await engine.dispose();
+  });
+
+  it("resets audit repository locally and optionally clears vault markdown files while preserving peers", async () => {
+    const ipns = generateLocalDeviceIpns();
+    const storage = createInMemoryStorage();
+    const engine = new DiskGitEngine({ storage, deviceIpns: ipns });
+    await engine.init();
+
+    engine.getIpldBridge().registerPeer({
+      ipnsKey: ipns,
+      deviceName: "LocalPC",
+      addedAt: Date.now(),
+    });
+
+    const vault = new Map([
+      ["NotaA.md", "conteudo A"],
+      ["Sub/NotaB.md", "conteudo B"],
+    ]);
+    let persistedState = { cursors: {} };
+    const controller = new AuditController(
+      engine,
+      persistedState,
+      async (next) => {
+        persistedState = next;
+      },
+      0
+    );
+    const mockApp = {
+      vault: {
+        adapter: { exists: async (p) => vault.has(p) },
+        getAbstractFileByPath: (p) => (vault.has(p) ? new MockTFile(p) : null),
+        getMarkdownFiles: () => Array.from(vault.keys()).map((p) => new MockTFile(p)),
+        read: async (file) => vault.get(file.path),
+        modify: async (file, content) => {
+          vault.set(file.path, content);
+        },
+        create: async (p, content) => {
+          vault.set(p, content);
+          return new MockTFile(p);
+        },
+        delete: async (file) => {
+          vault.delete(file.path);
+        },
+        createFolder: async () => {},
+      },
+    };
+    const mat = new VaultNoteMaterializer(mockApp, engine, controller);
+
+    const c1 = await engine.commitFile("NotaA.md", "conteudo A", "init\n\nnote_created\nNotaA.md");
+    await controller.syncExternalCursor("NotaA.md", c1.branchName, c1.commitSha, "conteudo A");
+    assert.equal(controller.hasCursor("NotaA.md"), true);
+    assert.equal((await engine.listBranches("NotaA.md")).length, 1);
+
+    // Reset apenas da auditoria preserva notas do vault e peers
+    await controller.clearAllState();
+    await engine.resetRepository();
+
+    assert.equal(controller.hasCursor("NotaA.md"), false);
+    assert.deepEqual(persistedState, { cursors: {} });
+    assert.equal((await engine.listBranches("NotaA.md")).length, 0);
+    assert.equal(vault.size, 2);
+    assert.equal(
+      engine.getIpldBridge().getPeers().some((p) => p.ipnsKey === ipns),
+      true
+    );
+
+    // Opcionalmente limpa notas .md do vault
+    const deletedCount = await mat.clearAllMarkdownFiles();
+    assert.equal(deletedCount, 2);
+    assert.equal(vault.size, 0);
+
+    await engine.dispose();
+  });
+
+  it("replicates repo_reset idempotently across peers with repo_reset_ack and ignores stale timestamps", async () => {
+    const ipnsA = generateLocalDeviceIpns();
+    const ipnsB = generateLocalDeviceIpns();
+    const engineA = new DiskGitEngine({ storage: createInMemoryStorage(), deviceIpns: ipnsA });
+    const engineB = new DiskGitEngine({ storage: createInMemoryStorage(), deviceIpns: ipnsB });
+    await engineA.init();
+    await engineB.init();
+
+    const bus = [];
+    const wireTransport = (peerId) => {
+      let status = "disconnected";
+      return {
+        getStatus: () => status,
+        getPeerId: () => peerId,
+        getNetworkStats: () => ({ connectedPeers: 1, channelSubscribers: 1, listenMultiaddrs: [] }),
+        async start() {
+          status = "connected";
+        },
+        async stop() {
+          status = "disconnected";
+        },
+        async dialPeer() {
+          return true;
+        },
+        async fetchBlock() {
+          throw new Error("not used");
+        },
+        async fetchDag() {
+          return 0;
+        },
+        async publishEnvelope(env) {
+          for (const listener of bus) {
+            await listener(env);
+          }
+        },
+        onEnvelope(cb) {
+          bus.push(cb);
+          return () => {
+            const idx = bus.indexOf(cb);
+            if (idx >= 0) bus.splice(idx, 1);
+          };
+        },
+        onPeerSubscribed() {
+          return () => {};
+        },
+      };
+    };
+
+    const acksReceivedByA = [];
+    const resetsAppliedOnB = [];
+
+    const managerA = createGitSyncChainManager(
+      engineA,
+      wireTransport("12D3KooWResetA"),
+      {
+        onRepoResetAck: (evt) => acksReceivedByA.push(evt),
+      }
+    );
+    const managerB = createGitSyncChainManager(
+      engineB,
+      wireTransport("12D3KooWResetB"),
+      {
+        onRepoReset: async (evt) => {
+          resetsAppliedOnB.push(evt);
+        },
+      }
+    );
+
+    await managerA.connect(
+      { topic: "reset-test", deviceIpns: ipnsA, deviceName: "PeerA" },
+      { password: "reset-password-123" }
+    );
+    await managerB.connect(
+      { topic: "reset-test", deviceIpns: ipnsB, deviceName: "PeerB" },
+      { password: "reset-password-123" }
+    );
+
+    // 1. Broadcast com clearVault = false
+    const resetId1 = await managerA.broadcastRepoReset(false);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(resetsAppliedOnB.length, 1);
+    assert.equal(resetsAppliedOnB[0].resetId, resetId1);
+    assert.equal(resetsAppliedOnB[0].clearVault, false);
+    assert.equal(acksReceivedByA.length, 1);
+    assert.equal(acksReceivedByA[0].resetId, resetId1);
+    assert.equal(acksReceivedByA[0].alreadyApplied, false);
+
+    // 2. Broadcast com clearVault = true
+    const resetId2 = await managerA.broadcastRepoReset(true);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(resetsAppliedOnB.length, 2);
+    assert.equal(resetsAppliedOnB[1].resetId, resetId2);
+    assert.equal(resetsAppliedOnB[1].clearVault, true);
+    assert.equal(acksReceivedByA.length, 2);
+    assert.equal(acksReceivedByA[1].alreadyApplied, false);
+
+    // 3. Reenvio do mesmo resetId2 -> idempotente (não reexecuta onRepoReset, ACK alreadyApplied = true)
+    const dupEnv = await managerA.sealEnvelope({
+      type: "repo_reset",
+      resetId: resetId2,
+      resetAt: Date.now() + 10,
+      clearVault: true,
+      senderIpns: ipnsA,
+      deviceName: "PeerA",
+    });
+    for (const listener of bus) {
+      await listener(dupEnv);
+    }
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(resetsAppliedOnB.length, 2);
+    assert.equal(acksReceivedByA.length, 3);
+    assert.equal(acksReceivedByA[2].resetId, resetId2);
+    assert.equal(acksReceivedByA[2].alreadyApplied, true);
+
+    // 4. Timestamp anterior a connectedAt -> ignorado
+    const staleEnv = await managerA.sealEnvelope({
+      type: "repo_reset",
+      resetId: "stale-reset-id",
+      resetAt: 1000,
+      clearVault: true,
+      senderIpns: ipnsA,
+      deviceName: "PeerA",
+    });
+    for (const listener of bus) {
+      await listener(staleEnv);
+    }
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(resetsAppliedOnB.length, 2);
+    assert.equal(acksReceivedByA.length, 3);
+
+    await managerA.disconnect();
+    await managerB.disconnect();
+    await engineA.dispose();
+    await engineB.dispose();
+  });
 });

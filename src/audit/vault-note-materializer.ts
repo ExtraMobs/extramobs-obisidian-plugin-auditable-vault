@@ -117,6 +117,12 @@ export class VaultNoteMaterializer {
       const existing = this.app.vault.getAbstractFileByPath(item.vaultPath);
 
       if (existing instanceof TFile) {
+        if (
+          this.controller.getCursorCommitSha(item.vaultPath) === item.commitSha ||
+          this.controller.isEditingActive(item.vaultPath)
+        ) {
+          return;
+        }
         const current = await this.app.vault.read(existing);
         if (current !== item.content) {
           if (item.hasOtherDeviceVersions) {
@@ -269,6 +275,22 @@ export class VaultNoteMaterializer {
     input.addEventListener("cancel", cleanup);
     document.body.appendChild(input);
     input.click();
+  }
+
+  async clearAllMarkdownFiles(): Promise<number> {
+    const files = this.app.vault.getMarkdownFiles();
+    let deletedCount = 0;
+    for (const file of files) {
+      try {
+        await this.controller.withSuppressed(file.path, async () => {
+          await this.app.vault.delete(file);
+        });
+        deletedCount++;
+      } catch {
+        // ignore individual file deletion failure
+      }
+    }
+    return deletedCount;
   }
 
   private async runCarImportBytes(

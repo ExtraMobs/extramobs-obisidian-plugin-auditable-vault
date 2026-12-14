@@ -69,6 +69,8 @@ export {
   type EnvelopeCodecFactory,
   type FileSyncAppliedEvent,
   type PeerRemovedAckEvent,
+  type RepoResetAckEvent,
+  type RepoResetEvent,
   type RootResponseEvent,
   type SelfRemovedEvent,
   type SyncAppliedEvent,

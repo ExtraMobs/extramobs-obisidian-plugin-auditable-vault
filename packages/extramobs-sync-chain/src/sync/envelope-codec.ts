@@ -66,6 +66,23 @@ export type PubSubMessageBody =
       senderIpns: string;
       deviceName: string;
       alreadyApplied: boolean;
+    }
+  | {
+      type: "repo_reset";
+      resetId: string;
+      resetAt: number;
+      clearVault: boolean;
+      senderIpns: string;
+      deviceName: string;
+    }
+  | {
+      type: "repo_reset_ack";
+      resetId: string;
+      resetAt: number;
+      clearVault: boolean;
+      senderIpns: string;
+      deviceName: string;
+      alreadyApplied: boolean;
     };
 
 export type OpenEnvelopeResult =

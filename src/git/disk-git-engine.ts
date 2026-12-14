@@ -19,7 +19,7 @@ import {
 import { formatCommitMessage } from "./commit-message";
 import { GitObjectStore } from "./git-object-store";
 import { GitRefStore } from "./git-ref-store";
-import type { IBinaryStorageAdapter } from "./storage-adapter";
+import { joinPosix, type IBinaryStorageAdapter } from "./storage-adapter";
 import type {
   AuditBranch,
   AuditCommit,
@@ -152,6 +152,24 @@ export class DiskGitEngine implements IGitAuditEngine {
 
   async pruneUnreachableObjects(): Promise<number> {
     return this.queue.enqueue(() => this.pruneUnreachableInternal());
+  }
+
+  /**
+   * Apaga completamente o histórico Git e os blocos IPLD locais (.git/refs/heads, .git/objects, .git/ipld),
+   * recriando um repositório vazio com novo `RepoRoot` e preservando `peers` e `auth` em memória.
+   */
+  async resetRepository(): Promise<void> {
+    return this.queue.enqueue(async () => {
+      await this.removeTree(".git/refs/heads");
+      await this.removeTree(".git/objects");
+      await this.removeTree(".git/ipld");
+      this.ipld.getBlockstore().clearRecentCborCache();
+      await this.storage.writeBinary(".git/HEAD", UTF8_ENCODER.encode("ref: refs/heads/main\n"));
+      this.initialized = false;
+      await this.ensureGitSkeleton();
+      await this.ipld.syncRoot();
+      this.initialized = true;
+    });
   }
 
   async getRootCidString(): Promise<string | null> {
@@ -584,6 +602,24 @@ export class DiskGitEngine implements IGitAuditEngine {
         activeCommitSha: latest.tipSha,
       };
     });
+  }
+
+  private async removeTree(dirPath: string): Promise<void> {
+    if (!(await this.storage.exists(dirPath))) return;
+    let listed;
+    try {
+      listed = await this.storage.list(dirPath);
+    } catch {
+      return;
+    }
+    for (const file of listed.files) {
+      const filePath = file.startsWith(dirPath) ? file : joinPosix(dirPath, file);
+      await this.storage.remove(filePath);
+    }
+    for (const folder of listed.folders) {
+      const subPath = folder.startsWith(dirPath) ? folder : joinPosix(dirPath, folder);
+      await this.removeTree(subPath);
+    }
   }
 
   private async ensureGitSkeleton(): Promise<void> {
