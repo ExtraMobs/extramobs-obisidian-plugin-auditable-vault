@@ -7,6 +7,7 @@ Todas as mudanças notáveis deste projeto serão documentadas neste arquivo.
 ### Adicionado
 - **Sincronização P2P em cadeia (Helia / libp2p)**: sincronização descentralizada entre desktop e mobile usando GossipSub (`runOnLimitedConnection`), Bitswap, protocolos diretos (`/extramobs/car/1.0.0` e `/extramobs/block/1.0.0`), relay público WebSocket/WebRTC e resolução IPNS via `delegated-ipfs.dev`.
 - **Criptografia pós-quântica híbrida e KDF forte**: assinatura híbrida `Ed25519 + ML-DSA-65` no `RepoRoot`, derivação com salt aleatório de 128 bits (`PBKDF2-SHA256`, 600.000 iterações) e convites v3 cifrados com `AES-256-GCM` (`extramobs-sync://<payload>`).
+- **Protocolo PubSub envelopado e sincronização reativa por arquivo**: todas as mensagens GossipSub (`root_request`/`root_response`, `root_announce`, `file_request`/`file_response`) trafegam cifradas com `AES-256-GCM` + assinatura híbrida e anti-replay, com convergência bidirecional sem loop e gatilhos reativos ao abrir notas, voltar ao app, editar ao vivo ou reconectar à rede (incluindo rastreamento de renomeação/movimentação via `renameHistory` e `branchCid`).
 - **Fluxo completo na UI**: criação e ingresso em cadeias via modal dedicado, lista de dispositivos conectados na cadeia (com quebra de linha no mobile), opção de lembrar credencial, barra de progresso ao sincronizar e opção de continuar em segundo plano.
 
 ### Corrigido
