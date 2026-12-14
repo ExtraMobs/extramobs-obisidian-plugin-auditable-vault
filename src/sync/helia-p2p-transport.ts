@@ -35,7 +35,8 @@ import type {
 
 const UTF8_ENCODER = new TextEncoder();
 const UTF8_DECODER = new TextDecoder("utf-8");
-const DISCOVERY_INTERVAL_MS = 25_000;
+const DISCOVERY_INTERVAL_MS = 20_000;
+const PRESENCE_PUBLISH_THROTTLE_MS = 10_000;
 const IPNS_RECORD_LIFETIME_MS = 6 * 60 * 60 * 1000;
 const DELEGATED_ROUTING_URL = "https://delegated-ipfs.dev";
 
@@ -84,16 +85,57 @@ function extractPeerIdFromMultiaddr(addr: string): string | null {
   return match ? match[1] : null;
 }
 
-function pickBestPublicMultiaddr(addrs: string[], ownPeerId: string | null): string | null {
-  const circuit = addrs.find((a) => a.includes("/p2p-circuit") && !a.includes("127.0.0.1"));
-  if (circuit) return circuit;
-  const webrtc = addrs.find((a) => a.includes("/webrtc") && !a.includes("127.0.0.1"));
-  if (webrtc) return webrtc;
-  const nonLocal = addrs.find(
-    (a) => !a.includes("127.0.0.1") && !a.includes("/ip4/192.168.") && !a.includes("/ip4/10.")
+function isNonLocalAddr(addr: string): boolean {
+  return (
+    !addr.includes("127.0.0.1") &&
+    !addr.includes("/ip4/192.168.") &&
+    !addr.includes("/ip4/10.") &&
+    !addr.includes("/ip6/::1")
   );
-  if (nonLocal) return nonLocal;
-  return ownPeerId ? `/p2p/${ownPeerId}` : null;
+}
+
+function isBrowserDialableMultiaddr(addr: string): boolean {
+  return (
+    addr.includes("/wss") ||
+    addr.includes("/ws") ||
+    addr.includes("/webrtc-direct") ||
+    addr.includes("/webrtc")
+  );
+}
+
+function pickBestBrowserDialableMultiaddr(addrs: string[]): string | null {
+  const clean = addrs.filter((a) => isNonLocalAddr(a) && isBrowserDialableMultiaddr(a));
+  const circuitSecure = clean.find(
+    (a) => a.includes("/p2p-circuit") && (a.includes("/wss") || a.includes("/webrtc-direct"))
+  );
+  if (circuitSecure) return circuitSecure;
+  const circuitWs = clean.find((a) => a.includes("/p2p-circuit") && a.includes("/ws"));
+  if (circuitWs) return circuitWs;
+  const circuitAny = clean.find((a) => a.includes("/p2p-circuit"));
+  if (circuitAny) return circuitAny;
+  const direct = clean.find((a) => a.includes("/webrtc-direct") || a.includes("/wss"));
+  if (direct) return direct;
+  return null;
+}
+
+function expandDialCandidates(multiaddrs: string[]): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const push = (a: string) => {
+    if (!seen.has(a)) {
+      seen.add(a);
+      out.push(a);
+    }
+  };
+  for (const rawAddr of multiaddrs) {
+    const clean = rawAddr.trim();
+    if (!clean || !isBrowserDialableMultiaddr(clean)) continue;
+    if (clean.includes("/p2p-circuit/p2p/") && !clean.includes("/webrtc/")) {
+      push(clean.replace("/p2p-circuit/p2p/", "/p2p-circuit/webrtc/p2p/"));
+    }
+    push(clean);
+  }
+  return out;
 }
 
 function toBase64(bytes: Uint8Array): string {
@@ -153,15 +195,19 @@ export class HeliaP2pTransport implements ISyncTransport {
   private subscribedTopic: string | null = null;
   private channelCid: CID | null = null;
   private discoveryTimer: number | null = null;
+  private warmupTimers: number[] = [];
+  private lastPresencePublishAt = 0;
   private delegatedClient: DelegatedRoutingV1HttpApiClient | null = null;
   private presenceIdentity: { privateKey: ChainIpnsKey; libp2pCid: CID } | null = null;
   private rootIdentity: { privateKey: ChainIpnsKey; libp2pCid: CID } | null = null;
+  private readonly discoveredPeers = new Map<string, string[]>();
   private readonly listeners = new Set<SyncAnnouncementListener>();
   private readonly requestListeners = new Set<SyncRequestListener>();
   private readonly peerSubListeners = new Set<SyncPeerSubscribedListener>();
   private readonly rootDiscoveredListeners = new Set<SyncRootDiscoveredListener>();
   private messageHandler: ((evt: Event) => void) | null = null;
   private subscriptionHandler: ((evt: Event) => void) | null = null;
+  private selfUpdateHandler: ((evt: Event) => void) | null = null;
 
   constructor(private readonly blockstore: GitIpldBlockstore) {}
 
@@ -235,16 +281,14 @@ export class HeliaP2pTransport implements ISyncTransport {
     if (peerIdStr && ownId && peerIdStr === ownId) return false;
 
     if (multiaddrs && multiaddrs.length > 0) {
-      for (const rawAddr of multiaddrs) {
-        const clean = rawAddr.trim();
-        if (!clean) continue;
+      for (const candidate of expandDialCandidates(multiaddrs)) {
         try {
-          await this.helia.libp2p.dial(multiaddr(clean) as never, {
+          await this.helia.libp2p.dial(multiaddr(candidate) as never, {
             signal: AbortSignal.timeout(10_000),
           });
           return true;
         } catch {
-          // tenta próximo multiaddr (ex.: WebRTC direto vs /p2p-circuit)
+          // tenta próximo multiaddr (ex.: WebRTC sobre circuito vs /p2p-circuit direto)
         }
       }
     }
@@ -420,7 +464,16 @@ export class HeliaP2pTransport implements ISyncTransport {
       }
 
       if (!config.disableDiscovery) {
+        this.selfUpdateHandler = () => {
+          void this.publishPresenceIfReady();
+        };
+        heliaNode.libp2p.addEventListener("self:peer:update", this.selfUpdateHandler);
+
         void this.runChannelDiscovery();
+        this.warmupTimers.push(
+          globalThis.setTimeout(() => void this.runChannelDiscovery(), 3_000) as unknown as number,
+          globalThis.setTimeout(() => void this.runChannelDiscovery(), 9_000) as unknown as number
+        );
         this.discoveryTimer = globalThis.setInterval(() => {
           void this.runChannelDiscovery();
         }, DISCOVERY_INTERVAL_MS) as unknown as number;
@@ -465,6 +518,9 @@ export class HeliaP2pTransport implements ISyncTransport {
         if (this.subscriptionHandler && pubsub?.removeEventListener) {
           pubsub.removeEventListener("subscription-change", this.subscriptionHandler);
         }
+        if (this.selfUpdateHandler) {
+          node.libp2p.removeEventListener("self:peer:update", this.selfUpdateHandler);
+        }
         await node.stop();
       } catch {
         // ignore stop cleanup error
@@ -478,10 +534,13 @@ export class HeliaP2pTransport implements ISyncTransport {
 
     this.presenceIdentity = null;
     this.rootIdentity = null;
+    this.lastPresencePublishAt = 0;
+    this.discoveredPeers.clear();
     this.subscribedTopic = null;
     this.channelCid = null;
     this.messageHandler = null;
     this.subscriptionHandler = null;
+    this.selfUpdateHandler = null;
     this.status = "disconnected";
   }
 
@@ -605,12 +664,39 @@ export class HeliaP2pTransport implements ISyncTransport {
     return fetchedCount;
   }
 
+  private async publishPresenceIfReady(): Promise<void> {
+    if (!this.helia || !this.delegatedClient || !this.presenceIdentity) return;
+    const now = Date.now();
+    if (now - this.lastPresencePublishAt < PRESENCE_PUBLISH_THROTTLE_MS) return;
+
+    const bestAddr = pickBestBrowserDialableMultiaddr(this.getMultiaddrs());
+    if (!bestAddr) return;
+
+    this.lastPresencePublishAt = now;
+    try {
+      const record = await createIPNSRecord(
+        this.presenceIdentity.privateKey as never,
+        bestAddr,
+        BigInt(now),
+        IPNS_RECORD_LIFETIME_MS
+      );
+      await this.delegatedClient.putIPNS(
+        this.presenceIdentity.libp2pCid,
+        marshalIPNSRecord(record),
+        { signal: AbortSignal.timeout(12_000) }
+      );
+    } catch {
+      // ignora falha transitória ao publicar presença IPNS
+    }
+  }
+
   private async runChannelDiscovery(): Promise<void> {
     const node = this.helia;
     const cid = this.channelCid;
     if (!node || !cid) return;
 
     const ownId = this.getPeerId();
+    const connectedIds = new Set(node.libp2p.getPeers().map((p) => p.toString()));
 
     // 1. Descoberta Kubo-style via IPNS público (delegated-ipfs.dev)
     if (this.delegatedClient && this.presenceIdentity) {
@@ -622,31 +708,25 @@ export class HeliaP2pTransport implements ISyncTransport {
         if (typeof record.value === "string" && record.value.startsWith("/")) {
           const remotePeerId = extractPeerIdFromMultiaddr(record.value);
           if (remotePeerId && remotePeerId !== ownId) {
-            void this.dialPeer(remotePeerId, [record.value]);
+            this.discoveredPeers.set(remotePeerId, [record.value]);
+            if (!connectedIds.has(remotePeerId)) {
+              void this.dialPeer(remotePeerId, [record.value]);
+            }
           }
         }
       } catch {
         // 404 ou timeout quando nenhum peer publicou presença ainda
       }
 
-      const bestAddr = pickBestPublicMultiaddr(this.getMultiaddrs(), ownId);
-      if (bestAddr) {
-        try {
-          const record = await createIPNSRecord(
-            this.presenceIdentity.privateKey as never,
-            bestAddr,
-            BigInt(Date.now()),
-            IPNS_RECORD_LIFETIME_MS
-          );
-          await this.delegatedClient.putIPNS(
-            this.presenceIdentity.libp2pCid,
-            marshalIPNSRecord(record),
-            { signal: AbortSignal.timeout(12_000) }
-          );
-        } catch {
-          // ignora falha transitória ao publicar presença IPNS
+      // Redisca peers já descobertos que ainda não estejam conectados
+      for (const [peerId, addrs] of this.discoveredPeers.entries()) {
+        if (!connectedIds.has(peerId)) {
+          void this.dialPeer(peerId, addrs);
         }
       }
+
+      // Só publica quando já houver um endereço /p2p-circuit ou WebRTC discável (nunca /p2p/<id> vazio)
+      await this.publishPresenceIfReady();
     }
 
     // 2. Fallback de último ROOT_CID via IPNS público (validado com Ed25519+ML-DSA-65 antes de baixar blocos)
@@ -683,7 +763,12 @@ export class HeliaP2pTransport implements ISyncTransport {
         const providerId = provider.id?.toString();
         if (!providerId || providerId === ownId) continue;
         const addrs = (provider.multiaddrs ?? []).map((m) => m.toString());
-        await this.dialPeer(providerId, addrs);
+        if (addrs.length > 0) {
+          this.discoveredPeers.set(providerId, addrs);
+        }
+        if (!connectedIds.has(providerId)) {
+          await this.dialPeer(providerId, addrs);
+        }
       }
     } catch {
       // ignora timeout de descoberta DHT/delegated routing
@@ -695,5 +780,9 @@ export class HeliaP2pTransport implements ISyncTransport {
       globalThis.clearInterval(this.discoveryTimer);
       this.discoveryTimer = null;
     }
+    for (const timer of this.warmupTimers) {
+      globalThis.clearTimeout(timer);
+    }
+    this.warmupTimers = [];
   }
 }

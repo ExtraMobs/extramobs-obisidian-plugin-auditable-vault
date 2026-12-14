@@ -423,8 +423,9 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
     timer = window.setInterval(() => {
       elapsed += 5;
       const stats = this.getSyncNetworkStats();
+      const hasRelay = stats.listenMultiaddrs.some((a) => a.includes("/p2p-circuit"));
       progressModal.setPeerInfo(
-        `Rede IPFS: ${stats.connectedPeers} peer(s) · No canal: ${stats.channelSubscribers}`
+        `Rede IPFS: ${stats.connectedPeers} peer(s) · Relay: ${hasRelay ? "OK" : "aguardando"} · No canal: ${stats.channelSubscribers}`
       );
       if (elapsed >= 60) {
         progressModal.setStage("Aguardando outros dispositivos ficarem online...");
