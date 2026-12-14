@@ -19,6 +19,7 @@ import {
 import { ChainJoinProgressModal, promptChainPassword } from "../ui/chain-password-modal";
 import { HeliaP2pTransport } from "./helia-p2p-transport";
 import { SyncChainManager } from "./sync-chain-manager";
+import type { SyncLogDirection, SyncLogLevel, SyncLogStore } from "./sync-log-store";
 import type { SyncNetworkStats, SyncTransportStatus } from "./sync-transport";
 
 export interface SyncOrchestratorDeps {
@@ -26,6 +27,7 @@ export interface SyncOrchestratorDeps {
   engine: DiskGitEngine;
   controller: AuditController;
   materializer: VaultNoteMaterializer;
+  syncLogger?: SyncLogStore;
   getSettings: () => AuditPluginSettings;
   savePluginData: () => Promise<void>;
   refreshSettingsTab: () => void;
@@ -57,74 +59,109 @@ export class SyncOrchestrator {
   constructor(private readonly deps: SyncOrchestratorDeps) {
     this.ipldBridge = deps.engine.getIpldBridge();
     const transport = new HeliaP2pTransport(this.ipldBridge.getBlockstore());
-    this.syncManager = new SyncChainManager(deps.engine, transport, {
-      onSyncApplied: async (evt) => {
-        const sc = deps.getSettings().syncChain;
-        const deletedPaths = evt.importResult.deletedPaths ?? [];
-        const deletedCount =
-          deletedPaths.length > 0 ? await deps.materializer.deleteVaultFiles(deletedPaths) : 0;
-        const mat = await deps.materializer.materializeActiveFiles(sc.deviceIpns);
-        const nonConflictUpdates = (mat.updatedFiles ?? []).filter(
-          (f) => !mat.conflicts.includes(f.vaultPath)
-        );
-        await this.refreshOpenEditors(nonConflictUpdates);
-        const hasVaultChanges =
-          mat.createdCount > 0 ||
-          mat.updatedCount > 0 ||
-          deletedCount > 0 ||
-          mat.conflicts.length > 0;
-        if (hasVaultChanges) {
-          const conflictHint =
-            mat.conflicts.length > 0
-              ? ` (${mat.conflicts.length} conflito(s) no histórico Ctrl+Shift+H)`
-              : "";
-          const deleteHint = deletedCount > 0 ? `, ${deletedCount} excluída(s)` : "";
-          new Notice(
-            `Sincronização (${evt.deviceName}): ${mat.createdCount} criada(s), ${mat.updatedCount} atualizada(s)${deleteHint}${conflictHint}.`
+    this.syncManager = new SyncChainManager(
+      deps.engine,
+      transport,
+      {
+        onSyncApplied: async (evt) => {
+          const sc = deps.getSettings().syncChain;
+          const deletedPaths = evt.importResult.deletedPaths ?? [];
+          const deletedCount =
+            deletedPaths.length > 0 ? await deps.materializer.deleteVaultFiles(deletedPaths) : 0;
+          const mat = await deps.materializer.materializeActiveFiles(sc.deviceIpns);
+          const nonConflictUpdates = (mat.updatedFiles ?? []).filter(
+            (f) => !mat.conflicts.includes(f.vaultPath)
           );
-        }
-        if (this.activeJoinProgress) {
-          this.activeJoinProgress.done();
-        }
-        deps.refreshSettingsTab();
+          await this.refreshOpenEditors(nonConflictUpdates);
+          const hasVaultChanges =
+            mat.createdCount > 0 ||
+            mat.updatedCount > 0 ||
+            deletedCount > 0 ||
+            mat.conflicts.length > 0;
+          if (hasVaultChanges) {
+            this.logOp(
+              "info",
+              "local",
+              "vault_applied",
+              `Vault atualizado (${evt.deviceName})`,
+              `criadas=${mat.createdCount}, atualizadas=${mat.updatedCount}, excluídas=${deletedCount}, conflitos=${mat.conflicts.length}`
+            );
+            const conflictHint =
+              mat.conflicts.length > 0
+                ? ` (${mat.conflicts.length} conflito(s) no histórico Ctrl+Shift+H)`
+                : "";
+            const deleteHint = deletedCount > 0 ? `, ${deletedCount} excluída(s)` : "";
+            new Notice(
+              `Sincronização (${evt.deviceName}): ${mat.createdCount} criada(s), ${mat.updatedCount} atualizada(s)${deleteHint}${conflictHint}.`
+            );
+          }
+          if (this.activeJoinProgress) {
+            this.activeJoinProgress.done();
+          }
+          deps.refreshSettingsTab();
+        },
+        onRootResponse: (evt) => {
+          if (this.activeJoinProgress && (evt.status === "empty" || evt.alreadyInSync)) {
+            this.activeJoinProgress.done();
+          }
+          deps.refreshSettingsTab();
+        },
+        onFileSyncApplied: async (evt) => {
+          const sc = deps.getSettings().syncChain;
+          const mat = await deps.materializer.materializeSingleFile(evt.filePath, sc.deviceIpns);
+          const nonConflictUpdates = (mat.updatedFiles ?? []).filter(
+            (f) => !mat.conflicts.includes(f.vaultPath)
+          );
+          await this.refreshOpenEditors(nonConflictUpdates);
+          const hasVaultChanges =
+            mat.createdCount > 0 || mat.updatedCount > 0 || mat.conflicts.length > 0;
+          if (hasVaultChanges) {
+            this.logOp(
+              "info",
+              "local",
+              "vault_applied",
+              `Nota materializada: ${evt.filePath}`,
+              `criadas=${mat.createdCount}, atualizadas=${mat.updatedCount}, conflitos=${mat.conflicts.length}`
+            );
+            const conflictHint =
+              mat.conflicts.length > 0
+                ? ` (${mat.conflicts.length} conflito(s) no histórico Ctrl+Shift+H)`
+                : "";
+            new Notice(`Nota sincronizada (${evt.deviceName}): ${evt.filePath}${conflictHint}.`);
+          }
+          deps.refreshSettingsTab();
+        },
+        onSecurityRejection: (reason) => {
+          console.warn("Sincronização rejeitou pacote inválido:", reason);
+        },
+        onPeersChanged: () => {
+          deps.refreshSettingsTab();
+        },
+        onSelfRemoved: async (evt) => {
+          this.logOp(
+            "warn",
+            "in",
+            "self_removed",
+            `Dispositivo removido da cadeia por ${evt.removedByDeviceName}`
+          );
+          await this.leaveChain(
+            `Este dispositivo foi removido da cadeia por ${evt.removedByDeviceName}. O repositório local foi mantido.`
+          );
+          deps.refreshSettingsTab();
+        },
       },
-      onRootResponse: (evt) => {
-        if (this.activeJoinProgress && (evt.status === "empty" || evt.alreadyInSync)) {
-          this.activeJoinProgress.done();
-        }
-        deps.refreshSettingsTab();
-      },
-      onFileSyncApplied: async (evt) => {
-        const sc = deps.getSettings().syncChain;
-        const mat = await deps.materializer.materializeSingleFile(evt.filePath, sc.deviceIpns);
-        const nonConflictUpdates = (mat.updatedFiles ?? []).filter(
-          (f) => !mat.conflicts.includes(f.vaultPath)
-        );
-        await this.refreshOpenEditors(nonConflictUpdates);
-        const hasVaultChanges =
-          mat.createdCount > 0 || mat.updatedCount > 0 || mat.conflicts.length > 0;
-        if (hasVaultChanges) {
-          const conflictHint =
-            mat.conflicts.length > 0
-              ? ` (${mat.conflicts.length} conflito(s) no histórico Ctrl+Shift+H)`
-              : "";
-          new Notice(`Nota sincronizada (${evt.deviceName}): ${evt.filePath}${conflictHint}.`);
-        }
-        deps.refreshSettingsTab();
-      },
-      onSecurityRejection: (reason) => {
-        console.warn("Sincronização rejeitou pacote inválido:", reason);
-      },
-      onPeersChanged: () => {
-        deps.refreshSettingsTab();
-      },
-      onSelfRemoved: async (evt) => {
-        await this.leaveChain(
-          `Este dispositivo foi removido da cadeia por ${evt.removedByDeviceName}. O repositório local foi mantido.`
-        );
-        deps.refreshSettingsTab();
-      },
-    });
+      { logger: deps.syncLogger }
+    );
+  }
+
+  private logOp(
+    level: SyncLogLevel,
+    direction: SyncLogDirection,
+    operation: string,
+    summary: string,
+    details?: string
+  ): void {
+    this.deps.syncLogger?.log({ level, direction, operation, summary, details });
   }
 
   getIpldBridge(): IpldRepoBridge {
@@ -166,6 +203,13 @@ export class SyncOrchestrator {
     const sc = this.deps.getSettings().syncChain;
     if (sc.enabled && sc.rememberCredentials && sc.savedCredentials && sc.topic) {
       void this.connect().catch((err) => {
+        this.logOp(
+          "error",
+          "local",
+          "connect_error",
+          "Falha na reconexão automática da sincronização",
+          err instanceof Error ? err.message : String(err)
+        );
         console.warn("Reconexão automática da sincronização falhou:", err);
       });
     }
@@ -183,10 +227,12 @@ export class SyncOrchestrator {
     sc.chainSaltHex = generateChainSaltHex();
     await this.initializePassword(password);
     await this.deps.savePluginData();
+    this.logOp("info", "local", "activate_chain", `Nova cadeia ativada no canal "${sc.topic}"`);
     await this.connect(password);
   }
 
   async leaveChain(customNotice?: string): Promise<void> {
+    this.logOp("info", "local", "leave_chain", "Saindo da cadeia de sincronização neste dispositivo");
     this.clearTimers();
     await this.syncManager.disconnect();
     this.sessionChainCredentials = null;
@@ -287,6 +333,7 @@ export class SyncOrchestrator {
     }
     await flushBeforeSync();
     const cid = await this.syncManager.syncNow();
+    this.logOp("info", "out", "manual_sync", "Sincronização manual acionada", cid ?? undefined);
     new Notice(cid ? `Sincronização publicada: ${cid}` : "Sincronização concluída.");
   }
 
@@ -388,6 +435,7 @@ export class SyncOrchestrator {
     await this.deps.savePluginData();
 
     progressModal.setStage(`Conectando ao canal "${invite.topic}" na rede IPFS...`);
+    this.logOp("info", "local", "join_chain", `Entrando na cadeia via convite no canal "${invite.topic}"`);
     await this.connect(effectivePassword, resolvedFingerprint);
     this.deps.refreshSettingsTab();
 
@@ -457,7 +505,10 @@ export class SyncOrchestrator {
           );
           await this.deps.controller.waitForIdle();
           if (this.deps.getSettings().syncChain.enabled && this.syncManager.getStatus() === "connected") {
-            await this.syncManager.syncNow();
+            const cid = await this.syncManager.syncNow();
+            if (cid) {
+              this.logOp("info", "out", "auto_publish", `Publicação automática após edição (${targetPath})`, cid);
+            }
           }
         } catch {
           // erro transitório não interrompe edição local
@@ -479,7 +530,10 @@ export class SyncOrchestrator {
       void (async () => {
         try {
           await this.deps.controller.waitForIdle();
-          await this.syncManager.syncNow();
+          const cid = await this.syncManager.syncNow();
+          if (cid) {
+            this.logOp("info", "out", "auto_publish", "Publicação automática agendada", cid);
+          }
         } catch {
           // erro transitório de rede P2P não interrompe edição local
         }

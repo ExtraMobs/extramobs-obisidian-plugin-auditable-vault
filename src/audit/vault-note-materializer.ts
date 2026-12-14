@@ -278,15 +278,19 @@ export class VaultNoteMaterializer {
   ): Promise<void> {
     try {
       const importRes = await this.engine.importCar(carBytes);
+      const deletedPaths = importRes.deletedPaths ?? [];
+      const deletedCount =
+        deletedPaths.length > 0 ? await this.deleteVaultFiles(deletedPaths) : 0;
       const mat = await this.materializeActiveFiles(preferredDeviceIpns);
       const bifurcated = importRes.mergedRefs.bifurcated.length;
+      const deleteHint = deletedCount > 0 ? `, ${deletedCount} excluída(s)` : "";
       const conflictHint =
         mat.conflicts.length > 0
           ? ` | ${mat.conflicts.length} conflito(s) preservado(s) no histórico (Ctrl+Shift+H)`
           : "";
 
       new Notice(
-        `${sourceName} importado (${importRes.blocksImported} blocos novos): ${mat.createdCount} criada(s), ${mat.updatedCount} atualizada(s)${bifurcated > 0 ? `, ${bifurcated} bifurcação(ões)` : ""}${conflictHint}.`
+        `${sourceName} importado (${importRes.blocksImported} blocos novos): ${mat.createdCount} criada(s), ${mat.updatedCount} atualizada(s)${deleteHint}${bifurcated > 0 ? `, ${bifurcated} bifurcação(ões)` : ""}${conflictHint}.`
       );
     } catch (err) {
       console.error("Falha ao importar pacote CAR:", err);

@@ -185,6 +185,7 @@ export interface AuditSettingsHost {
   persistSessionCredentials?(): Promise<void>;
   clearSavedSyncCredentials?(): Promise<void>;
   removeSyncChainPeer?(ipnsKey: string): Promise<void>;
+  openRecentLogsModal?(): void;
 }
 
 function formatLastActive(ts: number, isCurrent: boolean, isConnected: boolean): string {
@@ -530,6 +531,17 @@ export class AuditSettingTab extends PluginSettingTab {
               .filter(Boolean);
             await this.host.saveSettings();
           })
+      );
+
+    new Setting(section)
+      .setName("Logs da cadeia de sincronização (última semana)")
+      .setDesc(
+        "Logs locais de todas as operações de sincronização nos últimos 7 dias, separados em páginas."
+      )
+      .addButton((btn) =>
+        btn.setButtonText("Ver logs").onClick(() => {
+          this.host.openRecentLogsModal?.();
+        })
       );
   }
 }

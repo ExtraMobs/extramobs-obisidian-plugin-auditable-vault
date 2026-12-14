@@ -22,9 +22,11 @@ import {
 import { detectDefaultDeviceName } from "./settings/device-name";
 import { generateNodePrivateKeyBase64 } from "./sync/helia-p2p-transport";
 import type { SyncChainManager } from "./sync/sync-chain-manager";
+import { SyncLogStore } from "./sync/sync-log-store";
 import { SyncOrchestrator } from "./sync/sync-orchestrator";
 import type { SyncNetworkStats, SyncTransportStatus } from "./sync/sync-transport";
 import { AuditHistoryModal } from "./ui/audit-modal";
+import { RecentLogsModal } from "./ui/recent-logs-modal";
 
 function isMarkdownFile(file: unknown): file is TFile {
   return file instanceof TFile && file.extension.toLowerCase() === "md";
@@ -39,6 +41,7 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
   private controller: AuditController | null = null;
   private materializer: VaultNoteMaterializer | null = null;
   private sync: SyncOrchestrator | null = null;
+  private syncLogStore: SyncLogStore | null = null;
   private lastActiveMdPath: string | null = null;
   private settingTab: AuditSettingTab | null = null;
 
@@ -101,11 +104,20 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
     });
     this.materializer = new VaultNoteMaterializer(this.app, engine, this.controller);
 
+    const logDir = `${this.app.vault.configDir}/plugins/${this.manifest.id}/sync-logs`;
+    this.syncLogStore = new SyncLogStore({
+      storage: new ObsidianVaultStorageAdapter(this.app.vault.adapter, logDir),
+      retentionDays: 7,
+      chunkSize: 25,
+    });
+    void this.syncLogStore.pruneExpired().catch(() => {});
+
     this.sync = new SyncOrchestrator({
       app: this.app,
       engine,
       controller: this.controller,
       materializer: this.materializer,
+      syncLogger: this.syncLogStore,
       getSettings: () => this.settings,
       savePluginData: () => this.savePluginData(),
       refreshSettingsTab: () => this.settingTab?.display(),
@@ -135,8 +147,10 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
     this.sync?.clearTimers();
     await this.flushActiveEditor(formatCommitMessage("edit", "unload"));
     await this.sync?.dispose();
+    await this.syncLogStore?.flush();
     await this.engine?.dispose();
     this.sync = null;
+    this.syncLogStore = null;
     this.materializer = null;
     this.engine = null;
     this.diskEngine = null;
@@ -226,6 +240,18 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
     await this.sync?.clearSavedCredentials();
   }
 
+  openRecentLogsModal(): void {
+    if (!this.syncLogStore) {
+      new Notice("Registro de logs ainda não inicializado.");
+      return;
+    }
+
+    new RecentLogsModal(this.app, {
+      logStore: this.syncLogStore,
+      pageSize: 25,
+    }).open();
+  }
+
   private registerEditorAndWorkspaceHooks(): void {
     this.registerEditorExtension(
       createAuditEditorExtension({
@@ -280,6 +306,7 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
     this.registerEvent(
       this.app.vault.on("create", (file) => {
         if (!isMarkdownFile(file) || !this.controller) return;
+        if (this.controller.isSuppressed(file.path)) return;
         void this.readCurrentNoteContent(file)
           .then((content) => this.controller?.ensureFileTracked(file.path, content))
           .then(() => {
@@ -292,6 +319,7 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
     this.registerEvent(
       this.app.vault.on("delete", (file) => {
         if (!isMarkdownFile(file)) return;
+        if (this.controller?.isSuppressed(file.path)) return;
         void this.controller?.handleDelete(file.path).then(() => {
           this.sync?.scheduleAutoSyncPublish();
         });

@@ -506,3 +506,110 @@
   font-size: var(--font-ui-smaller);
   color: var(--text-muted);
 }
+
+.modal.audit-recent-logs-modal {
+  min-width: min(680px, 94vw);
+  max-width: 96vw;
+}
+
+.audit-recent-logs-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.audit-recent-logs-title {
+  margin: 0;
+}
+
+.audit-recent-logs-refresh-btn {
+  flex-shrink: 0;
+}
+
+.audit-recent-log-op {
+  font-family: var(--font-monospace);
+  font-size: var(--font-ui-smaller);
+  font-weight: 600;
+}
+
+.audit-commit-badge.is-level-info {
+  background: color-mix(in srgb, var(--interactive-accent) 20%, transparent);
+  color: var(--text-normal);
+}
+
+.audit-commit-badge.is-level-warn {
+  background: color-mix(in srgb, var(--color-orange, #f59e0b) 25%, transparent);
+  color: var(--color-orange, #f59e0b);
+}
+
+.audit-commit-badge.is-level-error {
+  background: color-mix(in srgb, var(--color-red, #ef4444) 25%, transparent);
+  color: var(--color-red, #ef4444);
+}
+
+.audit-recent-logs-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 60vh;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.audit-recent-log-item {
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 6px;
+  padding: 8px 10px;
+  background: var(--background-secondary);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.audit-recent-log-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.audit-recent-log-path {
+  font-weight: 600;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.audit-recent-log-detail {
+  font-size: var(--font-ui-smaller);
+  color: var(--text-normal);
+  overflow-wrap: anywhere;
+}
+
+.audit-recent-log-meta {
+  font-size: 0.78em;
+  color: var(--text-muted);
+  font-family: var(--font-monospace);
+}
+
+.audit-recent-logs-empty {
+  padding: 20px 12px;
+  text-align: center;
+  color: var(--text-muted);
+}
+
+.audit-recent-logs-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--background-modifier-border);
+}
+
+.audit-recent-logs-page-info {
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+}

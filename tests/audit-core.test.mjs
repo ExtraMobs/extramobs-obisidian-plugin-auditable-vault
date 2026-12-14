@@ -117,6 +117,7 @@ let generateLocalDeviceIpns;
 let encodeRepoRoot;
 let verifyRepoRootBytes;
 let SyncChainManager;
+let SyncLogStore;
 let AuditController;
 let buildCommitGraph;
 let buildLinearTimeline;
@@ -181,6 +182,7 @@ export { CID } from "multiformats/cid";
 export { HybridChainAuth, generateChainSaltHex, generateLocalDeviceIpns } from ${JSON.stringify(join(projectRoot, "src/crypto/chain-auth.ts"))};
 export { encodeRepoRoot, verifyRepoRootBytes } from ${JSON.stringify(join(projectRoot, "src/ipld/repo-root.ts"))};
 export { SyncChainManager } from ${JSON.stringify(join(projectRoot, "src/sync/sync-chain-manager.ts"))};
+export { SyncLogStore } from ${JSON.stringify(join(projectRoot, "src/sync/sync-log-store.ts"))};
 export { AuditController } from ${JSON.stringify(join(projectRoot, "src/audit/audit-controller.ts"))};
 export { DraftQueue } from ${JSON.stringify(join(projectRoot, "src/audit/draft-queue.ts"))};
 export { AsyncSerialQueue } from ${JSON.stringify(join(projectRoot, "src/core/async-queue.ts"))};
@@ -232,6 +234,7 @@ export { computeLineDiff, computeDiffStats } from ${JSON.stringify(join(projectR
   encodeRepoRoot = loaded.encodeRepoRoot;
   verifyRepoRootBytes = loaded.verifyRepoRootBytes;
   SyncChainManager = loaded.SyncChainManager;
+  SyncLogStore = loaded.SyncLogStore;
   AuditController = loaded.AuditController;
   buildCommitGraph = loaded.buildCommitGraph;
   buildLinearTimeline = loaded.buildLinearTimeline;
@@ -2424,6 +2427,267 @@ describe("Encrypted PubSub Protocol (root_request, zero-loop convergence, file_r
 
     await managerA.disconnect();
     await managerB.disconnect();
+    await engineA.dispose();
+    await engineB.dispose();
+  });
+
+  it("propaga exclusao pelo peer recebedor (sem edicao local) e quando ambos editaram", async () => {
+    const ipnsA = "k51qzi5uqu5dh6b0deletebidir0000000000000000000000000000000001";
+    const ipnsB = "k51qzi5uqu5dh6b0deletebidir0000000000000000000000000000000002";
+    const net = createSharedMockNetwork();
+
+    const engineA = new DiskGitEngine({ storage: createInMemoryStorage(), deviceIpns: ipnsA });
+    const engineB = new DiskGitEngine({ storage: createInMemoryStorage(), deviceIpns: ipnsB });
+    await engineA.init();
+    await engineB.init();
+
+    const vaultA = new Map();
+    const vaultB = new Map();
+    const mkMockApp = (vaultMap) => ({
+      vault: {
+        adapter: { exists: async (p) => vaultMap.has(p) },
+        getAbstractFileByPath: (p) => (vaultMap.has(p) ? new MockTFile(p) : null),
+        read: async (file) => vaultMap.get(file.path),
+        modify: async (file, content) => vaultMap.set(file.path, content),
+        create: async (p, content) => {
+          vaultMap.set(p, content);
+          return new MockTFile(p);
+        },
+        delete: async (file) => {
+          vaultMap.delete(file.path);
+        },
+        createFolder: async () => {},
+      },
+    });
+
+    const controllerA = new AuditController(engineA, { cursors: {} }, async () => {}, 0);
+    const controllerB = new AuditController(engineB, { cursors: {} }, async () => {}, 0);
+    const matA = new VaultNoteMaterializer(mkMockApp(vaultA), engineA, controllerA);
+    const matB = new VaultNoteMaterializer(mkMockApp(vaultB), engineB, controllerB);
+
+    let deletedPathsOnA = [];
+    let deletedPathsOnB = [];
+    const managerA = new SyncChainManager(engineA, net.createTransport(engineA, "12D3KooWDA2"), {
+      onSyncApplied: async (evt) => {
+        if (evt.importResult.deletedPaths?.length) {
+          deletedPathsOnA = evt.importResult.deletedPaths;
+          await matA.deleteVaultFiles(evt.importResult.deletedPaths);
+        }
+        await matA.materializeActiveFiles(ipnsA);
+      },
+    });
+    const managerB = new SyncChainManager(engineB, net.createTransport(engineB, "12D3KooWDB2"), {
+      onSyncApplied: async (evt) => {
+        if (evt.importResult.deletedPaths?.length) {
+          deletedPathsOnB = evt.importResult.deletedPaths;
+          await matB.deleteVaultFiles(evt.importResult.deletedPaths);
+        }
+        await matB.materializeActiveFiles(ipnsB);
+      },
+    });
+
+    const salt = generateChainSaltHex();
+    await managerA.connect({ topic: "del-bidir", deviceIpns: ipnsA, deviceName: "PC", chainSaltHex: salt }, { password: "pw" });
+    await managerB.connect({ topic: "del-bidir", deviceIpns: ipnsB, deviceName: "Celular", chainSaltHex: salt }, { password: "pw" });
+
+    // Cenário 1: A cria Recebida.md, sincroniza para B; B NÃO edita e apaga Recebida.md no mesmo segundo Unix
+    await engineA.commitFile("Recebida.md", "criada em A", "init\n\nnote_created\nRecebida.md");
+    vaultA.set("Recebida.md", "criada em A");
+    await managerA.publishCurrentRoot();
+    for (let i = 0; i < 50 && !vaultB.has("Recebida.md"); i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.equal(vaultB.get("Recebida.md"), "criada em A");
+
+    const delResB = await engineB.deleteFile("Recebida.md");
+    assert.ok(delResB, "Peer recebedor sem branch local deve conseguir criar commit de exclusão");
+    vaultB.delete("Recebida.md");
+    assert.equal((await engineB.collectActiveVaultFiles(ipnsB)).length, 0);
+
+    await managerB.publishCurrentRoot();
+    for (let i = 0; i < 60 && vaultA.has("Recebida.md"); i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.deepEqual(deletedPathsOnA, ["Recebida.md"]);
+    assert.equal(vaultA.has("Recebida.md"), false);
+    assert.equal((await engineA.collectActiveVaultFiles(ipnsA)).length, 0);
+
+    for (let i = 0; i < 50; i++) {
+      const cidA = await engineA.getRootCidString();
+      const cidB = await engineB.getRootCidString();
+      if (cidA && cidA === cidB) break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.equal(await engineA.getRootCidString(), await engineB.getRootCidString());
+
+    // Cenário 2: Ambos A e B editam Conjunta.md -> A apaga -> não ressuscita em A e apaga em B
+    await engineA.commitFile("Conjunta.md", "versao A", "init\n\nnote_created\nConjunta.md");
+    vaultA.set("Conjunta.md", "versao A");
+    await managerA.publishCurrentRoot();
+    for (let i = 0; i < 50 && !vaultB.has("Conjunta.md"); i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    await engineB.commitFile("Conjunta.md", "versao B", "edit\n\nuser_edit\nConjunta.md");
+    vaultB.set("Conjunta.md", "versao B");
+    await managerB.publishCurrentRoot();
+    for (let i = 0; i < 60 && vaultA.get("Conjunta.md") !== "versao B"; i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    const delResA = await engineA.deleteFile("Conjunta.md");
+    assert.ok(delResA);
+    vaultA.delete("Conjunta.md");
+    assert.equal(
+      (await engineA.collectActiveVaultFiles(ipnsA)).length,
+      0,
+      "Excluir nota editada por ambos deve limpar refs de outros peers para não ressuscitar localmente"
+    );
+
+    await managerA.publishCurrentRoot();
+    for (let i = 0; i < 60 && vaultB.has("Conjunta.md"); i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.deepEqual(deletedPathsOnB, ["Conjunta.md"]);
+    assert.equal(vaultB.has("Conjunta.md"), false);
+    assert.equal((await engineB.collectActiveVaultFiles(ipnsB)).length, 0);
+
+    for (let i = 0; i < 50; i++) {
+      const cidA = await engineA.getRootCidString();
+      const cidB = await engineB.getRootCidString();
+      if (cidA && cidA === cidB) break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.equal(await engineA.getRootCidString(), await engineB.getRootCidString());
+
+    await managerA.disconnect();
+    await managerB.disconnect();
+    await engineA.dispose();
+    await engineB.dispose();
+  });
+
+  it("armazena logs locais da cadeia de sincronização em chunks paginados e registra operações", async () => {
+    const baseStorage = createInMemoryStorage();
+    const readFiles = [];
+    const spyStorage = {
+      exists: (p) => baseStorage.exists(p),
+      mkdir: (p) => baseStorage.mkdir(p),
+      readBinary: async (p) => {
+        readFiles.push(p);
+        return baseStorage.readBinary(p);
+      },
+      writeBinary: (p, data) => baseStorage.writeBinary(p, data),
+      remove: (p) => baseStorage.remove(p),
+      list: (d) => baseStorage.list(d),
+    };
+
+    const logStore = new SyncLogStore({
+      storage: spyStorage,
+      retentionDays: 7,
+      chunkSize: 2,
+    });
+
+    const nowMs = Date.UTC(2026, 11, 14, 15, 0, 0);
+    // Log antigo (9 dias atrás) deve ser expurgado
+    logStore.log({
+      timestampMs: nowMs - 9 * 86_400_000,
+      level: "info",
+      direction: "local",
+      operation: "old_op",
+      summary: "Antigo",
+    });
+    // 5 logs recentes em dias diferentes (chunkSize=2 cria múltiplos chunks)
+    for (let i = 1; i <= 5; i++) {
+      logStore.log({
+        timestampMs: nowMs - (6 - i) * 3_600_000,
+        level: i === 4 ? "warn" : "info",
+        direction: i % 2 === 0 ? "in" : "out",
+        operation: `op_${i}`,
+        summary: `Operação ${i}`,
+      });
+    }
+    await logStore.flush();
+    await logStore.pruneExpired(nowMs);
+
+    const listedAfterPrune = await baseStorage.list("");
+    assert.equal(
+      listedAfterPrune.files.some((f) => f.includes("2026-12-05")),
+      false,
+      "Chunk com mais de 7 dias deve ser removido"
+    );
+
+    // Página 1 (pageSize=2) deve ler apenas o chunk mais recente (sem carregar chunks anteriores)
+    readFiles.length = 0;
+    const p1 = await logStore.loadPage(1, 2, nowMs);
+    assert.equal(p1.page, 1);
+    assert.equal(p1.hasPrevPage, false);
+    assert.equal(p1.hasNextPage, true);
+    assert.deepEqual(
+      p1.items.map((x) => x.operation),
+      ["op_5", "op_4"]
+    );
+    assert.equal(readFiles.length, 2, "Deve ler apenas os 2 chunks finais para montar p1 e saber hasNextPage");
+
+    const p2 = await logStore.loadPage(2, 2, nowMs);
+    assert.equal(p2.hasPrevPage, true);
+    assert.equal(p2.hasNextPage, true);
+    assert.deepEqual(
+      p2.items.map((x) => x.operation),
+      ["op_3", "op_2"]
+    );
+
+    const p3 = await logStore.loadPage(3, 2, nowMs);
+    assert.equal(p3.hasPrevPage, true);
+    assert.equal(p3.hasNextPage, false);
+    assert.deepEqual(
+      p3.items.map((x) => x.operation),
+      ["op_1"]
+    );
+
+    // Integração real com SyncChainManager: connect, root_announce, sync_applied, peer_removed, disconnect
+    const ipnsA = "k51qzi5uqu5dh6b0synclog00000000000000000000000000000000000001";
+    const ipnsB = "k51qzi5uqu5dh6b0synclog00000000000000000000000000000000000002";
+    const net = createSharedMockNetwork();
+    const engineA = new DiskGitEngine({ storage: createInMemoryStorage(), deviceIpns: ipnsA });
+    const engineB = new DiskGitEngine({ storage: createInMemoryStorage(), deviceIpns: ipnsB });
+    await engineA.init();
+    await engineB.init();
+
+    const chainLogA = new SyncLogStore({ storage: createInMemoryStorage(), chunkSize: 10 });
+    const managerA = new SyncChainManager(
+      engineA,
+      net.createTransport(engineA, "12D3KooWDALog"),
+      {},
+      { logger: chainLogA }
+    );
+    const managerB = new SyncChainManager(
+      engineB,
+      net.createTransport(engineB, "12D3KooWDBLog")
+    );
+
+    const salt = generateChainSaltHex();
+    await managerA.connect({ topic: "log-test", deviceIpns: ipnsA, deviceName: "PC", chainSaltHex: salt }, { password: "pw" });
+    await managerB.connect({ topic: "log-test", deviceIpns: ipnsB, deviceName: "Celular", chainSaltHex: salt }, { password: "pw" });
+
+    await engineB.commitFile("LogNote.md", "ola", "init\n\nnote_created\nLogNote.md");
+    await managerB.publishCurrentRoot();
+    for (let i = 0; i < 40 && (await engineA.collectActiveVaultFiles(ipnsA)).length === 0; i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    await managerA.removePeer(ipnsB);
+    await managerA.disconnect();
+    await managerB.disconnect();
+    await chainLogA.flush();
+
+    const pageA = await chainLogA.loadPage(1, 50);
+    const ops = pageA.items.map((e) => e.operation);
+    assert.ok(ops.includes("connect"));
+    assert.ok(ops.includes("root_announce"));
+    assert.ok(ops.includes("sync_applied"));
+    assert.ok(ops.includes("peer_removed"));
+    assert.ok(ops.includes("disconnect"));
+
     await engineA.dispose();
     await engineB.dispose();
   });

@@ -25,6 +25,7 @@ import {
   parseInviteCode,
   type SyncChainInvite,
 } from "./invite-codec";
+import type { ISyncLogger, SyncLogDirection, SyncLogLevel } from "./sync-log-store";
 import type {
   ISyncTransport,
   SecurePubSubEnvelope,
@@ -123,16 +124,70 @@ export class SyncChainManager {
   private readonly ackedRemovals = new Set<string>();
   private readonly retryTimers = new Set<number>();
   private readonly createEnvelopeCodec: EnvelopeCodecFactory;
+  private readonly logger?: ISyncLogger;
 
   constructor(
     private readonly engine: DiskGitEngine,
     private readonly transport: ISyncTransport,
     private readonly events: SyncChainEvents = {},
-    options?: { createEnvelopeCodec?: EnvelopeCodecFactory }
+    options?: { createEnvelopeCodec?: EnvelopeCodecFactory; logger?: ISyncLogger }
   ) {
     this.createEnvelopeCodec =
       options?.createEnvelopeCodec ??
       ((auth, fingerprint) => new HybridEnvelopeCodec(auth, fingerprint));
+    this.logger = options?.logger;
+  }
+
+  private logOp(
+    level: SyncLogLevel,
+    direction: SyncLogDirection,
+    operation: string,
+    summary: string,
+    details?: string
+  ): void {
+    this.logger?.log({ level, direction, operation, summary, details });
+  }
+
+  private summarizeBody(body: PubSubMessageBody): { summary: string; details?: string } {
+    switch (body.type) {
+      case "root_announce":
+        return {
+          summary: `Anúncio de raiz (${body.deviceName || body.senderIpns.slice(0, 12)})`,
+          details: `CID: ${body.rootCid}`,
+        };
+      case "root_request":
+        return {
+          summary: `Pedido de raiz (${body.deviceName || body.senderIpns.slice(0, 12)})`,
+          details: body.knownRootCid ? `Conhecido: ${body.knownRootCid}` : undefined,
+        };
+      case "root_response":
+        return {
+          summary: `Resposta de raiz: ${body.status} (${body.deviceName || body.senderIpns.slice(0, 12)})`,
+          details: body.rootCid
+            ? `CID: ${body.rootCid}`
+            : body.errorMessage || undefined,
+        };
+      case "file_request":
+        return {
+          summary: `Pedido de nota: ${body.filePath}`,
+          details: body.branchCid ? `Branch CID: ${body.branchCid}` : undefined,
+        };
+      case "file_response":
+        return {
+          summary: `Resposta de nota: ${body.filePath}`,
+          details: `Branch CID: ${body.branchCid}`,
+        };
+      case "peer_removed":
+        return {
+          summary: `Remoção de dispositivo: ${body.targetIpns.slice(0, 16)}...`,
+          details: `Por: ${body.deviceName || body.senderIpns.slice(0, 12)}`,
+        };
+      case "peer_removed_ack":
+        return {
+          summary: `Confirmação de remoção (${body.deviceName || body.senderIpns.slice(0, 12)})`,
+          details: `Alvo: ${body.targetIpns.slice(0, 16)}... · já aplicado: ${body.alreadyApplied ? "sim" : "não"}`,
+        };
+    }
   }
 
   getStatus(): SyncTransportStatus {
@@ -231,7 +286,8 @@ export class SyncChainManager {
       });
 
       this.unsubscribePeerSub?.();
-      this.unsubscribePeerSub = this.transport.onPeerSubscribed(() => {
+      this.unsubscribePeerSub = this.transport.onPeerSubscribed((remotePeerId) => {
+        this.logOp("info", "in", "peer_subscribed", `Peer inscrito no canal: ${remotePeerId}`);
         void this.requestRootSync().catch(() => {});
         void this.publishCurrentRoot().catch(() => {});
       });
@@ -239,14 +295,23 @@ export class SyncChainManager {
       this.unsubscribeRootDiscovered?.();
       this.unsubscribeRootDiscovered =
         this.transport.onRemoteRootDiscovered?.((remoteRootCid) => {
+          this.logOp("info", "in", "root_discovered", `CID descoberto via DHT/IPNS`, remoteRootCid);
           this.enqueueRemoteCid(remoteRootCid);
         }) ?? null;
 
       this.events.onStatusChange?.(this.transport.getStatus());
+      this.logOp("info", "local", "connect", `Conectado ao canal "${cleanTopic}"`, `Dispositivo: ${config.deviceName || config.deviceIpns}`);
       await this.publishCurrentRoot();
       return auth.exportCredentials();
     } catch (err) {
       this.events.onStatusChange?.("error");
+      this.logOp(
+        "error",
+        "local",
+        "connect_error",
+        `Falha ao conectar no canal "${cleanTopic}"`,
+        err instanceof Error ? err.message : String(err)
+      );
       throw err;
     }
   }
@@ -272,6 +337,7 @@ export class SyncChainManager {
     this.chainFingerprint = null;
     this.engine.getIpldBridge().setAuth(null);
     this.events.onStatusChange?.("disconnected");
+    this.logOp("info", "local", "disconnect", "Desconectado da cadeia de sincronização");
   }
 
   async publishCurrentRoot(): Promise<string | null> {
@@ -401,6 +467,7 @@ export class SyncChainManager {
     if (!this.envelopeCodec) return null;
     const result = await this.envelopeCodec.open(envelope);
     if (!result.ok) {
+      this.logOp("warn", "in", "security_rejection", "Envelope PubSub rejeitado", result.reason);
       this.events.onSecurityRejection?.(result.reason, envelope.chainFingerprint);
       return null;
     }
@@ -410,11 +477,18 @@ export class SyncChainManager {
   private async publishSecureMessage(body: PubSubMessageBody): Promise<void> {
     const envelope = await this.sealEnvelope(body);
     await this.transport.publishEnvelope(envelope);
+    const info = this.summarizeBody(body);
+    this.logOp("info", "out", body.type, info.summary, info.details);
   }
 
   private async handleIncomingEnvelope(envelope: SecurePubSubEnvelope): Promise<void> {
     const body = await this.openEnvelope(envelope);
     if (!body || !this.config) return;
+
+    if (body.senderIpns !== this.config.deviceIpns) {
+      const info = this.summarizeBody(body);
+      this.logOp("info", "in", body.type, info.summary, info.details);
+    }
 
     if (body.senderIpns && body.senderIpns !== this.config.deviceIpns) {
       const bridge = this.engine.getIpldBridge();
@@ -528,6 +602,7 @@ export class SyncChainManager {
     const remoteCidStr = remoteCid.toString();
     const localCid = await this.engine.getRootCidString();
     if (localCid && localCid === remoteCidStr) {
+      this.logOp("info", "local", "sync_skipped", "Raiz remota já idêntica à local", remoteCidStr);
       return null;
     }
 
@@ -535,6 +610,7 @@ export class SyncChainManager {
     const verification = await verifyRepoRootBytes(rootBytes, this.auth);
     if (!verification.ok || !verification.root) {
       const reason = verification.reason ?? "Assinatura inválida.";
+      this.logOp("warn", "in", "security_rejection", "RepoRoot remoto rejeitado", `${reason} (${remoteCidStr})`);
       this.events.onSecurityRejection?.(reason, remoteCidStr);
       return null;
     }
@@ -589,6 +665,7 @@ export class SyncChainManager {
           void this.publishCurrentRoot().catch(() => {});
         }
       }
+      this.logOp("info", "local", "sync_skipped", "Sem novas refs ou peers no RepoRoot remoto", remoteCidStr);
       return null;
     }
 
@@ -617,6 +694,16 @@ export class SyncChainManager {
       blocksFetched,
       importResult,
     };
+
+    const { created, fastForwarded, bifurcated } = importResult.mergedRefs;
+    const deletedCount = importResult.deletedPaths?.length ?? 0;
+    this.logOp(
+      "info",
+      "in",
+      "sync_applied",
+      `Sincronização aplicada de ${event.deviceName} (${blocksFetched} bloco(s))`,
+      `CID: ${remoteCidStr} · criadas=${created.length}, ff=${fastForwarded.length}, bifurcadas=${bifurcated.length}, excluídas=${deletedCount}`
+    );
 
     await this.events.onSyncApplied?.(event);
 
@@ -764,6 +851,14 @@ export class SyncChainManager {
           await bridge.syncRoot();
         }
 
+        this.logOp(
+          "info",
+          "in",
+          "file_sync_applied",
+          `Nota sincronizada: ${resp.filePath} (${blocksFetched} bloco(s))`,
+          `De: ${resp.deviceName || resp.senderIpns.slice(0, 12)}`
+        );
+
         await this.events.onFileSyncApplied?.({
           filePath: resp.filePath,
           branchName: resp.branchName,
@@ -773,8 +868,14 @@ export class SyncChainManager {
           blocksFetched,
         });
       })
-      .catch(() => {
-        // erro transitório de peer ao baixar delta da branch
+      .catch((err) => {
+        this.logOp(
+          "warn",
+          "in",
+          "file_sync_error",
+          `Falha ao baixar delta da nota ${resp.filePath}`,
+          err instanceof Error ? err.message : String(err)
+        );
       });
   }
 
@@ -787,8 +888,15 @@ export class SyncChainManager {
       .then(async () => {
         await this.syncFromRemoteCid(remoteRootCid, senderMeta);
       })
-      .catch(() => {
+      .catch((err) => {
         if (attempt < RETRY_DELAYS_MS.length && this.transport.getStatus() === "connected") {
+          this.logOp(
+            "warn",
+            "in",
+            "sync_retry",
+            `Tentativa ${attempt + 1} falhou ao baixar CID; reagendando`,
+            `${remoteRootCid} · ${err instanceof Error ? err.message : String(err)}`
+          );
           if (attempt === 0) {
             void this.requestRootSync().catch(() => {});
           }
@@ -800,6 +908,14 @@ export class SyncChainManager {
             }
           }, delay) as unknown as number;
           this.retryTimers.add(timer);
+        } else {
+          this.logOp(
+            "error",
+            "in",
+            "sync_error",
+            `Falha definitiva ao sincronizar CID remoto`,
+            `${remoteRootCid} · ${err instanceof Error ? err.message : String(err)}`
+          );
         }
       });
   }

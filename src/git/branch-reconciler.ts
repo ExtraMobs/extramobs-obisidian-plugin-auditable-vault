@@ -117,9 +117,9 @@ export class TimestampMergeReconciler implements IBranchReconcileStrategy {
       const remaining: BranchEntry[] = [];
       let removedAny = false;
       for (const entry of activeEntries) {
-        const entrySha = editByBranch.get(entry.branchName) ?? entry.sha;
-        const isAnc = await objects.isAncestor(entrySha, latestDel.sha);
-        const entryTs = await objects.getCommitTimestampSec(entrySha);
+        const tipSha = entry.sha;
+        const isAnc = await objects.isAncestor(tipSha, latestDel.sha);
+        const entryTs = await objects.getCommitTimestampSec(tipSha);
         if (isAnc || latestDel.ts > entryTs) {
           await refs.deleteBranchRef(entry.branchName);
           if (editByBranch.has(entry.branchName)) {

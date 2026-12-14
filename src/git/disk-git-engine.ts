@@ -475,30 +475,58 @@ export class DiskGitEngine implements IGitAuditEngine {
 
   async deleteFile(vaultPath: string): Promise<BranchCommitResult | null> {
     return this.queue.enqueue(async () => {
-      const branches = await this.refs.listDeviceBranches(vaultPath, this.deviceIpns);
-      if (branches.length === 0) return null;
+      const allBranches = await this.refs.listBranches(vaultPath, this.deviceIpns);
+      if (allBranches.length === 0) return null;
 
-      const latest = branches[branches.length - 1];
+      const localIpns = this.deviceIpns ?? null;
+      const localBranches = allBranches.filter((b) => (b.deviceIpns ?? null) === localIpns);
+      const remoteBranches = allBranches.filter((b) => (b.deviceIpns ?? null) !== localIpns);
+
+      const latestLocal =
+        localBranches.length > 0 ? localBranches[localBranches.length - 1] : null;
+      const orderedBranches = latestLocal
+        ? [latestLocal, ...allBranches.filter((b) => b.name !== latestLocal.name)]
+        : allBranches;
+      const parentShas: string[] = [];
+      for (const b of orderedBranches) {
+        if (!parentShas.includes(b.tipSha)) {
+          parentShas.push(b.tipSha);
+        }
+      }
+
       const normalizedPath = normalizeVaultPath(vaultPath);
       const blobSha = await this.objects.writeBlob(`deleted: ${normalizedPath}\n`);
       const treeSha = await this.objects.writeTreeForSingleFile(".deleted", blobSha);
       const commitSha = await this.objects.writeCommit({
         treeSha,
-        parentShas: [latest.tipSha],
+        parentShas,
         authorName: this.authorName,
         authorEmail: this.authorEmail,
         message: formatCommitMessage("delete", "note_deleted", normalizedPath),
       });
 
       const ts = formatDeleteTimestamp();
-      for (const branch of branches) {
-        const tipSha = branch.name === latest.name ? commitSha : branch.tipSha;
-        const archivedName = formatArchivedBranchName(branch.name, ts);
-        await this.refs.createBranchAt(archivedName, tipSha);
-        await this.refs.deleteBranchRef(branch.name);
+      let archivedLatestName: string;
+
+      if (localBranches.length > 0 && latestLocal) {
+        for (const branch of localBranches) {
+          const tipSha = branch.name === latestLocal.name ? commitSha : branch.tipSha;
+          const archivedName = formatArchivedBranchName(branch.name, ts);
+          await this.refs.createBranchAt(archivedName, tipSha);
+          await this.refs.deleteBranchRef(branch.name);
+        }
+        archivedLatestName = formatArchivedBranchName(latestLocal.name, ts);
+      } else {
+        const baseLocalName = formatBranchName(vaultPath, 1, this.deviceIpns);
+        archivedLatestName = formatArchivedBranchName(baseLocalName, ts);
+        await this.refs.createBranchAt(archivedLatestName, commitSha);
       }
 
-      const archivedLatestName = formatArchivedBranchName(latest.name, ts);
+      for (const branch of remoteBranches) {
+        await this.refs.deleteBranchRef(branch.name);
+        await this.refs.clearEditPointer(vaultPath, branch.deviceIpns);
+      }
+
       await this.refs.pointHeadToBranch(archivedLatestName);
       await this.refs.clearEditPointer(vaultPath, this.deviceIpns);
       await this.ipld.syncRoot();
