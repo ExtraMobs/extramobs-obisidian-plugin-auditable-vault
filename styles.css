@@ -365,6 +365,12 @@
     grid-template-rows: minmax(180px, 38vh) minmax(200px, 1fr);
     max-height: 76vh;
   }
+
+  .audit-sync-peer-item {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 4px;
+  }
 }
 
 .audit-settings-section {
@@ -390,6 +396,7 @@
   font-family: var(--font-monospace);
   font-size: 0.85em;
   opacity: 0.9;
+  max-width: 100%;
 }
 
 .audit-sync-peers-list {
@@ -401,6 +408,7 @@
 
 .audit-sync-peer-item {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
@@ -412,12 +420,18 @@
 
 .audit-sync-peer-name {
   font-weight: 600;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .audit-sync-peer-ipns {
   font-family: var(--font-monospace);
   font-size: 0.8em;
   color: var(--text-muted);
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-all;
 }
 
 .audit-setup-choice-grid {
