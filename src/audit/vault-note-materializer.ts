@@ -23,6 +23,7 @@ export interface MaterializeResult {
   createdCount: number;
   updatedCount: number;
   conflicts: string[];
+  updatedFiles?: Array<{ vaultPath: string; content: string }>;
 }
 
 /**
@@ -41,15 +42,22 @@ export class VaultNoteMaterializer {
     let createdCount = 0;
     let updatedCount = 0;
     const conflicts: string[] = [];
+    const updatedFiles: Array<{ vaultPath: string; content: string }> = [];
 
     for (const item of activeFiles) {
       const outcome = await this.materializeItem(item, preferredDeviceIpns);
-      if (outcome.created) createdCount++;
-      if (outcome.updated) updatedCount++;
+      if (outcome.created) {
+        createdCount++;
+        updatedFiles.push({ vaultPath: item.vaultPath, content: item.content });
+      }
+      if (outcome.updated) {
+        updatedCount++;
+        updatedFiles.push({ vaultPath: item.vaultPath, content: item.content });
+      }
       if (outcome.conflict) conflicts.push(item.vaultPath);
     }
 
-    return { createdCount, updatedCount, conflicts };
+    return { createdCount, updatedCount, conflicts, updatedFiles };
   }
 
   async materializeSingleFile(
@@ -60,15 +68,17 @@ export class VaultNoteMaterializer {
     const activeFiles = await this.engine.collectActiveVaultFiles(preferredDeviceIpns);
     const item = activeFiles.find((f) => normalizeVaultPath(f.vaultPath) === target);
     if (!item) {
-      return { createdCount: 0, updatedCount: 0, conflicts: [] };
+      return { createdCount: 0, updatedCount: 0, conflicts: [], updatedFiles: [] };
     }
 
     const outcome = await this.materializeItem(item, preferredDeviceIpns);
+    const changed = outcome.updated || outcome.created;
     return {
       createdCount: outcome.created ? 1 : 0,
       updatedCount: outcome.updated ? 1 : 0,
       conflicts: outcome.conflict ? [item.vaultPath] : [],
-      updatedContent: outcome.updated || outcome.created ? item.content : undefined,
+      updatedFiles: changed ? [{ vaultPath: item.vaultPath, content: item.content }] : [],
+      updatedContent: changed ? item.content : undefined,
     };
   }
 
@@ -119,7 +129,26 @@ export class VaultNoteMaterializer {
     });
 
     if (!conflict) {
-      await this.controller.ensureFileTracked(item.vaultPath, item.content);
+      if (created || updated) {
+        await this.controller.syncExternalCursor(
+          item.vaultPath,
+          item.branchName,
+          item.commitSha,
+          item.content
+        );
+      } else {
+        const state = await this.controller.getFileAuditState(item.vaultPath);
+        if (state.activeCommitSha !== item.commitSha) {
+          await this.controller.syncExternalCursor(
+            item.vaultPath,
+            item.branchName,
+            item.commitSha,
+            item.content
+          );
+        } else {
+          await this.controller.ensureFileTracked(item.vaultPath, item.content);
+        }
+      }
     }
 
     return { created, updated, conflict };

@@ -172,7 +172,13 @@ export class DiskGitEngine implements IGitAuditEngine {
     return this.queue.enqueue(async () => {
       await this.ensureGitSkeleton();
       const { CID } = await import("multiformats/cid");
-      return this.ipld.applyImportedRoot(CID.parse(remoteRootCidString), blocksImported);
+      const res = await this.ipld.applyImportedRoot(CID.parse(remoteRootCidString), blocksImported);
+      const rebased = await this.autoRebaseConflictFreeBranchesInternal();
+      if (rebased.length > 0) {
+        const rootCid = await this.ipld.syncRoot();
+        return { ...res, rootCid };
+      }
+      return res;
     });
   }
 
@@ -182,9 +188,125 @@ export class DiskGitEngine implements IGitAuditEngine {
       const mergedRefs = await this.ipld.mergeRemoteRefs({
         [`refs/heads/${branchName}`]: tipSha,
       });
+      await this.autoRebaseConflictFreeBranchesInternal();
       await this.ipld.syncRoot();
       return mergedRefs;
     });
+  }
+
+  async autoRebaseConflictFreeBranches(preferredDeviceIpns?: string | null): Promise<string[]> {
+    return this.queue.enqueue(async () => {
+      const rebased = await this.autoRebaseConflictFreeBranchesInternal(preferredDeviceIpns);
+      if (rebased.length > 0) {
+        await this.ipld.syncRoot();
+      }
+      return rebased;
+    });
+  }
+
+  private async autoRebaseConflictFreeBranchesInternal(
+    preferredDeviceIpns?: string | null
+  ): Promise<string[]> {
+    const localIpns = preferredDeviceIpns?.trim() || this.deviceIpns;
+    const allRefs = await this.refs.listAllHeadRefs();
+
+    type BranchEntry = {
+      pathKey: string;
+      deviceIpns: string | null;
+      branchName: string;
+      sha: string;
+      seq: number;
+    };
+
+    const byPathKey = new Map<string, BranchEntry[]>();
+    const editByBranch = new Map<string, string>();
+
+    for (const [refName, sha] of Object.entries(allRefs)) {
+      if (!refName.startsWith("refs/heads/")) continue;
+      const branch = refName.slice("refs/heads/".length);
+      if (branch.startsWith("deleted-")) continue;
+
+      if (branch.startsWith(EDIT_BRANCH_PREFIX)) {
+        editByBranch.set(branch.slice(EDIT_BRANCH_PREFIX.length), sha);
+        continue;
+      }
+
+      const parsed = parseAuditBranchName(branch);
+      if (!parsed) continue;
+      const list = byPathKey.get(parsed.pathKey) ?? [];
+      list.push({
+        pathKey: parsed.pathKey,
+        deviceIpns: parsed.deviceIpns,
+        branchName: branch,
+        sha,
+        seq: parsed.sequence,
+      });
+      byPathKey.set(parsed.pathKey, list);
+    }
+
+    const rebased: string[] = [];
+
+    for (const entries of byPathKey.values()) {
+      // 1. Atualiza ponteiro edit_ se o tip da própria branch avançou sem conflito
+      for (const entry of entries) {
+        const editSha = editByBranch.get(entry.branchName);
+        if (editSha && editSha !== entry.sha && (await this.objects.isAncestor(editSha, entry.sha))) {
+          const resolved = await this.objects.readSingleMarkdownFileAtCommit(entry.sha);
+          if (resolved) {
+            await this.refs.setEditPointer(
+              resolved.vaultPath,
+              entry.branchName,
+              entry.sha,
+              entry.deviceIpns
+            );
+            editByBranch.set(entry.branchName, entry.sha);
+          }
+        }
+      }
+
+      if (!localIpns) continue;
+      const localBranches = entries
+        .filter((e) => e.deviceIpns === localIpns)
+        .sort((a, b) => b.seq - a.seq);
+      if (localBranches.length === 0) continue;
+
+      const localBest = localBranches[0];
+      const localEffectiveSha = editByBranch.get(localBest.branchName) ?? localBest.sha;
+
+      const remoteCandidates: string[] = [];
+      for (const entry of entries) {
+        if (entry.deviceIpns === localIpns) continue;
+        const remoteSha = editByBranch.get(entry.branchName) ?? entry.sha;
+        if (remoteSha === localEffectiveSha) continue;
+        if (await this.objects.isAncestor(localEffectiveSha, remoteSha)) {
+          remoteCandidates.push(remoteSha);
+        }
+      }
+
+      if (remoteCandidates.length === 0) continue;
+
+      let targetSha = remoteCandidates[0];
+      for (let i = 1; i < remoteCandidates.length; i++) {
+        const cand = remoteCandidates[i];
+        if (cand !== targetSha && (await this.objects.isAncestor(targetSha, cand))) {
+          targetSha = cand;
+        }
+      }
+
+      await this.refs.createBranchAt(localBest.branchName, targetSha);
+      const resolved = await this.objects.readSingleMarkdownFileAtCommit(targetSha);
+      if (resolved) {
+        await this.refs.setEditPointer(
+          resolved.vaultPath,
+          localBest.branchName,
+          targetSha,
+          localIpns
+        );
+      }
+      rebased.push(localBest.branchName);
+    }
+
+    return rebased;
   }
 
   async getFileSyncContext(vaultPath: string): Promise<FileSyncContext> {
@@ -395,7 +517,6 @@ export class DiskGitEngine implements IGitAuditEngine {
         });
 
         const chosen = list[0];
-        const distinctNamespaces = new Set(list.map((c) => c.deviceIpns ?? ""));
         const nsKey = chosen.deviceIpns
           ? `${chosen.deviceIpns}/${chosen.pathKey}`
           : chosen.pathKey;
@@ -405,12 +526,28 @@ export class DiskGitEngine implements IGitAuditEngine {
         const resolved = await this.objects.readSingleMarkdownFileAtCommit(commitSha);
         if (!resolved) continue;
 
+        let hasOtherDeviceVersions = false;
+        for (const other of list) {
+          if ((other.deviceIpns ?? "") === (chosen.deviceIpns ?? "")) continue;
+          const otherNsKey = other.deviceIpns
+            ? `${other.deviceIpns}/${other.pathKey}`
+            : other.pathKey;
+          const otherSha = editByNsPath.get(otherNsKey)?.sha ?? other.sha;
+          if (otherSha === commitSha) continue;
+          const otherIsAncestor = await this.objects.isAncestor(otherSha, commitSha);
+          const chosenIsAncestor = await this.objects.isAncestor(commitSha, otherSha);
+          if (!otherIsAncestor && !chosenIsAncestor) {
+            hasOtherDeviceVersions = true;
+            break;
+          }
+        }
+
         files.push({
           vaultPath: resolved.vaultPath,
           content: resolved.content,
           branchName,
           commitSha,
-          hasOtherDeviceVersions: distinctNamespaces.size > 1,
+          hasOtherDeviceVersions,
         });
       }
 

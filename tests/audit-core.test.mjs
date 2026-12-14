@@ -2134,4 +2134,99 @@ describe("Encrypted PubSub Protocol (root_request, zero-loop convergence, file_r
     await engineA.dispose();
     await engineB.dispose();
   });
+
+  it("auto-rebases conflict-free remote edits onto local branch and preserves real offline conflicts", async () => {
+    const ipnsA = generateLocalDeviceIpns();
+    const ipnsB = generateLocalDeviceIpns();
+    const net = createSharedMockNetwork();
+
+    const engineA = new DiskGitEngine({ storage: createInMemoryStorage(), deviceIpns: ipnsA });
+    const engineB = new DiskGitEngine({ storage: createInMemoryStorage(), deviceIpns: ipnsB });
+    await engineA.init();
+    await engineB.init();
+
+    const vaultA = new Map();
+    const vaultB = new Map();
+    const mkApp = (store) => ({
+      vault: {
+        adapter: { exists: async (p) => store.has(p) },
+        getAbstractFileByPath: (p) => (store.has(p) ? new MockTFile(p) : null),
+        read: async (file) => store.get(file.path),
+        modify: async (file, content) => {
+          store.set(file.path, content);
+        },
+        create: async (p, content) => {
+          store.set(p, content);
+          return new MockTFile(p);
+        },
+        createFolder: async () => {},
+      },
+    });
+
+    const controllerA = new AuditController(engineA, { cursors: {} }, async () => {}, 0);
+    const controllerB = new AuditController(engineB, { cursors: {} }, async () => {}, 0);
+    const matA = new VaultNoteMaterializer(mkApp(vaultA), engineA, controllerA);
+    const matB = new VaultNoteMaterializer(mkApp(vaultB), engineB, controllerB);
+
+    const managerA = new SyncChainManager(engineA, net.createTransport(engineA, "12D3KooWRA"));
+    const managerB = new SyncChainManager(engineB, net.createTransport(engineB, "12D3KooWRB"));
+
+    const salt = generateChainSaltHex();
+    await managerA.connect({ topic: "rebase-test", deviceIpns: ipnsA, deviceName: "PC", chainSaltHex: salt }, { password: "pw" });
+    await managerB.connect({ topic: "rebase-test", deviceIpns: ipnsB, deviceName: "Celular", chainSaltHex: salt }, { password: "pw" });
+
+    // 1. A cria Nota.md (v1) e sincroniza para B
+    vaultA.set("Nota.md", "v1");
+    await controllerA.ensureFileTracked("Nota.md", "v1");
+    await managerA.publishCurrentRoot();
+    for (let i = 0; i < 40 && (await engineB.collectActiveVaultFiles(ipnsB)).length === 0; i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    await matB.materializeActiveFiles(ipnsB);
+    assert.equal(vaultB.get("Nota.md"), "v1");
+
+    // 2. B edita Nota.md (v2) sobre v1 (sem conflito) e publica -> A faz rebase automático da sua branch local e atualiza cursor + arquivo
+    await controllerB.commitSnapshot("Nota.md", "v2", "edit\n\ngroup_closed");
+    await managerB.publishCurrentRoot();
+    for (let i = 0; i < 50; i++) {
+      const filesA = await engineA.collectActiveVaultFiles(ipnsA);
+      if (filesA.some((f) => f.content === "v2")) break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    const resMatA = await matA.materializeActiveFiles(ipnsA);
+    assert.equal(resMatA.conflicts.length, 0);
+    assert.equal(resMatA.updatedCount, 1);
+    assert.equal(vaultA.get("Nota.md"), "v2");
+    assert.deepEqual(resMatA.updatedFiles, [{ vaultPath: "Nota.md", content: "v2" }]);
+
+    const stateA = await controllerA.getFileAuditState("Nota.md");
+    const stateB = await controllerB.getFileAuditState("Nota.md");
+    assert.equal(stateA.activeCommitSha, stateB.activeCommitSha);
+
+    // 3. Edição concorrente divergente (conflito real): A e B editam v2 offline -> NÃO sobrescreve e preserva conflito
+    await managerA.disconnect();
+    await managerB.disconnect();
+    await controllerA.commitSnapshot("Nota.md", "v3-pc", "edit\n\ngroup_closed");
+    await controllerB.commitSnapshot("Nota.md", "v3-celular", "edit\n\ngroup_closed");
+    vaultA.set("Nota.md", "v3-pc");
+    vaultB.set("Nota.md", "v3-celular");
+
+    await managerA.connect({ topic: "rebase-test", deviceIpns: ipnsA, deviceName: "PC", chainSaltHex: salt }, { password: "pw" });
+    await managerB.connect({ topic: "rebase-test", deviceIpns: ipnsB, deviceName: "Celular", chainSaltHex: salt }, { password: "pw" });
+
+    for (let i = 0; i < 50; i++) {
+      const filesA = await engineA.collectActiveVaultFiles(ipnsA);
+      if (filesA[0]?.hasOtherDeviceVersions) break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    const conflictFilesA = await engineA.collectActiveVaultFiles(ipnsA);
+    assert.equal(conflictFilesA[0]?.hasOtherDeviceVersions, true);
+    await matA.materializeActiveFiles(ipnsA);
+    assert.equal(vaultA.get("Nota.md"), "v3-pc");
+
+    await managerA.disconnect();
+    await managerB.disconnect();
+    await engineA.dispose();
+    await engineB.dispose();
+  });
 });

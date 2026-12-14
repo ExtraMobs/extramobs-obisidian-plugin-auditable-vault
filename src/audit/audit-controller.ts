@@ -68,6 +68,26 @@ export class AuditController {
   }
 
   /**
+   * Atualiza o cursor local do `AuditController` quando um merge/rebase remoto sem conflito
+   * avança a branch da nota para um novo commit.
+   */
+  async syncExternalCursor(
+    vaultPath: string,
+    branchName: string,
+    commitSha: string,
+    content: string
+  ): Promise<void> {
+    const cutoffSeq = this.drafts.nextSeq();
+    this.drafts.clearStale(vaultPath, cutoffSeq);
+
+    return this.queue.enqueue(async () => {
+      this.drafts.clearStale(vaultPath, cutoffSeq);
+      this.clearOpenGroup(vaultPath);
+      await this.moveCursorTo(vaultPath, branchName, commitSha, content);
+    });
+  }
+
+  /**
    * Enfileira uma edição em tempo real com coalescing:
    * - 1ª edição do grupo cria o commit (ou bifurca se estiver em commit histórico)
    * - Edições subsequentes enquanto o grupo está aberto fazem `--amend`

@@ -126,6 +126,10 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
         const mat = await this.materializer.materializeActiveFiles(
           this.settings.syncChain.deviceIpns
         );
+        const nonConflictUpdates = (mat.updatedFiles ?? []).filter(
+          (f) => !mat.conflicts.includes(f.vaultPath)
+        );
+        await this.refreshOpenEditors(nonConflictUpdates);
         const hasVaultChanges =
           mat.createdCount > 0 || mat.updatedCount > 0 || mat.conflicts.length > 0;
         if (hasVaultChanges) {
@@ -154,17 +158,10 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
           evt.filePath,
           this.settings.syncChain.deviceIpns
         );
-        if (mat.updatedContent !== undefined && !mat.conflicts.includes(evt.filePath)) {
-          const activeView = this.app.workspace.getActiveViewOfType(MarkdownView);
-          if (activeView?.file?.path === evt.filePath) {
-            const cmView = this.getCmView(activeView);
-            if (cmView) {
-              await this.controller.withSuppressed(evt.filePath, () => {
-                replaceEditorContent(cmView, mat.updatedContent!);
-              });
-            }
-          }
-        }
+        const nonConflictUpdates = (mat.updatedFiles ?? []).filter(
+          (f) => !mat.conflicts.includes(f.vaultPath)
+        );
+        await this.refreshOpenEditors(nonConflictUpdates);
         const hasVaultChanges =
           mat.createdCount > 0 || mat.updatedCount > 0 || mat.conflicts.length > 0;
         if (hasVaultChanges) {
@@ -544,16 +541,20 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
               this.notifyBifurcation(branchName);
             }
           );
-          this.scheduleAutoSyncPublish(3_000);
+          this.scheduleAutoSyncPublish(600);
         },
         onGroupBoundary: (vaultPath, closedContent, nextContent) => {
           void this.handleGroupBoundary(vaultPath, closedContent, nextContent);
         },
         onNativeUndo: (vaultPath, beforeContent, afterContent) => {
-          void this.controller?.syncAfterNativeUndo(vaultPath, beforeContent, afterContent);
+          void this.controller
+            ?.syncAfterNativeUndo(vaultPath, beforeContent, afterContent)
+            .then(() => this.scheduleAutoSyncPublish(400));
         },
         onNativeRedo: (vaultPath, afterContent) => {
-          void this.controller?.syncAfterNativeRedo(vaultPath, afterContent);
+          void this.controller
+            ?.syncAfterNativeRedo(vaultPath, afterContent)
+            .then(() => this.scheduleAutoSyncPublish(400));
         },
       })
     );
@@ -712,7 +713,24 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
     }
   }
 
-  private scheduleAutoSyncPublish(delayMs = 1_200): void {
+  private async refreshOpenEditors(
+    updatedFiles: Array<{ vaultPath: string; content: string }>
+  ): Promise<void> {
+    if (!this.controller || updatedFiles.length === 0) return;
+    const byPath = new Map(updatedFiles.map((f) => [f.vaultPath, f.content]));
+    for (const leaf of this.app.workspace.getLeavesOfType("markdown")) {
+      if (!(leaf.view instanceof MarkdownView) || !leaf.view.file) continue;
+      const nextContent = byPath.get(leaf.view.file.path);
+      if (nextContent === undefined) continue;
+      const cmView = this.getCmView(leaf.view);
+      if (!cmView) continue;
+      await this.controller.withSuppressed(leaf.view.file.path, () => {
+        replaceEditorContent(cmView, nextContent);
+      });
+    }
+  }
+
+  private scheduleAutoSyncPublish(delayMs = 600): void {
     if (!this.settings.syncChain.enabled || this.syncManager?.getStatus() !== "connected") {
       return;
     }
@@ -721,11 +739,15 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
     }
     this.autoSyncTimer = window.setTimeout(() => {
       this.autoSyncTimer = null;
-      if (this.syncManager?.getStatus() === "connected") {
-        void this.syncManager.syncNow().catch(() => {
+      if (this.syncManager?.getStatus() !== "connected") return;
+      void (async () => {
+        try {
+          await this.controller?.waitForIdle();
+          await this.syncManager?.syncNow();
+        } catch {
           // erro transitório de rede P2P não interrompe edição local
-        });
-      }
+        }
+      })();
     }, delayMs);
   }
 
