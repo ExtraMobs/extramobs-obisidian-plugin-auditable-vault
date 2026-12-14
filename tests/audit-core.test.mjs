@@ -2391,6 +2391,14 @@ describe("Encrypted PubSub Protocol (root_request, zero-loop convergence, file_r
     assert.equal(selfRemovedEvent.removedByIpns, ipnsA);
     assert.equal(selfRemovedEvent.removedByDeviceName, "PC");
 
+    // 4. Mesmo após múltiplos commits, blocos RepoRoot recentes permanecem no blockstore para peers em trânsito
+    const prevCid = await engineA.getRootCidString();
+    await engineA.commitFile("Extra.md", "conteudo", "init\n\nnote_created\nExtra.md");
+    const nextCid = await engineA.getRootCidString();
+    assert.notEqual(prevCid, nextCid);
+    const { CID } = await import("multiformats/cid");
+    assert.equal(await engineA.getIpldBridge().getBlockstore().has(CID.parse(prevCid)), true);
+
     await managerA.disconnect();
     await managerB.disconnect();
     await engineA.dispose();

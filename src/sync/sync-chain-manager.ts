@@ -733,6 +733,9 @@ export class SyncChainManager {
       })
       .catch(() => {
         if (attempt < RETRY_DELAYS_MS.length && this.transport.getStatus() === "connected") {
+          if (attempt === 0) {
+            void this.requestRootSync().catch(() => {});
+          }
           const delay = RETRY_DELAYS_MS[attempt];
           const timer = globalThis.setTimeout(() => {
             this.retryTimers.delete(timer);

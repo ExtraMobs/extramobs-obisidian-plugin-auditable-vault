@@ -77,6 +77,7 @@ async function collectInputBytes(
  */
 export class GitIpldBlockstore implements IpldBlockstore {
   private readonly transform: IBlockTransform;
+  private readonly recentCborCache = new Map<string, Uint8Array>();
 
   constructor(
     private readonly objects: GitObjectStore,
@@ -84,6 +85,16 @@ export class GitIpldBlockstore implements IpldBlockstore {
     blockTransform?: IBlockTransform
   ) {
     this.transform = blockTransform ?? new NoopBlockTransform();
+  }
+
+  private rememberRecentCbor(cid: CID, rawBytes: Uint8Array): void {
+    const key = cid.toString();
+    this.recentCborCache.delete(key);
+    this.recentCborCache.set(key, new Uint8Array(rawBytes));
+    if (this.recentCborCache.size > 16) {
+      const oldest = this.recentCborCache.keys().next().value;
+      if (oldest) this.recentCborCache.delete(oldest);
+    }
   }
 
   cborRelPath(cid: CID): string {
@@ -97,6 +108,7 @@ export class GitIpldBlockstore implements IpldBlockstore {
       return this.objects.hasObject(sha);
     }
     if (cid.code === DAG_CBOR_CODEC) {
+      if (this.recentCborCache.has(cid.toString())) return true;
       return this.storage.exists(this.cborRelPath(cid));
     }
     return false;
@@ -116,12 +128,16 @@ export class GitIpldBlockstore implements IpldBlockstore {
     }
 
     if (cid.code === DAG_CBOR_CODEC) {
+      const cached = this.recentCborCache.get(cid.toString());
+      if (cached) return new Uint8Array(cached);
       const rel = this.cborRelPath(cid);
       if (!(await this.storage.exists(rel))) {
         throw new Error(`Bloco dag-cbor não encontrado: ${cid.toString()}`);
       }
       const stored = await this.storage.readBinary(rel);
-      return this.transform.decode(stored);
+      const decoded = await this.transform.decode(stored);
+      this.rememberRecentCbor(cid, decoded);
+      return decoded;
     }
 
     throw new Error(`Codec IPLD não suportado: 0x${cid.code.toString(16)}`);
@@ -149,6 +165,7 @@ export class GitIpldBlockstore implements IpldBlockstore {
         const encoded = await this.transform.encode(bytes);
         await this.storage.writeBinary(rel, encoded);
       }
+      this.rememberRecentCbor(cid, bytes);
       return cid;
     }
 
@@ -163,6 +180,7 @@ export class GitIpldBlockstore implements IpldBlockstore {
       return;
     }
     if (cid.code === DAG_CBOR_CODEC) {
+      this.recentCborCache.delete(cid.toString());
       await this.storage.remove(this.cborRelPath(cid));
     }
   }
