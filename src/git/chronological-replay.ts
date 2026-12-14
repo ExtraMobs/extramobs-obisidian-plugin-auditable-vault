@@ -190,8 +190,8 @@ export async function replayChronologicalOperations(
       if (parsedMsg.group === "delete" && parsedMsg.detail === "note_deleted") {
         let vaultPath = parsedMsg.context ? normalizeVaultPath(parsedMsg.context) : "";
         if (!vaultPath && info.parentShas && info.parentShas.length > 0) {
-          const prev = await objects.readSingleMarkdownFileAtCommit(info.parentShas[0]);
-          if (prev?.vaultPath) vaultPath = normalizeVaultPath(prev.vaultPath);
+          const prevPath = await objects.readSingleMarkdownPathAtCommit(info.parentShas[0]);
+          if (prevPath) vaultPath = normalizeVaultPath(prevPath);
         }
         const pathKey = vaultPath ? sanitizePathForRef(vaultPath) : cur.pathKey;
         commitsBySha.set(cur.sha, {
@@ -233,9 +233,9 @@ export async function replayChronologicalOperations(
             ? normalizeVaultPath(parsedMsg.context)
             : "";
         if (!vaultPath) {
-          const fromTree = await objects.readSingleMarkdownFileAtCommit(cur.sha);
-          if (fromTree?.vaultPath) {
-            vaultPath = normalizeVaultPath(fromTree.vaultPath);
+          const pathFromTree = await objects.readSingleMarkdownPathAtCommit(cur.sha);
+          if (pathFromTree) {
+            vaultPath = normalizeVaultPath(pathFromTree);
           }
         }
         vaultPath = vaultPath || cur.vaultPath;
@@ -317,10 +317,30 @@ export async function replayChronologicalOperations(
         prev.renameSha &&
         (await hasCommonAncestor(objects, op.sha, prev.renameSha))
       ) {
+        let finalEntry: VirtualEntry = prev;
+        const seenChain = new Set<string>([op.pathKey]);
+        while (
+          finalEntry.renamedToPathKey &&
+          !seenChain.has(finalEntry.renamedToPathKey)
+        ) {
+          seenChain.add(finalEntry.renamedToPathKey);
+          const nextEntry = virtualState.get(finalEntry.renamedToPathKey);
+          if (!nextEntry) break;
+          finalEntry = nextEntry;
+        }
+        const targetKey = finalEntry.alive
+          ? finalEntry.pathKey
+          : (finalEntry.renamedToPathKey ?? prev.renamedToPathKey);
+        const targetSha = finalEntry.alive
+          ? finalEntry.tipSha
+          : (finalEntry.renameSha ?? prev.renameSha);
+        const targetVaultPath = finalEntry.alive
+          ? finalEntry.vaultPath
+          : (finalEntry.renamedToVaultPath ?? prev.renamedToVaultPath ?? targetKey);
         pendingCrossMerges.push({
-          targetPathKey: prev.renamedToPathKey,
-          targetSha: prev.renameSha,
-          targetVaultPath: prev.renamedToVaultPath ?? prev.renamedToPathKey,
+          targetPathKey: targetKey,
+          targetSha,
+          targetVaultPath,
           sourceSha: op.sha,
         });
         supersededShas.add(op.sha);
@@ -478,10 +498,10 @@ export async function replayChronologicalOperations(
     } else {
       const editSha = editByBranch.get(branch.branchName);
       if (editSha && editSha !== branch.sha && supersededShas.has(editSha)) {
-        const fromTree = await objects.readSingleMarkdownFileAtCommit(branch.sha);
-        if (fromTree?.vaultPath) {
+        const pathFromTree = await objects.readSingleMarkdownPathAtCommit(branch.sha);
+        if (pathFromTree) {
           await refs.setEditPointer(
-            fromTree.vaultPath,
+            pathFromTree,
             branch.branchName,
             branch.sha,
             branch.deviceIpns
@@ -528,8 +548,8 @@ export async function replayChronologicalOperations(
       if (!parsed || parsed.sequence === 1) continue;
       const tipSha = await refs.tryResolveBranchTip(only.branchName);
       if (!tipSha) continue;
-      const fromTree = await objects.readSingleMarkdownFileAtCommit(tipSha);
-      const vaultPath = fromTree?.vaultPath ?? only.pathKey;
+      const pathFromTree = await objects.readSingleMarkdownPathAtCommit(tipSha);
+      const vaultPath = pathFromTree ?? only.pathKey;
       const canonicalName = formatBranchName(vaultPath, 1, only.deviceIpns);
       if (canonicalName !== only.branchName && !(await refs.tryResolveBranchTip(canonicalName))) {
         await refs.createBranchAt(canonicalName, tipSha);

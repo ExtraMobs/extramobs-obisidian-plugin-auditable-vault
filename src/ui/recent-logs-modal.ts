@@ -33,6 +33,7 @@ function formatLogTimestamp(ms: number): string {
 export class RecentLogsModal extends Modal {
   private currentPage = 1;
   private loading = false;
+  private closed = false;
   private listEl!: HTMLElement;
   private pageInfoEl!: HTMLElement;
   private prevBtn!: HTMLButtonElement;
@@ -47,6 +48,7 @@ export class RecentLogsModal extends Modal {
   }
 
   onOpen(): void {
+    this.closed = false;
     const { contentEl, modalEl } = this;
     modalEl.addClass("audit-recent-logs-modal");
     contentEl.empty();
@@ -99,6 +101,7 @@ export class RecentLogsModal extends Modal {
   }
 
   onClose(): void {
+    this.closed = true;
     this.contentEl.empty();
   }
 
@@ -119,9 +122,11 @@ export class RecentLogsModal extends Modal {
         pageNumber,
         this.options.pageSize ?? 25
       );
+      if (this.closed) return;
       this.currentPage = pageData.page;
       this.renderPageData(pageData);
     } catch (err) {
+      if (this.closed) return;
       this.listEl.empty();
       this.listEl.createDiv({
         cls: "audit-recent-logs-empty",

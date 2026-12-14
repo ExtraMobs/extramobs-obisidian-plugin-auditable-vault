@@ -35,23 +35,6 @@ export async function readStreamBytes(
   return out;
 }
 
-export function collectCids(value: unknown, out: CID[]): void {
-  if (!value || typeof value !== "object") return;
-  const maybeCid = CID.asCID(value);
-  if (maybeCid) {
-    out.push(maybeCid);
-    return;
-  }
-  if (Array.isArray(value)) {
-    for (const item of value) collectCids(item, out);
-    return;
-  }
-  if (value instanceof Uint8Array) return;
-  for (const prop of Object.values(value as Record<string, unknown>)) {
-    collectCids(prop, out);
-  }
-}
-
 export async function registerDirectBlockProtocols(
   node: Awaited<ReturnType<typeof createHelia>>,
   blockstore: IDagBlockstore

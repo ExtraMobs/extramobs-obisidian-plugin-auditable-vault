@@ -271,6 +271,19 @@ export class GitObjectStore {
     return this.findFirstMarkdownWithPath(treeMatch[1], "");
   }
 
+  /**
+   * Lê apenas o caminho relativo da nota `.md` presente em um commit sem descomprimir blobs.
+   */
+  async readSingleMarkdownPathAtCommit(commitSha: string): Promise<string | null> {
+    const commitText = await this.readCommitText(commitSha);
+    if (!commitText) return null;
+
+    const treeMatch = commitText.match(/^tree\s+([0-9a-f]{40})/m);
+    if (!treeMatch) return null;
+
+    return this.findFirstMarkdownPathInTree(treeMatch[1], "");
+  }
+
   async getParentCommit(commitSha: string): Promise<string | null> {
     const parents = await this.getCommitParents(commitSha);
     return parents.length > 0 ? parents[0] : null;
@@ -489,6 +502,23 @@ export class GitObjectStore {
       }
       if (entry.kind === "tree") {
         const nested = await this.findFirstMarkdownWithPath(entry.sha, nextPath);
+        if (nested !== null) return nested;
+      }
+    }
+    return null;
+  }
+
+  private async findFirstMarkdownPathInTree(
+    treeSha: string,
+    prefix: string
+  ): Promise<string | null> {
+    for (const entry of await this.readTreeEntries(treeSha)) {
+      const nextPath = prefix ? `${prefix}/${entry.name}` : entry.name;
+      if (entry.kind === "blob" && entry.name.toLowerCase().endsWith(".md")) {
+        return nextPath;
+      }
+      if (entry.kind === "tree") {
+        const nested = await this.findFirstMarkdownPathInTree(entry.sha, nextPath);
         if (nested !== null) return nested;
       }
     }

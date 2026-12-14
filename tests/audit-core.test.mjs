@@ -3194,4 +3194,117 @@ describe("Encrypted PubSub Protocol (root_request, zero-loop convergence, file_r
     await engineA.dispose();
     await engineB.dispose();
   });
+
+  it("preserva edição offline concorrente em nota com renomeação encadeada A->B->C", async () => {
+    const ipnsA = "k51qzi5uqu5dh6b0chainren00000000000000000000000000000000000001";
+    const ipnsB = "k51qzi5uqu5dh6b0chainren00000000000000000000000000000000000002";
+    const net = createSharedMockNetwork();
+
+    const engineA = new DiskGitEngine({ storage: createInMemoryStorage(), deviceIpns: ipnsA });
+    const engineB = new DiskGitEngine({ storage: createInMemoryStorage(), deviceIpns: ipnsB });
+    await engineA.init();
+    await engineB.init();
+
+    const vaultA = new Map();
+    const vaultB = new Map();
+    const mkMockApp = (vaultMap) => ({
+      vault: {
+        adapter: { exists: async (p) => vaultMap.has(p) },
+        getAbstractFileByPath: (p) => (vaultMap.has(p) ? new MockTFile(p) : null),
+        read: async (file) => vaultMap.get(file.path),
+        modify: async (file, content) => vaultMap.set(file.path, content),
+        create: async (p, content) => {
+          vaultMap.set(p, content);
+          return new MockTFile(p);
+        },
+        delete: async (file) => {
+          vaultMap.delete(file.path);
+        },
+        createFolder: async () => {},
+      },
+    });
+
+    const controllerA = new AuditController(engineA, { cursors: {} }, async () => {}, 0);
+    const controllerB = new AuditController(engineB, { cursors: {} }, async () => {}, 0);
+    const matA = new VaultNoteMaterializer(mkMockApp(vaultA), engineA, controllerA);
+    const matB = new VaultNoteMaterializer(mkMockApp(vaultB), engineB, controllerB);
+
+    const managerA = createGitSyncChainManager(engineA, net.createTransport(engineA, "12D3KooWChainA"), {
+      onSyncApplied: async (evt) => {
+        if (evt.importResult.deletedPaths?.length) {
+          await matA.deleteVaultFiles(evt.importResult.deletedPaths);
+        }
+        await matA.materializeActiveFiles(ipnsA);
+      },
+    });
+    const managerB = createGitSyncChainManager(engineB, net.createTransport(engineB, "12D3KooWChainB"), {
+      onSyncApplied: async (evt) => {
+        if (evt.importResult.deletedPaths?.length) {
+          await matB.deleteVaultFiles(evt.importResult.deletedPaths);
+        }
+        await matB.materializeActiveFiles(ipnsB);
+      },
+    });
+
+    const salt = generateChainSaltHex();
+    await managerA.connect({ topic: "chain-ren", deviceIpns: ipnsA, deviceName: "PC", chainSaltHex: salt }, { password: "pw" });
+    await managerB.connect({ topic: "chain-ren", deviceIpns: ipnsB, deviceName: "Celular", chainSaltHex: salt }, { password: "pw" });
+
+    // 1. A cria ChainA.md e sincroniza para B
+    await engineA.commitFile("ChainA.md", "v1", "init\n\nnote_created\nChainA.md");
+    vaultA.set("ChainA.md", "v1");
+    await managerA.publishCurrentRoot();
+    for (let i = 0; i < 40 && !vaultB.has("ChainA.md"); i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    const baseOnB = (await engineB.collectActiveVaultFiles(ipnsB)).find((f) => f.vaultPath === "ChainA.md");
+    assert.ok(baseOnB);
+
+    // 2. Offline: A renomeia ChainA -> ChainB -> ChainC; B edita ChainA com timestamp posterior
+    await managerA.disconnect();
+    await managerB.disconnect();
+
+    await engineA.renameFile("ChainA.md", "ChainB.md", "v1");
+    vaultA.delete("ChainA.md");
+    vaultA.set("ChainB.md", "v1");
+    await engineA.renameFile("ChainB.md", "ChainC.md", "v1");
+    vaultA.delete("ChainB.md");
+    vaultA.set("ChainC.md", "v1");
+
+    await new Promise((r) => setTimeout(r, 1100));
+    await engineB.commitFile("ChainA.md", "v2 offline", "edit\n\ngroup_closed", baseOnB.commitSha);
+    vaultB.set("ChainA.md", "v2 offline");
+
+    // 3. Ao reconectar, ChainC.md recebe "v2 offline" em ambos e nenhum arquivo antigo sobra
+    await managerA.connect({ topic: "chain-ren", deviceIpns: ipnsA, deviceName: "PC", chainSaltHex: salt }, { password: "pw" });
+    await managerB.connect({ topic: "chain-ren", deviceIpns: ipnsB, deviceName: "Celular", chainSaltHex: salt }, { password: "pw" });
+
+    for (let i = 0; i < 80; i++) {
+      const cidA = await engineA.getRootCidString();
+      const cidB = await engineB.getRootCidString();
+      if (
+        cidA &&
+        cidA === cidB &&
+        vaultA.get("ChainC.md") === "v2 offline" &&
+        vaultB.get("ChainC.md") === "v2 offline"
+      ) {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 25));
+    }
+
+    assert.equal(vaultA.has("ChainA.md"), false);
+    assert.equal(vaultA.has("ChainB.md"), false);
+    assert.equal(vaultB.has("ChainA.md"), false);
+    assert.equal(vaultB.has("ChainB.md"), false);
+    assert.equal(vaultA.get("ChainC.md"), "v2 offline");
+    assert.equal(vaultB.get("ChainC.md"), "v2 offline");
+    assert.equal(await engineA.getRootCidString(), await engineB.getRootCidString());
+
+    await managerA.disconnect();
+    await managerB.disconnect();
+    await engineA.dispose();
+    await engineB.dispose();
+  });
 });

@@ -160,7 +160,8 @@ export class SyncLogStore implements ISyncLogger {
 
   private async appendEntry(entry: SyncLogEntry): Promise<void> {
     const dateKey = formatUtcDateKey(entry.timestampMs);
-    if (dateKey !== this.activeDateKey) {
+    const dayChanged = dateKey !== this.activeDateKey;
+    if (dayChanged) {
       await this.loadLatestChunkForDate(dateKey);
     }
 
@@ -173,7 +174,9 @@ export class SyncLogStore implements ISyncLogger {
     const fileName = formatChunkFileName(this.activeDateKey, this.activeSeq);
     await this.storage.writeBinary(fileName, UTF8_ENCODER.encode(`${this.activeLines.join("\n")}\n`));
 
-    await this.pruneExpiredInternal(entry.timestampMs);
+    if (dayChanged) {
+      await this.pruneExpiredInternal(entry.timestampMs);
+    }
   }
 
   private async loadLatestChunkForDate(dateKey: string): Promise<void> {

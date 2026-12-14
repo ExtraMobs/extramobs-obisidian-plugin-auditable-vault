@@ -116,11 +116,36 @@ export class GitSyncStateAdapter implements ISyncStateAdapter<ImportCarResult> {
         localShasByNsKey.set(nsKey, list);
       }
 
+      const allLocalHeadShas: string[] = [];
+      for (const [refName, sha] of Object.entries(localRefs)) {
+        if (!refName.startsWith("refs/heads/")) continue;
+        const branch = refName.slice("refs/heads/".length);
+        if (branch.startsWith(EDIT_BRANCH_PREFIX)) continue;
+        if (!allLocalHeadShas.includes(sha)) {
+          allLocalHeadShas.push(sha);
+        }
+      }
+
       for (const [refName, remoteSha] of Object.entries(remoteRefs)) {
         const localSha = localRefs[refName];
         if (!localSha) {
-          remoteHasUpdates = true;
-          break;
+          let alreadyAncestral = false;
+          if (refName.startsWith("refs/heads/")) {
+            const branch = refName.slice("refs/heads/".length);
+            if (!branch.startsWith(EDIT_BRANCH_PREFIX) && !branch.startsWith("deleted-")) {
+              for (const localTip of allLocalHeadShas) {
+                if (localTip === remoteSha || (await objects.isAncestor(remoteSha, localTip))) {
+                  alreadyAncestral = true;
+                  break;
+                }
+              }
+            }
+          }
+          if (!alreadyAncestral) {
+            remoteHasUpdates = true;
+            break;
+          }
+          continue;
         }
         if (localSha === remoteSha || (await objects.isAncestor(remoteSha, localSha))) {
           continue;

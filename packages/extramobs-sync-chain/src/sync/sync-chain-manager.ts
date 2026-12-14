@@ -96,6 +96,25 @@ export type EnvelopeCodecFactory = (
 ) => IEnvelopeCodec;
 
 const RETRY_DELAYS_MS = [4_000, 10_000];
+const MAX_TRACKED_STATE_ENTRIES = 200;
+
+function setBoundedMapEntry<K, V>(map: Map<K, V>, key: K, value: V): void {
+  map.set(key, value);
+  while (map.size > MAX_TRACKED_STATE_ENTRIES) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
+function addBoundedSetEntry<T>(set: Set<T>, value: T): void {
+  set.add(value);
+  while (set.size > MAX_TRACKED_STATE_ENTRIES) {
+    const oldest = set.values().next().value;
+    if (oldest === undefined) break;
+    set.delete(oldest);
+  }
+}
 
 /**
  * Fachada de alto nível da Sync Chain:
@@ -290,8 +309,11 @@ export class SyncChainManager<TApplyResult = unknown> {
       this.unsubscribeRootDiscovered =
         this.transport.onRemoteRootDiscovered?.((remoteRootCid) => {
           const cooldownUntil = this.failedDiscoveredCids.get(remoteRootCid);
-          if (cooldownUntil && cooldownUntil > Date.now()) {
-            return;
+          if (cooldownUntil) {
+            if (cooldownUntil > Date.now()) {
+              return;
+            }
+            this.failedDiscoveredCids.delete(remoteRootCid);
           }
           this.logOp("info", "in", "root_discovered", `CID descoberto via DHT/IPNS`, remoteRootCid);
           this.enqueueRemoteCid(remoteRootCid, undefined, 0, "discovery");
@@ -555,7 +577,7 @@ export class SyncChainManager<TApplyResult = unknown> {
         }
         const ackKey = `${body.targetIpns}:${body.removedAt}`;
         if (!this.ackedRemovals.has(ackKey)) {
-          this.ackedRemovals.add(ackKey);
+          addBoundedSetEntry(this.ackedRemovals, ackKey);
           void this.publishSecureMessage({
             type: "peer_removed_ack",
             targetIpns: body.targetIpns,
@@ -634,7 +656,7 @@ export class SyncChainManager<TApplyResult = unknown> {
           inspection.localHasUpdatesForRemote &&
           this.announcedForRemote.get(remoteCidStr) !== localCid
         ) {
-          this.announcedForRemote.set(remoteCidStr, localCid);
+          setBoundedMapEntry(this.announcedForRemote, remoteCidStr, localCid);
           void this.publishCurrentRoot().catch(() => {});
         }
       }
@@ -686,7 +708,7 @@ export class SyncChainManager<TApplyResult = unknown> {
     await this.events.onSyncApplied?.(event);
 
     if (this.transport.getStatus() === "connected") {
-      this.announcedForRemote.set(remoteCidStr, newLocalCid);
+      setBoundedMapEntry(this.announcedForRemote, remoteCidStr, newLocalCid);
       void this.publishCurrentRoot().catch(() => {});
     }
 
@@ -880,7 +902,7 @@ export class SyncChainManager<TApplyResult = unknown> {
       .catch((err) => {
         this.inFlightRootCids.delete(cleanCid);
         if (source === "discovery") {
-          this.failedDiscoveredCids.set(cleanCid, Date.now() + 600_000);
+          setBoundedMapEntry(this.failedDiscoveredCids, cleanCid, Date.now() + 600_000);
           this.logOp(
             "warn",
             "in",

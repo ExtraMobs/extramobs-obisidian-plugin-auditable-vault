@@ -44,7 +44,6 @@ export {
 export {
   BLOCK_PROTOCOL,
   CAR_PROTOCOL,
-  collectCids,
   fetchBlockDirect,
   fetchDagViaCar,
   readStreamBytes,
