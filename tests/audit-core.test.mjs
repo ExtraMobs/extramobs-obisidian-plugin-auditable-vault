@@ -961,7 +961,18 @@ describe("Double native undo after parent fallback & sanitizeSettings & CM6 exte
     assert.equal(clean.syncChain.enabled, false);
     assert.equal(clean.syncChain.rememberCredentials, false);
     assert.equal(clean.syncChain.savedCredentials, null);
+    assert.equal(clean.syncChain.chainFingerprint, "");
     assert.equal("idleFlushMs" in clean, false);
+
+    const validFp = "A".repeat(64);
+    assert.equal(
+      sanitizeSettings({ syncChain: { chainFingerprint: validFp } }).syncChain.chainFingerprint,
+      validFp.toLowerCase()
+    );
+    assert.equal(
+      sanitizeSettings({ syncChain: { chainFingerprint: "invalido" } }).syncChain.chainFingerprint,
+      ""
+    );
   });
 
   it("translates real CM6 transactions into liveEdit, groupBoundary, undo, and redo hooks", () => {
@@ -1562,6 +1573,24 @@ describe("v0.0.3 Hybrid PQC (Ed25519 + ML-DSA-65), <IPNS>/... namespace, IBlockT
           { password: "senha-errada", expectedChainFingerprint: parsedInvite.chainFingerprint }
         ),
       /Senha incorreta/
+    );
+
+    // Defesa em profundidade: mesmo sem expectedChainFingerprint, desbloquear cadeia já assinada
+    // com senha errada deve falhar e preservar o ROOT_CID local intacto
+    const rootBeforeWrongUnlock = await engineB.getRootCidString();
+    await managerB.disconnect();
+    await assert.rejects(
+      () =>
+        managerB.connect(
+          { topic: parsedInvite.topic, deviceIpns: ipnsB, deviceName: "Celular" },
+          { password: "outra-senha-errada" }
+        ),
+      /Senha incorreta/
+    );
+    assert.equal(await engineB.getRootCidString(), rootBeforeWrongUnlock);
+    await managerB.connect(
+      { topic: parsedInvite.topic, deviceIpns: ipnsB, deviceName: "Celular" },
+      { password: "pw" }
     );
 
     // SYNC_REQUEST assinado faz PC publicar o último CID para o novo dispositivo

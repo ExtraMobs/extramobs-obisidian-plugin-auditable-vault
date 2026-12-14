@@ -17,6 +17,7 @@ import {
   readCurrentRootCid,
   readRepoRoot,
   repoRootRefsToShaMap,
+  verifyRepoRootBytes,
   type RepoRootPeer,
 } from "./repo-root";
 
@@ -106,6 +107,22 @@ export class IpldRepoBridge {
     if (current?.root.peers) {
       this.mergePeers(current.root.peers);
     }
+  }
+
+  /**
+   * Verifica se o `RepoRoot` atual em disco possui assinatura híbrida e se ela confere com `verifier`.
+   * Garante defesa em profundidade ao desbloquear uma cadeia existente mesmo sem `chainFingerprint` salvo.
+   */
+  async verifyCurrentSignedRoot(
+    verifier: IRootVerifier
+  ): Promise<{ hasSignedRoot: boolean; valid: boolean }> {
+    const current = await readRepoRoot(this.blockstore, this.storage);
+    if (!current || !current.root.signature) {
+      return { hasSignedRoot: false, valid: true };
+    }
+    const rawBytes = await this.blockstore.get(current.cid);
+    const check = await verifyRepoRootBytes(rawBytes, verifier);
+    return { hasSignedRoot: true, valid: check.ok };
   }
 
   async getRootCid(): Promise<CID | null> {

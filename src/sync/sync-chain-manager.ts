@@ -149,6 +149,10 @@ export class SyncChainManager {
     return this.auth !== null;
   }
 
+  getChainFingerprint(): string | null {
+    return this.chainFingerprint;
+  }
+
   async connect(
     config: SyncChainConfig,
     authInput: {
@@ -176,7 +180,15 @@ export class SyncChainManager {
       authInput.expectedChainFingerprint &&
       fingerprint !== authInput.expectedChainFingerprint
     ) {
-      throw new Error("Senha incorreta para este convite.");
+      throw new Error("Senha incorreta para esta cadeia.");
+    }
+
+    const bridge = this.engine.getIpldBridge();
+    if (!authInput.expectedChainFingerprint) {
+      const rootCheck = await bridge.verifyCurrentSignedRoot(auth);
+      if (rootCheck.hasSignedRoot && !rootCheck.valid) {
+        throw new Error("Senha incorreta para esta cadeia.");
+      }
     }
 
     this.auth = auth;
@@ -186,7 +198,6 @@ export class SyncChainManager {
       topic: cleanTopic,
     };
 
-    const bridge = this.engine.getIpldBridge();
     bridge.setAuth(auth);
     bridge.registerPeer({
       ipnsKey: config.deviceIpns,

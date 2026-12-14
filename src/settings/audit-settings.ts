@@ -16,6 +16,7 @@ export interface SyncChainSettings {
   enabled: boolean;
   autoConnect: boolean;
   topic: string;
+  chainFingerprint: string;
   deviceName: string;
   deviceIpns: string;
   rememberCredentials: boolean;
@@ -47,6 +48,7 @@ export const DEFAULT_SYNC_CHAIN_SETTINGS: SyncChainSettings = {
   enabled: false,
   autoConnect: false,
   topic: "obsidian-vault",
+  chainFingerprint: "",
   deviceName: "",
   deviceIpns: "",
   rememberCredentials: false,
@@ -96,6 +98,11 @@ function sanitizeSyncChainSettings(raw?: Partial<SyncChainSettings> | null): Syn
         ? raw.autoConnect
         : DEFAULT_SYNC_CHAIN_SETTINGS.autoConnect,
     topic: sanitizeSingleLine(raw?.topic, DEFAULT_SYNC_CHAIN_SETTINGS.topic),
+    chainFingerprint:
+      typeof raw?.chainFingerprint === "string" &&
+      /^[0-9a-f]{64}$/.test(raw.chainFingerprint.trim().toLowerCase())
+        ? raw.chainFingerprint.trim().toLowerCase()
+        : "",
     deviceName: sanitizeSingleLine(raw?.deviceName, ""),
     deviceIpns:
       typeof raw?.deviceIpns === "string" ? raw.deviceIpns.replace(/[\r\n]+/g, "").trim() : "",
@@ -429,16 +436,14 @@ export class AuditSettingTab extends PluginSettingTab {
 
     new Setting(section)
       .setName("Nome do canal")
-      .setDesc("Canal usado para escutar a sincronização em cadeia entre seus dispositivos.")
-      .addText((text) =>
-        text
-          .setPlaceholder(DEFAULT_SYNC_CHAIN_SETTINGS.topic)
-          .setValue(sync.topic)
-          .onChange(async (value) => {
-            sync.topic = value.trim() || DEFAULT_SYNC_CHAIN_SETTINGS.topic;
-            await this.host.saveSettings();
-          })
-      );
+      .setDesc(
+        "Canal vinculado à chave desta cadeia. Para usar outro canal, saia da cadeia e entre ou crie novamente."
+      )
+      .addText((text) => {
+        text.setValue(sync.topic);
+        text.inputEl.readOnly = true;
+        text.inputEl.addClass("audit-ipns-readonly");
+      });
 
     new Setting(section)
       .setName("Servidores de apoio (relays opcionais)")

@@ -249,6 +249,7 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
     sc.rememberCredentials = false;
     sc.savedCredentials = null;
     sc.topic = DEFAULT_SYNC_CHAIN_SETTINGS.topic;
+    sc.chainFingerprint = "";
     sc.relayMultiaddrs = [];
     sc.knownPeerEndpoints = [];
     this.ipldBridge?.setAuth(null);
@@ -261,6 +262,7 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
     const topic = sc.topic || "obsidian-vault";
     const auth = await HybridChainAuth.fromPassword(password, topic);
     const creds = auth.exportCredentials();
+    sc.chainFingerprint = await auth.getPublicKeyFingerprint();
     this.sessionChainCredentials = creds;
     this.ipldBridge?.setAuth(auth);
     if (sc.rememberCredentials) {
@@ -282,6 +284,7 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
   ): Promise<void> {
     if (!this.syncManager) throw new Error("SyncChainManager não inicializado.");
     const sc = this.settings.syncChain;
+    const expectedFp = expectedChainFingerprint || sc.chainFingerprint || undefined;
     const creds = await this.syncManager.connect(
       {
         topic: sc.topic,
@@ -295,13 +298,22 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
         password,
         savedCredentials:
           this.sessionChainCredentials ?? (sc.rememberCredentials ? sc.savedCredentials : null),
-        expectedChainFingerprint,
+        expectedChainFingerprint: expectedFp,
       }
     );
 
     this.sessionChainCredentials = creds;
+    let dirty = false;
+    const activeFp = this.syncManager.getChainFingerprint();
+    if (activeFp && !sc.chainFingerprint) {
+      sc.chainFingerprint = activeFp;
+      dirty = true;
+    }
     if (sc.rememberCredentials) {
       sc.savedCredentials = creds;
+      dirty = true;
+    }
+    if (dirty) {
       await this.savePluginData();
     }
     new Notice(`Sincronização conectada no canal "${sc.topic}".`);
@@ -349,12 +361,23 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
       if (!effectivePassword) return;
     }
 
-    // Valida a senha contra o fingerprint SHA-256 do convite antes de iniciar o Helia
+    // Valida senha ou credencial em cache contra o fingerprint SHA-256 antes de alterar estado/iniciar Helia
     if (effectivePassword) {
       const candidateAuth = await HybridChainAuth.fromPassword(effectivePassword, invite.topic);
       const candidateFp = await candidateAuth.getPublicKeyFingerprint();
       if (candidateFp !== invite.chainFingerprint) {
         throw new Error("Senha incorreta para este convite.");
+      }
+    } else {
+      const cached =
+        this.sessionChainCredentials ?? (sc.rememberCredentials ? sc.savedCredentials : null);
+      if (!cached) {
+        throw new Error("Informe a senha da cadeia para entrar.");
+      }
+      const candidateAuth = HybridChainAuth.fromSerializedCredentials(cached);
+      const candidateFp = await candidateAuth.getPublicKeyFingerprint();
+      if (candidateFp !== invite.chainFingerprint) {
+        throw new Error("Credencial salva não corresponde a este convite.");
       }
     }
 
@@ -382,6 +405,7 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
 
     sc.enabled = true;
     sc.topic = invite.topic;
+    sc.chainFingerprint = invite.chainFingerprint;
     if (topicChanged) {
       this.sessionChainCredentials = null;
       sc.savedCredentials = null;
