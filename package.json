@@ -31,6 +31,7 @@
     "@noble/post-quantum": "^0.8.0",
     "fflate": "^0.8.4",
     "helia": "^7.2.1",
+    "ipns": "^11.0.1",
     "multiformats": "^14.0.8"
   }
 }

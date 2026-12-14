@@ -1424,6 +1424,7 @@ describe("v0.0.3 Hybrid PQC (Ed25519 + ML-DSA-65), <IPNS>/... namespace, IBlockT
 
     // Rede mock compartilhada simulando GossipSub + Bitswap entre A e B
     const topicListeners = new Set();
+    const requestListeners = new Set();
     const peerSubListeners = new Set();
     const networkEngines = [engineA, engineB];
 
@@ -1456,9 +1457,18 @@ describe("v0.0.3 Hybrid PQC (Ed25519 + ML-DSA-65), <IPNS>/... namespace, IBlockT
             listener(ann);
           }
         },
+        async publishSyncRequest(req) {
+          for (const listener of requestListeners) {
+            listener(req);
+          }
+        },
         onAnnouncement(listener) {
           topicListeners.add(listener);
           return () => topicListeners.delete(listener);
+        },
+        onSyncRequest(listener) {
+          requestListeners.add(listener);
+          return () => requestListeners.delete(listener);
         },
         onPeerSubscribed(listener) {
           peerSubListeners.add(listener);
@@ -1489,10 +1499,13 @@ describe("v0.0.3 Hybrid PQC (Ed25519 + ML-DSA-65), <IPNS>/... namespace, IBlockT
       };
     };
 
+    const rejectionsA = [];
     const rejectionsB = [];
     const syncAppliedB = [];
 
-    const managerA = new SyncChainManager(engineA, createMockTransport(engineA, "12D3KooWPeerA"));
+    const managerA = new SyncChainManager(engineA, createMockTransport(engineA, "12D3KooWPeerA"), {
+      onSecurityRejection: (reason) => rejectionsA.push(reason),
+    });
     const managerB = new SyncChainManager(engineB, createMockTransport(engineB, "12D3KooWPeerB"), {
       onSecurityRejection: (reason, cid) => rejectionsB.push({ reason, cid }),
       onSyncApplied: (evt) => syncAppliedB.push(evt),
@@ -1516,29 +1529,85 @@ describe("v0.0.3 Hybrid PQC (Ed25519 + ML-DSA-65), <IPNS>/... namespace, IBlockT
     assert.equal((await engineB.collectActiveVaultFiles(ipnsB)).length, 0);
 
     // PC cria nota legítima e publica via GossipSub -> Celular valida, baixa delta e mescla
+    const prevAppliedCount = syncAppliedB.length;
     await engineA.commitFile("NotaSync.md", "ola celular!", "init: NotaSync.md\n\nnote_created");
     await managerA.syncNow();
-    await new Promise((r) => setTimeout(r, 30));
+    for (let i = 0; i < 50 && syncAppliedB.length === prevAppliedCount; i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
 
-    assert.equal(syncAppliedB.length >= 1, true);
+    assert.equal(syncAppliedB.length > prevAppliedCount, true);
     const filesOnB = await engineB.collectActiveVaultFiles(ipnsB);
     assert.equal(filesOnB.length, 1);
     assert.equal(filesOnB[0].vaultPath, "NotaSync.md");
     assert.equal(filesOnB[0].content, "ola celular!");
     assert.equal(managerB.getPeers().some((p) => p.deviceName === "PC"), true);
 
-    // Convite carrega peerId + multiaddrs para discagem direta fora da LAN
+    // Convite minimalista carrega apenas fingerprint SHA-256 (+ canal quando != obsidian-vault)
     const inviteCode = await managerA.getInviteCode();
+    assert.equal(inviteCode.startsWith("extramobs://"), true);
+    assert.equal(inviteCode.includes("@vault-teste"), true);
+    assert.equal(inviteCode.length < 90, true);
     const parsedInvite = SyncChainManager.parseInviteCode(inviteCode);
-    assert.equal(parsedInvite.peerId, "12D3KooWPeerA");
-    assert.deepEqual(parsedInvite.multiaddrs, ["/p2p-circuit/p2p/12D3KooWPeerA"]);
+    assert.equal(parsedInvite.version, 2);
+    assert.equal(parsedInvite.topic, "vault-teste");
+    assert.match(parsedInvite.chainFingerprint, /^[A-Za-z0-9_-]{40,48}$/);
+    const defaultTopicInvite = SyncChainManager.parseInviteCode(`extramobs://${parsedInvite.chainFingerprint}`);
+    assert.equal(defaultTopicInvite.topic, "obsidian-vault");
+
+    // Senha errada é rejeitada imediatamente pelo fingerprint antes de conectar
+    await assert.rejects(
+      () =>
+        managerB.connect(
+          { topic: parsedInvite.topic, deviceIpns: ipnsB, deviceName: "Celular" },
+          { password: "senha-errada", expectedChainFingerprint: parsedInvite.chainFingerprint }
+        ),
+      /Senha incorreta/
+    );
+
+    // SYNC_REQUEST assinado faz PC publicar o último CID para o novo dispositivo
+    await engineA.commitFile("NotaSyncRequest.md", "via sync_request", "init: NotaSyncRequest.md\n\nnote_created");
+    await managerB.requestLatestRoot();
+    for (let i = 0; i < 50; i++) {
+      const files = await engineB.collectActiveVaultFiles(ipnsB);
+      if (files.some((f) => f.vaultPath === "NotaSyncRequest.md")) break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    let filesAfterReq = await engineB.collectActiveVaultFiles(ipnsB);
+    assert.equal(filesAfterReq.some((f) => f.vaultPath === "NotaSyncRequest.md"), true);
+
+    // SYNC_REQUEST com fingerprint/assinatura adulterados é rejeitado
+    const prevRejectionsA = rejectionsA.length;
+    for (const cb of requestListeners) {
+      cb({
+        type: "sync_request",
+        chainFingerprint: "fingerprint_adulterado_0000000000000000000000",
+        senderIpns: "k51attacker",
+        deviceName: "Attacker",
+        timestamp: Date.now(),
+        nonce: "deadbeef",
+        signature: {
+          alg: "ed25519+ml-dsa-65",
+          ed25519PubKeyB64: "",
+          mlDsaPubKeyB64: "",
+          ed25519SigB64: "",
+          mlDsaSigB64: "",
+        },
+      });
+    }
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(rejectionsA.length > prevRejectionsA, true);
 
     // Re-anúncio automático quando um novo peer assina o canal GossipSub
     await engineA.commitFile("NotaAutoReannounce.md", "auto reannounce", "init: NotaAutoReannounce.md\n\nnote_created");
     for (const subCb of peerSubListeners) {
       subCb("12D3KooWPeerB");
     }
-    await new Promise((r) => setTimeout(r, 40));
+    for (let i = 0; i < 50; i++) {
+      const files = await engineB.collectActiveVaultFiles(ipnsB);
+      if (files.some((f) => f.vaultPath === "NotaAutoReannounce.md")) break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
     const filesAfterSub = await engineB.collectActiveVaultFiles(ipnsB);
     assert.equal(filesAfterSub.some((f) => f.vaultPath === "NotaAutoReannounce.md"), true);
 

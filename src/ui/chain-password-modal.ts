@@ -254,7 +254,7 @@ export class ChainSetupModal extends Modal {
     };
 
     new Setting(contentEl).setName("Código de convite").addText((text) => {
-      text.setPlaceholder("extramobs-sync://...").setValue(this.inviteCode);
+      text.setPlaceholder("extramobs://...").setValue(this.inviteCode);
       text.onChange((val) => {
         this.inviteCode = val;
       });
@@ -334,6 +334,76 @@ export class ConfirmLeaveChainModal extends Modal {
       this.settled = true;
       this.onResolve(false);
     }
+  }
+}
+
+export class ChainJoinProgressModal extends Modal {
+  private stageEl: HTMLElement | null = null;
+  private peerEl: HTMLElement | null = null;
+  private isOpen = false;
+  private stageText = "Validando convite e preparando nó P2P...";
+  private peerText = "Aguardando descoberta de dispositivos na rede IPFS...";
+
+  constructor(
+    app: App,
+    private readonly onContinueInBackground?: () => void
+  ) {
+    super(app);
+  }
+
+  onOpen(): void {
+    this.isOpen = true;
+    const { contentEl } = this;
+    contentEl.empty();
+
+    contentEl.createEl("h3", { text: "Sincronizando com a cadeia" });
+
+    const statusBox = contentEl.createDiv({ cls: "audit-join-progress-status" });
+    statusBox.createDiv({ cls: "audit-join-spinner" });
+
+    const textCol = statusBox.createDiv({ cls: "audit-join-progress-texts" });
+    this.stageEl = textCol.createEl("div", {
+      text: this.stageText,
+      cls: "audit-join-progress-stage",
+    });
+    this.peerEl = textCol.createEl("div", {
+      text: this.peerText,
+      cls: "audit-join-progress-peers",
+    });
+
+    new Setting(contentEl).addButton((btn) =>
+      btn.setButtonText("Continuar em segundo plano").onClick(() => {
+        this.close();
+        this.onContinueInBackground?.();
+      })
+    );
+  }
+
+  setStage(text: string): void {
+    this.stageText = text;
+    if (this.stageEl) {
+      this.stageEl.setText(text);
+    }
+  }
+
+  setPeerInfo(text: string): void {
+    this.peerText = text;
+    if (this.peerEl) {
+      this.peerEl.setText(text);
+    }
+  }
+
+  finish(): void {
+    if (this.isOpen) {
+      this.close();
+    }
+  }
+
+  onClose(): void {
+    this.isOpen = false;
+    this.stageEl = null;
+    this.peerEl = null;
+    this.contentEl.empty();
   }
 }
 

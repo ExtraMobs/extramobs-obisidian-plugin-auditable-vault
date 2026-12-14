@@ -32,7 +32,7 @@ import {
 import { SyncChainManager } from "./sync/sync-chain-manager";
 import type { SyncNetworkStats, SyncTransportStatus } from "./sync/sync-transport";
 import { AuditHistoryModal } from "./ui/audit-modal";
-import { promptChainPassword } from "./ui/chain-password-modal";
+import { ChainJoinProgressModal, promptChainPassword } from "./ui/chain-password-modal";
 
 function isMarkdownFile(file: unknown): file is TFile {
   return file instanceof TFile && file.extension.toLowerCase() === "md";
@@ -50,6 +50,12 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
   private sessionChainCredentials: SerializedChainCredentials | null = null;
   private autoSyncTimer: number | null = null;
   private lastActiveMdPath: string | null = null;
+  private activeJoinProgress: {
+    modal: ChainJoinProgressModal;
+    timer: number | null;
+    done: () => void;
+  } | null = null;
+  private settingTab: AuditSettingTab | null = null;
 
   getIpldBridge(): IpldRepoBridge | null {
     return this.ipldBridge;
@@ -124,6 +130,10 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
         new Notice(
           `Sincronização (${evt.deviceName}): ${mat.createdCount} criada(s), ${mat.updatedCount} atualizada(s)${conflictHint}.`
         );
+        if (this.activeJoinProgress) {
+          this.activeJoinProgress.done();
+        }
+        this.settingTab?.display();
       },
       onSecurityRejection: (reason) => {
         console.warn("Sincronização rejeitou pacote inválido:", reason);
@@ -266,7 +276,10 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
     }
   }
 
-  async connectSyncChain(password?: string): Promise<void> {
+  async connectSyncChain(
+    password?: string,
+    expectedChainFingerprint?: string
+  ): Promise<void> {
     if (!this.syncManager) throw new Error("SyncChainManager não inicializado.");
     const sc = this.settings.syncChain;
     const creds = await this.syncManager.connect(
@@ -282,6 +295,7 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
         password,
         savedCredentials:
           this.sessionChainCredentials ?? (sc.rememberCredentials ? sc.savedCredentials : null),
+        expectedChainFingerprint,
       }
     );
 
@@ -313,23 +327,8 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
       new Notice("Configure o nome do canal antes de gerar um convite.");
       return;
     }
-    // Garante config no manager mesmo antes de conectar
-    const invite = await this.syncManager.getInviteCode().catch(async () => {
-      const rootCid = await this.diskEngine?.getRootCidString();
-      const payload = {
-        version: 1,
-        topic: this.settings.syncChain.topic,
-        ipnsKey: this.settings.syncChain.deviceIpns,
-        deviceName: this.settings.syncChain.deviceName || "Obsidian",
-        rootCid: rootCid ?? null,
-        relayMultiaddrs: this.settings.syncChain.relayMultiaddrs,
-      };
-      const bytes = new TextEncoder().encode(JSON.stringify(payload));
-      let bin = "";
-      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-      const b64 = btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
-      return `extramobs-sync://${b64}`;
-    });
+
+    const invite = await this.syncManager.getInviteCode();
 
     if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
       await navigator.clipboard.writeText(invite);
@@ -350,41 +349,72 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
       if (!effectivePassword) return;
     }
 
+    // Valida a senha contra o fingerprint SHA-256 do convite antes de iniciar o Helia
+    if (effectivePassword) {
+      const candidateAuth = await HybridChainAuth.fromPassword(effectivePassword, invite.topic);
+      const candidateFp = await candidateAuth.getPublicKeyFingerprint();
+      if (candidateFp !== invite.chainFingerprint) {
+        throw new Error("Senha incorreta para este convite.");
+      }
+    }
+
+    this.activeJoinProgress?.done();
+    let timer: number | null = null;
+    const progressModal = new ChainJoinProgressModal(this.app, () => {
+      if (timer !== null) {
+        window.clearInterval(timer);
+        timer = null;
+      }
+      this.activeJoinProgress = null;
+      this.settingTab?.display();
+    });
+    const done = () => {
+      if (timer !== null) {
+        window.clearInterval(timer);
+        timer = null;
+      }
+      this.activeJoinProgress = null;
+      progressModal.finish();
+      this.settingTab?.display();
+    };
+    this.activeJoinProgress = { modal: progressModal, timer, done };
+    progressModal.open();
+
     sc.enabled = true;
     sc.topic = invite.topic;
     if (topicChanged) {
       this.sessionChainCredentials = null;
       sc.savedCredentials = null;
     }
-    if (invite.relayMultiaddrs.length > 0) {
-      sc.relayMultiaddrs = Array.from(
-        new Set([...sc.relayMultiaddrs, ...invite.relayMultiaddrs])
-      );
-    }
-    if (invite.peerId || (invite.multiaddrs && invite.multiaddrs.length > 0)) {
-      const existing = sc.knownPeerEndpoints.filter((p) => p.peerId !== invite.peerId);
-      existing.push({
-        ...(invite.peerId ? { peerId: invite.peerId } : {}),
-        ...(invite.multiaddrs && invite.multiaddrs.length > 0
-          ? { multiaddrs: invite.multiaddrs }
-          : {}),
-      });
-      sc.knownPeerEndpoints = existing;
-    }
     await this.savePluginData();
 
-    await this.connectSyncChain(effectivePassword);
-    await this.syncManager?.addPeer(invite.ipnsKey, invite.deviceName);
-    if (invite.peerId || (invite.multiaddrs && invite.multiaddrs.length > 0)) {
-      await this.syncManager?.dialRemotePeer(invite.peerId, invite.multiaddrs);
+    progressModal.setStage(`Conectando ao canal "${invite.topic}" na rede IPFS...`);
+    await this.connectSyncChain(effectivePassword, invite.chainFingerprint);
+    this.settingTab?.display();
+
+    progressModal.setStage("Solicitando último CID assinado no GossipSub...");
+    await this.syncManager?.requestLatestRoot().catch(() => {});
+
+    let elapsed = 0;
+    timer = window.setInterval(() => {
+      elapsed += 5;
+      const stats = this.getSyncNetworkStats();
+      progressModal.setPeerInfo(
+        `Rede IPFS: ${stats.connectedPeers} peer(s) · No canal: ${stats.channelSubscribers}`
+      );
+      if (elapsed >= 60) {
+        progressModal.setStage("Aguardando outros dispositivos ficarem online...");
+        if (timer !== null) {
+          window.clearInterval(timer);
+          timer = null;
+        }
+        return;
+      }
+      void this.syncManager?.requestLatestRoot().catch(() => {});
+    }, 5_000);
+    if (this.activeJoinProgress) {
+      this.activeJoinProgress.timer = timer;
     }
-    if (invite.rootCid) {
-      await this.syncManager?.syncFromRemoteCid(invite.rootCid, {
-        senderIpns: invite.ipnsKey,
-        deviceName: invite.deviceName,
-      });
-    }
-    new Notice(`Conectado à cadeia "${invite.topic}" com ${invite.deviceName}.`);
   }
 
   async clearSavedSyncCredentials(): Promise<void> {
@@ -516,7 +546,8 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
       })
     );
 
-    this.addSettingTab(new AuditSettingTab(this.app, this, this));
+    this.settingTab = new AuditSettingTab(this.app, this, this);
+    this.addSettingTab(this.settingTab);
   }
 
   private getActiveMarkdownFile(): TFile | null {

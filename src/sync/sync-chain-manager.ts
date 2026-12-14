@@ -1,25 +1,28 @@
 import { CID } from "multiformats/cid";
-import { HybridChainAuth, type SerializedChainCredentials } from "../crypto/chain-auth";
+import {
+  HybridChainAuth,
+  type RepoRootHybridSignature,
+  type SerializedChainCredentials,
+} from "../crypto/chain-auth";
 import type { DiskGitEngine } from "../git/disk-git-engine";
 import type { ImportCarResult } from "../ipld/ipld-repo-bridge";
 import { verifyRepoRootBytes, type RepoRootPeer } from "../ipld/repo-root";
 import type {
   ISyncTransport,
+  SerializedHybridSignature,
   SyncAnnouncement,
   SyncNetworkStats,
   SyncPeerEndpoint,
+  SyncRequestMessage,
   SyncTransportStatus,
 } from "./sync-transport";
 
+export const DEFAULT_SYNC_TOPIC = "obsidian-vault";
+
 export interface SyncChainInvite {
-  version: 1;
+  version: 2;
+  chainFingerprint: string;
   topic: string;
-  ipnsKey: string;
-  deviceName: string;
-  rootCid: string | null;
-  relayMultiaddrs: string[];
-  peerId?: string | null;
-  multiaddrs?: string[];
 }
 
 export interface SyncChainConfig {
@@ -45,26 +48,64 @@ export interface SyncChainEvents {
   onSecurityRejection?: (reason: string, rootCid: string) => void;
 }
 
-const INVITE_PREFIX = "extramobs-sync://";
+const INVITE_PREFIX = "extramobs://";
+const LEGACY_INVITE_PREFIX = "extramobs-sync://";
 const UTF8_ENCODER = new TextEncoder();
-const UTF8_DECODER = new TextDecoder("utf-8");
 
-function toBase64Url(bytes: Uint8Array): string {
+function toBase64(bytes: Uint8Array): string {
   let binary = "";
   for (let i = 0; i < bytes.length; i++) {
     binary += String.fromCharCode(bytes[i]);
   }
-  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+  return btoa(binary);
 }
 
-function fromBase64Url(str: string): Uint8Array {
-  const padded = str.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((str.length + 3) % 4);
-  const binary = atob(padded);
+function fromBase64(str: string): Uint8Array {
+  const binary = atob(str);
   const out = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) {
     out[i] = binary.charCodeAt(i);
   }
   return out;
+}
+
+function serializeSignature(sig: RepoRootHybridSignature): SerializedHybridSignature {
+  return {
+    alg: sig.alg,
+    ed25519PubKeyB64: toBase64(sig.ed25519PubKey),
+    mlDsaPubKeyB64: toBase64(sig.mlDsaPubKey),
+    ed25519SigB64: toBase64(sig.ed25519Sig),
+    mlDsaSigB64: toBase64(sig.mlDsaSig),
+  };
+}
+
+function deserializeSignature(sig: SerializedHybridSignature): RepoRootHybridSignature {
+  return {
+    alg: sig.alg as RepoRootHybridSignature["alg"],
+    ed25519PubKey: fromBase64(sig.ed25519PubKeyB64),
+    mlDsaPubKey: fromBase64(sig.mlDsaPubKeyB64),
+    ed25519Sig: fromBase64(sig.ed25519SigB64),
+    mlDsaSig: fromBase64(sig.mlDsaSigB64),
+  };
+}
+
+function buildSyncRequestPayload(
+  chainFingerprint: string,
+  senderIpns: string,
+  timestamp: number,
+  nonce: string
+): Uint8Array {
+  return UTF8_ENCODER.encode(`sync_request|${chainFingerprint}|${senderIpns}|${timestamp}|${nonce}`);
+}
+
+function randomNonceHex(): string {
+  const bytes = new Uint8Array(16);
+  globalThis.crypto.getRandomValues(bytes);
+  let hex = "";
+  for (let i = 0; i < bytes.length; i++) {
+    hex += bytes[i].toString(16).padStart(2, "0");
+  }
+  return hex;
 }
 
 /**
@@ -74,9 +115,12 @@ function fromBase64Url(str: string): Uint8Array {
  */
 export class SyncChainManager {
   private auth: HybridChainAuth | null = null;
+  private chainFingerprint: string | null = null;
   private config: SyncChainConfig | null = null;
   private unsubscribeAnnouncement: (() => void) | null = null;
+  private unsubscribeSyncRequest: (() => void) | null = null;
   private unsubscribePeerSub: (() => void) | null = null;
+  private unsubscribeRootDiscovered: (() => void) | null = null;
   private processingQueue: Promise<void> = Promise.resolve();
 
   constructor(
@@ -107,7 +151,11 @@ export class SyncChainManager {
 
   async connect(
     config: SyncChainConfig,
-    authInput: { password?: string; savedCredentials?: SerializedChainCredentials | null }
+    authInput: {
+      password?: string;
+      savedCredentials?: SerializedChainCredentials | null;
+      expectedChainFingerprint?: string;
+    }
   ): Promise<SerializedChainCredentials> {
     const cleanTopic = config.topic.trim();
     if (!cleanTopic) {
@@ -123,7 +171,16 @@ export class SyncChainManager {
       throw new Error("Informe a senha da cadeia para conectar.");
     }
 
+    const fingerprint = await auth.getPublicKeyFingerprint();
+    if (
+      authInput.expectedChainFingerprint &&
+      fingerprint !== authInput.expectedChainFingerprint
+    ) {
+      throw new Error("Senha incorreta para este convite.");
+    }
+
     this.auth = auth;
+    this.chainFingerprint = fingerprint;
     this.config = {
       ...config,
       topic: cleanTopic,
@@ -142,6 +199,8 @@ export class SyncChainManager {
     try {
       await this.transport.start({
         topic: cleanTopic,
+        chainFingerprint: fingerprint,
+        chainEd25519Seed: auth.getEd25519Seed(),
         relayMultiaddrs: config.relayMultiaddrs,
         bootstrapPeers: config.knownPeerEndpoints,
         nodePrivateKeyBase64: config.nodePrivateKeyBase64,
@@ -152,10 +211,21 @@ export class SyncChainManager {
         this.enqueueAnnouncement(ann);
       });
 
+      this.unsubscribeSyncRequest?.();
+      this.unsubscribeSyncRequest = this.transport.onSyncRequest((req) => {
+        void this.handleSyncRequest(req);
+      });
+
       this.unsubscribePeerSub?.();
       this.unsubscribePeerSub = this.transport.onPeerSubscribed(() => {
         void this.publishCurrentRoot().catch(() => {});
       });
+
+      this.unsubscribeRootDiscovered?.();
+      this.unsubscribeRootDiscovered =
+        this.transport.onRemoteRootDiscovered?.((remoteRootCid) => {
+          this.enqueueRemoteCid(remoteRootCid);
+        }) ?? null;
 
       this.events.onStatusChange?.(this.transport.getStatus());
       await this.publishCurrentRoot();
@@ -169,10 +239,15 @@ export class SyncChainManager {
   async disconnect(): Promise<void> {
     this.unsubscribeAnnouncement?.();
     this.unsubscribeAnnouncement = null;
+    this.unsubscribeSyncRequest?.();
+    this.unsubscribeSyncRequest = null;
     this.unsubscribePeerSub?.();
     this.unsubscribePeerSub = null;
+    this.unsubscribeRootDiscovered?.();
+    this.unsubscribeRootDiscovered = null;
     await this.transport.stop();
     this.auth = null;
+    this.chainFingerprint = null;
     this.engine.getIpldBridge().setAuth(null);
     this.events.onStatusChange?.("disconnected");
   }
@@ -190,8 +265,40 @@ export class SyncChainManager {
       deviceName: this.config.deviceName || "Obsidian",
       timestamp: Date.now(),
     });
+    void this.transport.publishChainRootPointer?.(rootStr).catch(() => {});
 
     return rootStr;
+  }
+
+  async requestLatestRoot(): Promise<void> {
+    if (
+      !this.config ||
+      !this.auth ||
+      !this.chainFingerprint ||
+      this.transport.getStatus() !== "connected"
+    ) {
+      return;
+    }
+
+    const timestamp = Date.now();
+    const nonce = randomNonceHex();
+    const payload = buildSyncRequestPayload(
+      this.chainFingerprint,
+      this.config.deviceIpns,
+      timestamp,
+      nonce
+    );
+    const sig = await this.auth.signPayload(payload);
+
+    await this.transport.publishSyncRequest({
+      type: "sync_request",
+      chainFingerprint: this.chainFingerprint,
+      senderIpns: this.config.deviceIpns,
+      deviceName: this.config.deviceName || "Obsidian",
+      timestamp,
+      nonce,
+      signature: serializeSignature(sig),
+    });
   }
 
   async syncNow(): Promise<string | null> {
@@ -209,50 +316,50 @@ export class SyncChainManager {
   }
 
   async getInviteCode(): Promise<string> {
-    if (!this.config) {
-      throw new Error("Configure o nome do canal antes de gerar um convite.");
+    if (!this.config || !this.auth) {
+      throw new Error("Conecte ou desbloqueie a cadeia antes de gerar um convite.");
     }
-    const rootCid = await this.engine.getRootCidString();
-    const invite: SyncChainInvite = {
-      version: 1,
-      topic: this.config.topic,
-      ipnsKey: this.config.deviceIpns,
-      deviceName: this.config.deviceName || "Obsidian",
-      rootCid,
-      relayMultiaddrs: this.config.relayMultiaddrs ?? [],
-      peerId: this.transport.getPeerId(),
-      multiaddrs: this.transport.getMultiaddrs(),
-    };
-    const encoded = toBase64Url(UTF8_ENCODER.encode(JSON.stringify(invite)));
-    return `${INVITE_PREFIX}${encoded}`;
+    const fingerprint =
+      this.chainFingerprint ?? (await this.auth.getPublicKeyFingerprint());
+    this.chainFingerprint = fingerprint;
+    if (this.config.topic === DEFAULT_SYNC_TOPIC) {
+      return `${INVITE_PREFIX}${fingerprint}`;
+    }
+    return `${INVITE_PREFIX}${fingerprint}@${encodeURIComponent(this.config.topic)}`;
   }
 
   static parseInviteCode(raw: string): SyncChainInvite {
     const trimmed = raw.trim();
-    const payload = trimmed.startsWith(INVITE_PREFIX)
+    if (trimmed.startsWith(LEGACY_INVITE_PREFIX)) {
+      throw new Error(
+        "Convite de versão anterior incompatível. Gere um novo convite no outro dispositivo."
+      );
+    }
+
+    const body = trimmed.startsWith(INVITE_PREFIX)
       ? trimmed.slice(INVITE_PREFIX.length)
       : trimmed;
-    const decoded = JSON.parse(UTF8_DECODER.decode(fromBase64Url(payload))) as Partial<SyncChainInvite>;
-    if (
-      !decoded ||
-      decoded.version !== 1 ||
-      typeof decoded.topic !== "string" ||
-      typeof decoded.ipnsKey !== "string" ||
-      typeof decoded.deviceName !== "string"
-    ) {
+    if (!body) {
       throw new Error("Código de convite da cadeia de sincronização inválido.");
     }
+
+    const atIdx = body.indexOf("@");
+    const fp = atIdx >= 0 ? body.slice(0, atIdx).trim() : body.trim();
+    const rawTopic = atIdx >= 0 ? body.slice(atIdx + 1).trim() : "";
+
+    if (!/^[A-Za-z0-9_-]{40,48}$/.test(fp)) {
+      throw new Error("Código de convite inválido.");
+    }
+
+    const topic = rawTopic ? decodeURIComponent(rawTopic).trim() : DEFAULT_SYNC_TOPIC;
+    if (!topic) {
+      throw new Error("Canal do convite inválido.");
+    }
+
     return {
-      version: 1,
-      topic: decoded.topic,
-      ipnsKey: decoded.ipnsKey,
-      deviceName: decoded.deviceName,
-      rootCid: typeof decoded.rootCid === "string" ? decoded.rootCid : null,
-      relayMultiaddrs: Array.isArray(decoded.relayMultiaddrs) ? decoded.relayMultiaddrs : [],
-      peerId: typeof decoded.peerId === "string" ? decoded.peerId : null,
-      multiaddrs: Array.isArray(decoded.multiaddrs)
-        ? decoded.multiaddrs.filter((m): m is string => typeof m === "string")
-        : [],
+      version: 2,
+      chainFingerprint: fp,
+      topic,
     };
   }
 
@@ -308,6 +415,54 @@ export class SyncChainManager {
 
     await this.events.onSyncApplied?.(event);
     return event;
+  }
+
+  private async handleSyncRequest(req: SyncRequestMessage): Promise<void> {
+    if (!this.auth || !this.chainFingerprint || !this.config) return;
+    if (req.senderIpns === this.config.deviceIpns) return;
+
+    if (req.chainFingerprint !== this.chainFingerprint) {
+      this.events.onSecurityRejection?.(
+        "Solicitação SYNC_REQUEST com fingerprint incompatível.",
+        req.chainFingerprint
+      );
+      return;
+    }
+
+    try {
+      const payload = buildSyncRequestPayload(
+        req.chainFingerprint,
+        req.senderIpns,
+        req.timestamp,
+        req.nonce
+      );
+      const sig = deserializeSignature(req.signature);
+      const valid = await this.auth.verifyPayload(payload, sig);
+      if (!valid) {
+        this.events.onSecurityRejection?.(
+          "Solicitação SYNC_REQUEST com assinatura híbrida inválida.",
+          req.chainFingerprint
+        );
+        return;
+      }
+
+      await this.publishCurrentRoot();
+    } catch {
+      this.events.onSecurityRejection?.(
+        "Solicitação SYNC_REQUEST malformada.",
+        req.chainFingerprint
+      );
+    }
+  }
+
+  private enqueueRemoteCid(remoteRootCid: string): void {
+    this.processingQueue = this.processingQueue
+      .then(async () => {
+        await this.syncFromRemoteCid(remoteRootCid);
+      })
+      .catch(() => {
+        // evita travar a fila por erro transitório de peer
+      });
   }
 
   private enqueueAnnouncement(ann: SyncAnnouncement): void {

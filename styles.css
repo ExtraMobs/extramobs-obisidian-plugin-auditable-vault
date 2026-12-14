@@ -426,3 +426,40 @@
   padding: 10px 14px;
   margin-bottom: 12px;
 }
+
+.audit-join-progress-status {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 14px;
+  margin: 12px 0 16px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 8px;
+  background: var(--background-secondary);
+}
+
+.audit-join-spinner {
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  border: 2px solid var(--background-modifier-border);
+  border-top-color: var(--interactive-accent);
+  animation: audit-spin 0.9s linear infinite;
+}
+
+@keyframes audit-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.audit-join-progress-stage {
+  font-weight: 600;
+  margin-bottom: 4px;
+}
+
+.audit-join-progress-peers {
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+}

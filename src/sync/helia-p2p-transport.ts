@@ -1,10 +1,20 @@
 import { gossipsub } from "@chainsafe/libp2p-gossipsub";
+import {
+  delegatedRoutingV1HttpApiClient,
+  type DelegatedRoutingV1HttpApiClient,
+} from "@helia/delegated-routing-v1-http-api-client";
 import { libp2pDefaults } from "@helia/libp2p";
 import * as dagCbor from "@ipld/dag-cbor";
-import { generateKeyPair, privateKeyFromProtobuf, privateKeyToProtobuf } from "@libp2p/crypto/keys";
-import { peerIdFromString } from "@libp2p/peer-id";
+import {
+  generateKeyPair,
+  generateKeyPairFromSeed,
+  privateKeyFromProtobuf,
+  privateKeyToProtobuf,
+} from "@libp2p/crypto/keys";
+import { peerIdFromPrivateKey, peerIdFromString } from "@libp2p/peer-id";
 import { multiaddr } from "@multiformats/multiaddr";
 import { createHelia } from "helia";
+import { createIPNSRecord, marshalIPNSRecord, unmarshalIPNSRecord } from "ipns";
 import { CID } from "multiformats/cid";
 import * as rawCodec from "multiformats/codecs/raw";
 import { sha256 } from "multiformats/hashes/sha2";
@@ -16,16 +26,74 @@ import type {
   SyncAnnouncementListener,
   SyncNetworkStats,
   SyncPeerSubscribedListener,
+  SyncRequestListener,
+  SyncRequestMessage,
+  SyncRootDiscoveredListener,
   SyncTransportStartConfig,
   SyncTransportStatus,
 } from "./sync-transport";
 
 const UTF8_ENCODER = new TextEncoder();
 const UTF8_DECODER = new TextDecoder("utf-8");
-const DISCOVERY_INTERVAL_MS = 35_000;
+const DISCOVERY_INTERVAL_MS = 25_000;
+const IPNS_RECORD_LIFETIME_MS = 6 * 60 * 60 * 1000;
+const DELEGATED_ROUTING_URL = "https://delegated-ipfs.dev";
 
-function topicChannel(topic: string): string {
-  return `/extramobs/sync/${topic.trim()}`;
+function topicChannel(topic: string, chainFingerprint?: string): string {
+  const clean = topic.trim();
+  return chainFingerprint
+    ? `/extramobs/sync/${clean}/${chainFingerprint.slice(0, 16)}`
+    : `/extramobs/sync/${clean}`;
+}
+
+function createSilentLogger() {
+  const noop = () => {};
+  const logger = Object.assign(noop, {
+    trace: noop,
+    debug: noop,
+    info: noop,
+    warn: noop,
+    error: noop,
+    enabled: false,
+  });
+  return { forComponent: () => logger };
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => globalThis.setTimeout(resolve, ms));
+}
+
+type ChainIpnsKey = unknown;
+
+async function deriveChainRoutingIdentity(
+  chainEd25519Seed: Uint8Array,
+  purpose: string
+): Promise<{ privateKey: ChainIpnsKey; libp2pCid: CID }> {
+  const prefix = UTF8_ENCODER.encode(`extramobs-ipns-${purpose}:`);
+  const input = new Uint8Array(prefix.byteLength + chainEd25519Seed.byteLength);
+  input.set(prefix, 0);
+  input.set(chainEd25519Seed, prefix.byteLength);
+  const digest = await sha256.digest(input);
+  const privateKey = await generateKeyPairFromSeed("Ed25519", digest.digest.slice(0, 32));
+  const libp2pCid = (peerIdFromPrivateKey(privateKey as never) as { toCID: () => CID }).toCID();
+  return { privateKey, libp2pCid };
+}
+
+function extractPeerIdFromMultiaddr(addr: string): string | null {
+  const match = addr.match(/\/p2p\/([^/]+)$/);
+  return match ? match[1] : null;
+}
+
+function pickBestPublicMultiaddr(addrs: string[], ownPeerId: string | null): string | null {
+  const circuit = addrs.find((a) => a.includes("/p2p-circuit") && !a.includes("127.0.0.1"));
+  if (circuit) return circuit;
+  const webrtc = addrs.find((a) => a.includes("/webrtc") && !a.includes("127.0.0.1"));
+  if (webrtc) return webrtc;
+  const nonLocal = addrs.find(
+    (a) => !a.includes("127.0.0.1") && !a.includes("/ip4/192.168.") && !a.includes("/ip4/10.")
+  );
+  if (nonLocal) return nonLocal;
+  return ownPeerId ? `/p2p/${ownPeerId}` : null;
 }
 
 function toBase64(bytes: Uint8Array): string {
@@ -85,8 +153,13 @@ export class HeliaP2pTransport implements ISyncTransport {
   private subscribedTopic: string | null = null;
   private channelCid: CID | null = null;
   private discoveryTimer: number | null = null;
+  private delegatedClient: DelegatedRoutingV1HttpApiClient | null = null;
+  private presenceIdentity: { privateKey: ChainIpnsKey; libp2pCid: CID } | null = null;
+  private rootIdentity: { privateKey: ChainIpnsKey; libp2pCid: CID } | null = null;
   private readonly listeners = new Set<SyncAnnouncementListener>();
+  private readonly requestListeners = new Set<SyncRequestListener>();
   private readonly peerSubListeners = new Set<SyncPeerSubscribedListener>();
+  private readonly rootDiscoveredListeners = new Set<SyncRootDiscoveredListener>();
   private messageHandler: ((evt: Event) => void) | null = null;
   private subscriptionHandler: ((evt: Event) => void) | null = null;
 
@@ -135,10 +208,24 @@ export class HeliaP2pTransport implements ISyncTransport {
     };
   }
 
+  onSyncRequest(listener: SyncRequestListener): () => void {
+    this.requestListeners.add(listener);
+    return () => {
+      this.requestListeners.delete(listener);
+    };
+  }
+
   onPeerSubscribed(listener: SyncPeerSubscribedListener): () => void {
     this.peerSubListeners.add(listener);
     return () => {
       this.peerSubListeners.delete(listener);
+    };
+  }
+
+  onRemoteRootDiscovered(listener: SyncRootDiscoveredListener): () => void {
+    this.rootDiscoveredListeners.add(listener);
+    return () => {
+      this.rootDiscoveredListeners.delete(listener);
     };
   }
 
@@ -183,7 +270,7 @@ export class HeliaP2pTransport implements ISyncTransport {
     }
 
     this.status = "connecting";
-    const channel = topicChannel(config.topic);
+    const channel = topicChannel(config.topic, config.chainFingerprint);
 
     let createdNode: Awaited<ReturnType<typeof createHelia>> | null = null;
     try {
@@ -216,9 +303,31 @@ export class HeliaP2pTransport implements ISyncTransport {
       this.subscribedTopic = channel;
 
       const channelHash = await sha256.digest(
-        UTF8_ENCODER.encode(`extramobs-sync-channel:${config.topic.trim()}`)
+        UTF8_ENCODER.encode(
+          `extramobs-sync-channel:${config.topic.trim()}:${config.chainFingerprint ?? ""}`
+        )
       );
       this.channelCid = CID.createV1(rawCodec.code, channelHash);
+
+      if (!config.disableDiscovery) {
+        const client = delegatedRoutingV1HttpApiClient({
+          url: DELEGATED_ROUTING_URL,
+          cacheTTL: 0,
+        })({ logger: createSilentLogger() as never });
+        await client.start().catch(() => {});
+        this.delegatedClient = client;
+
+        if (config.chainEd25519Seed) {
+          this.presenceIdentity = await deriveChainRoutingIdentity(
+            config.chainEd25519Seed,
+            "presence"
+          );
+          this.rootIdentity = await deriveChainRoutingIdentity(
+            config.chainEd25519Seed,
+            "root"
+          );
+        }
+      }
 
       const pubsub = (heliaNode.libp2p.services as Record<string, unknown>).pubsub as {
         subscribe: (topic: string) => void;
@@ -230,7 +339,25 @@ export class HeliaP2pTransport implements ISyncTransport {
         const detail = (evt as CustomEvent<{ topic?: string; data?: Uint8Array }>).detail;
         if (!detail || detail.topic !== channel || !detail.data) return;
         try {
-          const parsed = JSON.parse(UTF8_DECODER.decode(detail.data)) as Partial<SyncAnnouncement>;
+          const parsed = JSON.parse(UTF8_DECODER.decode(detail.data)) as Record<string, unknown>;
+          if (parsed.type === "sync_request") {
+            if (
+              typeof parsed.chainFingerprint === "string" &&
+              typeof parsed.senderIpns === "string" &&
+              typeof parsed.deviceName === "string" &&
+              typeof parsed.timestamp === "number" &&
+              typeof parsed.nonce === "string" &&
+              parsed.signature &&
+              typeof parsed.signature === "object"
+            ) {
+              const req = parsed as unknown as SyncRequestMessage;
+              for (const listener of this.requestListeners) {
+                listener(req);
+              }
+            }
+            return;
+          }
+
           if (
             typeof parsed.rootCid === "string" &&
             typeof parsed.senderIpns === "string" &&
@@ -344,6 +471,13 @@ export class HeliaP2pTransport implements ISyncTransport {
       }
     }
 
+    if (this.delegatedClient) {
+      await this.delegatedClient.stop().catch(() => {});
+      this.delegatedClient = null;
+    }
+
+    this.presenceIdentity = null;
+    this.rootIdentity = null;
     this.subscribedTopic = null;
     this.channelCid = null;
     this.messageHandler = null;
@@ -359,8 +493,40 @@ export class HeliaP2pTransport implements ISyncTransport {
     const pubsub = (this.helia.libp2p.services as Record<string, unknown>).pubsub as {
       publish: (topic: string, data: Uint8Array) => Promise<unknown>;
     };
-    const payload = UTF8_ENCODER.encode(JSON.stringify(announcement));
+    const payload = UTF8_ENCODER.encode(JSON.stringify({ type: "sync_announce", ...announcement }));
     await pubsub.publish(this.subscribedTopic, payload);
+  }
+
+  async publishSyncRequest(request: SyncRequestMessage): Promise<void> {
+    if (!this.helia || !this.subscribedTopic) {
+      throw new Error("HeliaP2pTransport não conectado.");
+    }
+
+    const pubsub = (this.helia.libp2p.services as Record<string, unknown>).pubsub as {
+      publish: (topic: string, data: Uint8Array) => Promise<unknown>;
+    };
+    const payload = UTF8_ENCODER.encode(JSON.stringify(request));
+    await pubsub.publish(this.subscribedTopic, payload);
+  }
+
+  async publishChainRootPointer(rootCid: string): Promise<void> {
+    const client = this.delegatedClient;
+    const identity = this.rootIdentity;
+    if (!client || !identity) return;
+
+    try {
+      const record = await createIPNSRecord(
+        identity.privateKey as never,
+        `/ipfs/${rootCid.trim()}`,
+        BigInt(Date.now()),
+        IPNS_RECORD_LIFETIME_MS
+      );
+      await client.putIPNS(identity.libp2pCid, marshalIPNSRecord(record), {
+        signal: AbortSignal.timeout(12_000),
+      });
+    } catch {
+      // roteamento IPNS público é best-effort em segundo plano
+    }
   }
 
   async fetchBlock(cid: CID): Promise<Uint8Array> {
@@ -368,23 +534,35 @@ export class HeliaP2pTransport implements ISyncTransport {
       return this.blockstore.get(cid);
     }
 
-    const chunks: Uint8Array[] = [];
-    let total = 0;
-    for await (const chunk of this.helia.blockstore.get(cid as never, {
-      signal: AbortSignal.timeout(15_000),
-    })) {
-      chunks.push(chunk);
-      total += chunk.byteLength;
+    let lastErr: unknown = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const chunks: Uint8Array[] = [];
+        let total = 0;
+        for await (const chunk of this.helia.blockstore.get(cid as never, {
+          signal: AbortSignal.timeout(15_000),
+        })) {
+          chunks.push(chunk);
+          total += chunk.byteLength;
+        }
+
+        const out = new Uint8Array(total);
+        let offset = 0;
+        for (const chunk of chunks) {
+          out.set(chunk, offset);
+          offset += chunk.byteLength;
+        }
+        await this.blockstore.put(cid, out);
+        return out;
+      } catch (err) {
+        lastErr = err;
+        if (attempt === 0) {
+          await sleep(1_500);
+        }
+      }
     }
 
-    const out = new Uint8Array(total);
-    let offset = 0;
-    for (const chunk of chunks) {
-      out.set(chunk, offset);
-      offset += chunk.byteLength;
-    }
-    await this.blockstore.put(cid, out);
-    return out;
+    throw lastErr instanceof Error ? lastErr : new Error("Falha ao buscar bloco via Bitswap.");
   }
 
   async fetchDag(rootCid: CID, stopAtCids?: Set<string>): Promise<number> {
@@ -434,6 +612,64 @@ export class HeliaP2pTransport implements ISyncTransport {
 
     const ownId = this.getPeerId();
 
+    // 1. Descoberta Kubo-style via IPNS público (delegated-ipfs.dev)
+    if (this.delegatedClient && this.presenceIdentity) {
+      try {
+        const raw = await this.delegatedClient.getIPNS(this.presenceIdentity.libp2pCid, {
+          signal: AbortSignal.timeout(12_000),
+        });
+        const record = unmarshalIPNSRecord(raw);
+        if (typeof record.value === "string" && record.value.startsWith("/")) {
+          const remotePeerId = extractPeerIdFromMultiaddr(record.value);
+          if (remotePeerId && remotePeerId !== ownId) {
+            void this.dialPeer(remotePeerId, [record.value]);
+          }
+        }
+      } catch {
+        // 404 ou timeout quando nenhum peer publicou presença ainda
+      }
+
+      const bestAddr = pickBestPublicMultiaddr(this.getMultiaddrs(), ownId);
+      if (bestAddr) {
+        try {
+          const record = await createIPNSRecord(
+            this.presenceIdentity.privateKey as never,
+            bestAddr,
+            BigInt(Date.now()),
+            IPNS_RECORD_LIFETIME_MS
+          );
+          await this.delegatedClient.putIPNS(
+            this.presenceIdentity.libp2pCid,
+            marshalIPNSRecord(record),
+            { signal: AbortSignal.timeout(12_000) }
+          );
+        } catch {
+          // ignora falha transitória ao publicar presença IPNS
+        }
+      }
+    }
+
+    // 2. Fallback de último ROOT_CID via IPNS público (validado com Ed25519+ML-DSA-65 antes de baixar blocos)
+    if (this.delegatedClient && this.rootIdentity) {
+      try {
+        const raw = await this.delegatedClient.getIPNS(this.rootIdentity.libp2pCid, {
+          signal: AbortSignal.timeout(12_000),
+        });
+        const record = unmarshalIPNSRecord(raw);
+        if (typeof record.value === "string" && record.value.startsWith("/ipfs/")) {
+          const remoteCid = record.value.slice("/ipfs/".length).split("/")[0]?.trim();
+          if (remoteCid) {
+            for (const listener of this.rootDiscoveredListeners) {
+              listener(remoteCid);
+            }
+          }
+        }
+      } catch {
+        // 404 ou timeout quando nenhum root foi publicado no IPNS ainda
+      }
+    }
+
+    // 3. Roteamento de provedores do canal (Amino DHT + Delegated Routing)
     try {
       await node.routing.provide(cid as never, { signal: AbortSignal.timeout(15_000) });
     } catch {
