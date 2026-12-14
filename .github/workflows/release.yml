@@ -40,12 +40,32 @@ jobs:
       - name: Build production bundle
         run: npm run build
 
+      - name: Extract release notes from CHANGELOG.md
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const tag = (process.env.TAG_NAME || "").replace(/^v/, "");
+            const md = fs.existsSync("CHANGELOG.md") ? fs.readFileSync("CHANGELOG.md", "utf8") : "";
+            const lines = md.split(/\r?\n/);
+            const start = lines.findIndex((l) => l.startsWith(`## [${tag}]`));
+            let body = "";
+            if (start !== -1) {
+              const rest = lines.slice(start + 1);
+              const next = rest.findIndex((l) => l.startsWith("## ["));
+              body = (next === -1 ? rest : rest.slice(0, next)).join("\n").trim();
+            }
+            fs.writeFileSync("release-notes.md", (body || `Release ${process.env.TAG_NAME}`) + "\n");
+          '
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_name }}
           name: ${{ github.ref_name }}
-          generate_release_notes: true
+          body_path: release-notes.md
+          append_body: false
           files: |
             main.js
             manifest.json

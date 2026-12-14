@@ -1,0 +1,30 @@
+# Changelog
+
+Todas as mudanças notáveis deste projeto serão documentadas neste arquivo.
+
+## [0.0.3] - 2026-12-14
+
+### Adicionado
+- **Sincronização P2P em cadeia (Helia / libp2p)**: sincronização descentralizada entre desktop e mobile usando GossipSub (`runOnLimitedConnection`), Bitswap, protocolos diretos (`/extramobs/car/1.0.0` e `/extramobs/block/1.0.0`), relay público WebSocket/WebRTC e resolução IPNS via `delegated-ipfs.dev`.
+- **Criptografia pós-quântica híbrida e KDF forte**: assinatura híbrida `Ed25519 + ML-DSA-65` no `RepoRoot`, derivação com salt aleatório de 128 bits (`PBKDF2-SHA256`, 600.000 iterações) e convites v3 cifrados com `AES-256-GCM` (`extramobs-sync://<payload>`).
+- **Fluxo completo na UI**: criação e ingresso em cadeias via modal dedicado, lista de dispositivos conectados na cadeia (com quebra de linha no mobile), opção de lembrar credencial, barra de progresso ao sincronizar e opção de continuar em segundo plano.
+
+### Corrigido
+- Validação rigorosa da senha privada contra `chainFingerprint` e assinatura do `RepoRoot` local ao desbloquear a cadeia.
+- Convergência bidirecional sem ping-pong ao receber blocos remotos e silenciamento de notificações quando não há alterações no vault.
+- Compatibilidade com `interface-blockstore@5` (`AsyncGenerator`) no `GitIpldBlockstore`.
+
+**Full Changelog**: https://github.com/ExtraMobs/extramobs-obisidian-plugin-auditable-vault/compare/0.0.2...0.0.3
+
+## [0.0.2] - 2026-12-13
+
+### Adicionado
+- **Camada IPLD compatível com Git**: `GitIpldBlockstore`, `IpldRepoBridge` e suporte a exportação/importação de arquivos `.car` (Content Addressable aRchives) com seletor nativo de pasta/arquivo no sistema operacional.
+- **Compatibilidade Mobile**: suporte a dispositivos móveis (`isDesktopOnly: false`) mantendo compatibilidade com BRAT.
+
+**Full Changelog**: https://github.com/ExtraMobs/extramobs-obisidian-plugin-auditable-vault/compare/0.0.1...0.0.2
+
+## [0.0.1] - 2026-12-09
+
+### Adicionado
+- Versão inicial do plugin com histórico auditável via Git em disco (`isomorphic-git` + adapter para Obsidian), visualização de grafo/histórico e configurações básicas de autor e commits.
