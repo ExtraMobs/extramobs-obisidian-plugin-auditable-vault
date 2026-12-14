@@ -48,8 +48,8 @@ export interface SyncChainEvents {
   onSecurityRejection?: (reason: string, rootCid: string) => void;
 }
 
-const INVITE_PREFIX = "extramobs://";
-const LEGACY_INVITE_PREFIX = "extramobs-sync://";
+const INVITE_PREFIX = "extramobs-sync://";
+const ALT_INVITE_PREFIX = "extramobs://";
 const UTF8_ENCODER = new TextEncoder();
 
 function toBase64(bytes: Uint8Array): string {
@@ -334,22 +334,18 @@ export class SyncChainManager {
       this.chainFingerprint ?? (await this.auth.getPublicKeyFingerprint());
     this.chainFingerprint = fingerprint;
     if (this.config.topic === DEFAULT_SYNC_TOPIC) {
-      return fingerprint;
+      return `${INVITE_PREFIX}${fingerprint}`;
     }
-    return `${fingerprint}@${encodeURIComponent(this.config.topic)}`;
+    return `${INVITE_PREFIX}${fingerprint}@${encodeURIComponent(this.config.topic)}`;
   }
 
   static parseInviteCode(raw: string): SyncChainInvite {
     const trimmed = raw.trim();
-    if (trimmed.startsWith(LEGACY_INVITE_PREFIX)) {
-      throw new Error(
-        "Convite de versão anterior incompatível. Gere um novo convite no outro dispositivo."
-      );
-    }
-
     const body = trimmed.startsWith(INVITE_PREFIX)
       ? trimmed.slice(INVITE_PREFIX.length)
-      : trimmed;
+      : trimmed.startsWith(ALT_INVITE_PREFIX)
+        ? trimmed.slice(ALT_INVITE_PREFIX.length)
+        : trimmed;
     if (!body) {
       throw new Error("Código de convite da cadeia de sincronização inválido.");
     }
@@ -359,7 +355,9 @@ export class SyncChainManager {
     const rawTopic = atIdx >= 0 ? body.slice(atIdx + 1).trim() : "";
 
     if (!/^[0-9a-f]{64}$/.test(fp)) {
-      throw new Error("Código de convite inválido. Informe o SHA-256 hexadecimal (64 caracteres).");
+      throw new Error(
+        "Código de convite inválido. Use o formato extramobs-sync://<sha256> (64 caracteres hexadecimais)."
+      );
     }
 
     const topic = rawTopic ? decodeURIComponent(rawTopic).trim() : DEFAULT_SYNC_TOPIC;
