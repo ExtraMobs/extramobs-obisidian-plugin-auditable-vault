@@ -17,6 +17,7 @@ Todas as mudanças notáveis deste projeto serão documentadas neste arquivo.
 - Convergência bidirecional sem ping-pong ao receber blocos remotos e silenciamento de notificações quando não há alterações no vault.
 - Compatibilidade com `interface-blockstore@5` (`AsyncGenerator`) no `GitIpldBlockstore`.
 - Exclusão de notas pelo dispositivo recebedor (mesmo sem edições locais prévias), limpeza de refs de outros peers ao excluir, respeito a `isSuppressed` nos hooks `create`/`delete` e aplicação de exclusões na importação manual `.car`.
+- Loop infinito de bifurcações entre dispositivos após edições divergentes na mesma ref (deduplicação automática de branches idênticas, ordenação determinística na bifurcação e cooldown para CIDs antigos descobertos via DHT/IPNS).
 
 **Full Changelog**: https://github.com/ExtraMobs/extramobs-obisidian-plugin-auditable-vault/compare/0.0.2...0.0.3
 

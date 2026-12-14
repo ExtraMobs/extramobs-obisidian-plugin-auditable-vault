@@ -157,8 +157,44 @@ export class TimestampMergeReconciler implements IBranchReconcileStrategy {
       }
     }
 
-    for (const [pathKey, entries] of byPathKey.entries()) {
+    for (const [pathKey, rawEntries] of byPathKey.entries()) {
       if (deletedPathKeys.has(pathKey)) continue;
+
+      const byDeviceAndSha = new Map<string, BranchEntry[]>();
+      for (const entry of rawEntries) {
+        const key = `${entry.deviceIpns ?? ""}:${entry.sha}`;
+        const group = byDeviceAndSha.get(key) ?? [];
+        group.push(entry);
+        byDeviceAndSha.set(key, group);
+      }
+
+      const entries: BranchEntry[] = [];
+      for (const group of byDeviceAndSha.values()) {
+        if (group.length === 1) {
+          entries.push(group[0]);
+          continue;
+        }
+        group.sort((a, b) => {
+          const aHasEdit = editByBranch.has(a.branchName) ? 0 : 1;
+          const bHasEdit = editByBranch.has(b.branchName) ? 0 : 1;
+          if (aHasEdit !== bHasEdit) return aHasEdit - bHasEdit;
+          return a.seq - b.seq;
+        });
+        const canonical = group[0];
+        entries.push(canonical);
+        for (let i = 1; i < group.length; i++) {
+          const dup = group[i];
+          await refs.deleteBranchRef(dup.branchName);
+          if (editByBranch.has(dup.branchName)) {
+            await refs.deleteBranchRef(`${EDIT_BRANCH_PREFIX}${dup.branchName}`);
+            editByBranch.delete(dup.branchName);
+          }
+          if (!rebased.includes(dup.branchName)) {
+            rebased.push(dup.branchName);
+          }
+        }
+      }
+
       for (const entry of entries) {
         const editSha = editByBranch.get(entry.branchName);
         if (editSha && editSha !== entry.sha && (await objects.isAncestor(editSha, entry.sha))) {

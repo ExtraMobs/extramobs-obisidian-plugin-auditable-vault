@@ -5,6 +5,7 @@ import {
   type SerializedChainCredentials,
 } from "../crypto/chain-auth";
 import type { DiskGitEngine } from "../git/disk-git-engine";
+import { EDIT_BRANCH_PREFIX, parseAuditBranchName } from "../git/branch-naming";
 import { cidToGitSha } from "../ipld/git-cid";
 import type { ImportCarResult } from "../ipld/ipld-repo-bridge";
 import {
@@ -123,6 +124,8 @@ export class SyncChainManager {
   private readonly announcedForRemote = new Map<string, string>();
   private readonly ackedRemovals = new Set<string>();
   private readonly retryTimers = new Set<number>();
+  private readonly inFlightRootCids = new Set<string>();
+  private readonly failedDiscoveredCids = new Map<string, number>();
   private readonly createEnvelopeCodec: EnvelopeCodecFactory;
   private readonly logger?: ISyncLogger;
 
@@ -295,8 +298,12 @@ export class SyncChainManager {
       this.unsubscribeRootDiscovered?.();
       this.unsubscribeRootDiscovered =
         this.transport.onRemoteRootDiscovered?.((remoteRootCid) => {
+          const cooldownUntil = this.failedDiscoveredCids.get(remoteRootCid);
+          if (cooldownUntil && cooldownUntil > Date.now()) {
+            return;
+          }
           this.logOp("info", "in", "root_discovered", `CID descoberto via DHT/IPNS`, remoteRootCid);
-          this.enqueueRemoteCid(remoteRootCid);
+          this.enqueueRemoteCid(remoteRootCid, undefined, 0, "discovery");
         }) ?? null;
 
       this.events.onStatusChange?.(this.transport.getStatus());
@@ -332,6 +339,8 @@ export class SyncChainManager {
     this.connectedAt = 0;
     this.announcedForRemote.clear();
     this.ackedRemovals.clear();
+    this.inFlightRootCids.clear();
+    this.failedDiscoveredCids.clear();
     await this.transport.stop();
     this.auth = null;
     this.chainFingerprint = null;
@@ -637,10 +646,46 @@ export class SyncChainManager {
       remoteHasNewPeers = true;
     }
 
+    const localShasByNsKey = new Map<string, string[]>();
+    for (const [refName, sha] of Object.entries(localRefs)) {
+      if (!refName.startsWith("refs/heads/")) continue;
+      const branch = refName.slice("refs/heads/".length);
+      if (branch.startsWith(EDIT_BRANCH_PREFIX) || branch.startsWith("deleted-")) continue;
+      const parsed = parseAuditBranchName(branch);
+      if (!parsed) continue;
+      const nsKey = parsed.deviceIpns ? `${parsed.deviceIpns}/${parsed.pathKey}` : parsed.pathKey;
+      const list = localShasByNsKey.get(nsKey) ?? [];
+      if (!list.includes(sha)) list.push(sha);
+      localShasByNsKey.set(nsKey, list);
+    }
+
     let remoteHasNewRefs = false;
     for (const [refName, remoteSha] of Object.entries(remoteRefs)) {
       const localSha = localRefs[refName];
-      if (!localSha || (localSha !== remoteSha && !(await objects.isAncestor(remoteSha, localSha)))) {
+      if (!localSha) {
+        remoteHasNewRefs = true;
+        break;
+      }
+      if (localSha === remoteSha || (await objects.isAncestor(remoteSha, localSha))) {
+        continue;
+      }
+      let coveredInNs = false;
+      if (refName.startsWith("refs/heads/")) {
+        const branch = refName.slice("refs/heads/".length);
+        if (!branch.startsWith(EDIT_BRANCH_PREFIX) && !branch.startsWith("deleted-")) {
+          const parsed = parseAuditBranchName(branch);
+          if (parsed) {
+            const nsKey = parsed.deviceIpns ? `${parsed.deviceIpns}/${parsed.pathKey}` : parsed.pathKey;
+            for (const candSha of localShasByNsKey.get(nsKey) ?? []) {
+              if (candSha === remoteSha || (await objects.isAncestor(remoteSha, candSha))) {
+                coveredInNs = true;
+                break;
+              }
+            }
+          }
+        }
+      }
+      if (!coveredInNs) {
         remoteHasNewRefs = true;
         break;
       }
@@ -882,20 +927,45 @@ export class SyncChainManager {
   private enqueueRemoteCid(
     remoteRootCid: string,
     senderMeta?: { senderIpns?: string; deviceName?: string },
-    attempt = 0
+    attempt = 0,
+    source: "pubsub" | "discovery" = "pubsub"
   ): void {
+    const cleanCid = remoteRootCid.trim();
+    if (!cleanCid) return;
+    if (attempt === 0 && this.inFlightRootCids.has(cleanCid)) {
+      return;
+    }
+    this.inFlightRootCids.add(cleanCid);
+
     this.processingQueue = this.processingQueue
       .then(async () => {
-        await this.syncFromRemoteCid(remoteRootCid, senderMeta);
+        try {
+          await this.syncFromRemoteCid(cleanCid, senderMeta);
+          this.failedDiscoveredCids.delete(cleanCid);
+        } finally {
+          this.inFlightRootCids.delete(cleanCid);
+        }
       })
       .catch((err) => {
+        this.inFlightRootCids.delete(cleanCid);
+        if (source === "discovery") {
+          this.failedDiscoveredCids.set(cleanCid, Date.now() + 600_000);
+          this.logOp(
+            "warn",
+            "in",
+            "sync_retry",
+            "CID antigo/indisponível via DHT/IPNS ignorado por 10 min",
+            `${cleanCid} · ${err instanceof Error ? err.message : String(err)}`
+          );
+          return;
+        }
         if (attempt < RETRY_DELAYS_MS.length && this.transport.getStatus() === "connected") {
           this.logOp(
             "warn",
             "in",
             "sync_retry",
             `Tentativa ${attempt + 1} falhou ao baixar CID; reagendando`,
-            `${remoteRootCid} · ${err instanceof Error ? err.message : String(err)}`
+            `${cleanCid} · ${err instanceof Error ? err.message : String(err)}`
           );
           if (attempt === 0) {
             void this.requestRootSync().catch(() => {});
@@ -904,7 +974,7 @@ export class SyncChainManager {
           const timer = globalThis.setTimeout(() => {
             this.retryTimers.delete(timer);
             if (this.transport.getStatus() === "connected") {
-              this.enqueueRemoteCid(remoteRootCid, senderMeta, attempt + 1);
+              this.enqueueRemoteCid(cleanCid, senderMeta, attempt + 1, source);
             }
           }, delay) as unknown as number;
           this.retryTimers.add(timer);
@@ -914,7 +984,7 @@ export class SyncChainManager {
             "in",
             "sync_error",
             `Falha definitiva ao sincronizar CID remoto`,
-            `${remoteRootCid} · ${err instanceof Error ? err.message : String(err)}`
+            `${cleanCid} · ${err instanceof Error ? err.message : String(err)}`
           );
         }
       });

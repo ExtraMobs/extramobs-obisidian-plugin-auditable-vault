@@ -2691,4 +2691,126 @@ describe("Encrypted PubSub Protocol (root_request, zero-loop convergence, file_r
     await engineA.dispose();
     await engineB.dispose();
   });
+
+  it("evita loop infinito de bifurcação após amend divergente e aplica cooldown em CIDs mortos de DHT/IPNS", async () => {
+    const ipnsA = "k51qzi5uqu5dh6b0noloop000000000000000000000000000000000000001";
+    const ipnsB = "k51qzi5uqu5dh6b0noloop000000000000000000000000000000000000002";
+    const net = createSharedMockNetwork();
+
+    const engineA = new DiskGitEngine({ storage: createInMemoryStorage(), deviceIpns: ipnsA });
+    const engineB = new DiskGitEngine({ storage: createInMemoryStorage(), deviceIpns: ipnsB });
+    await engineA.init();
+    await engineB.init();
+
+    // Simula refs divergentes no mesmo <IPNS_A>/Loop.md/1 (ex: após --amend local depois de um sync)
+    const objA = engineA.getObjectStore();
+    const objB = engineB.getObjectStore();
+    const rootCommit = await engineA.commitFile("Loop.md", "base", "init\n\nnote_created\nLoop.md");
+    const carInit = await engineA.exportCar();
+    await engineB.importCar(carInit);
+
+    const blobA2 = await objA.writeBlob("edicao A");
+    const treeA2 = await objA.writeTreeForSingleFile("Loop.md", blobA2);
+    const shaA2 = await objA.writeCommit({
+      treeSha: treeA2,
+      parentShas: [],
+      authorName: "A",
+      authorEmail: "a@local",
+      message: "edit\n\ngroup_closed",
+      timestampSec: 1_760_000_010,
+    });
+    await engineA.getRefStore().createBranchAt(rootCommit.branchName, shaA2);
+
+    const blobB2 = await objB.writeBlob("edicao B");
+    const treeB2 = await objB.writeTreeForSingleFile("Loop.md", blobB2);
+    const shaB2 = await objB.writeCommit({
+      treeSha: treeB2,
+      parentShas: [],
+      authorName: "B",
+      authorEmail: "b@local",
+      message: "edit\n\ngroup_closed",
+      timestampSec: 1_760_000_005,
+    });
+    await engineB.getRefStore().createBranchAt(rootCommit.branchName, shaB2);
+
+    let rootDiscoveredCb = null;
+    const transportA = net.createTransport(engineA, "12D3KooWNoLoopA");
+    transportA.onRemoteRootDiscovered = (cb) => {
+      rootDiscoveredCb = cb;
+      return () => {
+        rootDiscoveredCb = null;
+      };
+    };
+
+    const logA = new SyncLogStore({ storage: createInMemoryStorage(), chunkSize: 50 });
+    let syncCountA = 0;
+    const managerA = new SyncChainManager(
+      engineA,
+      transportA,
+      {
+        onSyncApplied: () => {
+          syncCountA++;
+        },
+      },
+      { logger: logA }
+    );
+    const managerB = new SyncChainManager(engineB, net.createTransport(engineB, "12D3KooWNoLoopB"));
+
+    const salt = generateChainSaltHex();
+    await managerA.connect({ topic: "noloop", deviceIpns: ipnsA, deviceName: "PC", chainSaltHex: salt }, { password: "pw" });
+    await managerB.connect({ topic: "noloop", deviceIpns: ipnsB, deviceName: "Peer", chainSaltHex: salt }, { password: "pw" });
+
+    for (let i = 0; i < 60; i++) {
+      const cidA = await engineA.getRootCidString();
+      const cidB = await engineB.getRootCidString();
+      if (cidA && cidA === cidB) break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    assert.equal(await engineA.getRootCidString(), await engineB.getRootCidString());
+    const refsA = Object.keys(await engineA.getRefStore().listAllHeadRefs()).filter(
+      (r) => r.includes(ipnsA) && !r.includes("edit_")
+    );
+    assert.ok(refsA.length <= 2, `Não pode criar loop de bifurcações, obteve ${refsA.length}`);
+    assert.ok(syncCountA <= 3, `Syncs em A devem estabilizar rápido, obteve ${syncCountA}`);
+
+    // CID morto via DHT/IPNS entra em cooldown e não bloqueia sincronizações seguintes
+    const deadCid = "bafyreihxpronw5v5afezc74dehl5a6zf7no3d674npvpi4bbqke4g3tfzq";
+    rootDiscoveredCb?.(deadCid);
+    await new Promise((r) => setTimeout(r, 40));
+    rootDiscoveredCb?.(deadCid);
+    await new Promise((r) => setTimeout(r, 20));
+    await logA.flush();
+    const logPage = await logA.loadPage(1, 50);
+    const discoveryWarns = logPage.items.filter(
+      (e) => e.operation === "sync_retry" && e.details?.includes(deadCid)
+    );
+    assert.equal(discoveryWarns.length, 1, "CID morto de discovery deve falhar apenas 1 vez e entrar em cooldown");
+
+    // Novas edições continuam fluindo nos dois sentidos (A -> B e B -> A)
+    await engineA.commitFile("Bidirecional.md", "de A", "init\n\nnote_created\nBidirecional.md");
+    await managerA.publishCurrentRoot();
+    for (let i = 0; i < 40 && (await engineB.collectActiveVaultFiles(ipnsB)).every((f) => f.vaultPath !== "Bidirecional.md"); i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.equal(
+      (await engineB.collectActiveVaultFiles(ipnsB)).find((f) => f.vaultPath === "Bidirecional.md")?.content,
+      "de A"
+    );
+
+    await engineB.commitFile("Bidirecional.md", "de B", "edit\n\ngroup_closed");
+    await managerB.publishCurrentRoot();
+    for (let i = 0; i < 40 && (await engineA.collectActiveVaultFiles(ipnsA)).find((f) => f.vaultPath === "Bidirecional.md")?.content !== "de B"; i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.equal(
+      (await engineA.collectActiveVaultFiles(ipnsA)).find((f) => f.vaultPath === "Bidirecional.md")?.content,
+      "de B"
+    );
+
+    await managerA.disconnect();
+    await managerB.disconnect();
+    await engineA.dispose();
+    await engineB.dispose();
+  });
 });

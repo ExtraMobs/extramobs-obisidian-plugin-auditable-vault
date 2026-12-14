@@ -351,8 +351,15 @@ export class IpldRepoBridge {
 
     const existingEditPaths = new Set<string>();
     const maxSeqByNamespacePath = new Map<string, number>();
+    const localShasByNsKey = new Map<string, string[]>();
 
-    for (const refName of Object.keys(localRefs)) {
+    const recordNsSha = (nsKey: string, sha: string): void => {
+      const list = localShasByNsKey.get(nsKey) ?? [];
+      if (!list.includes(sha)) list.push(sha);
+      localShasByNsKey.set(nsKey, list);
+    };
+
+    for (const [refName, sha] of Object.entries(localRefs)) {
       const editPath = parseEditPathKey(refName);
       if (editPath) existingEditPaths.add(editPath);
 
@@ -365,6 +372,7 @@ export class IpldRepoBridge {
         const nsKey = parsed.deviceIpns ? `${parsed.deviceIpns}/${parsed.pathKey}` : parsed.pathKey;
         const prev = maxSeqByNamespacePath.get(nsKey) ?? 0;
         if (parsed.sequence > prev) maxSeqByNamespacePath.set(nsKey, parsed.sequence);
+        recordNsSha(nsKey, sha);
       }
     }
 
@@ -403,6 +411,7 @@ export class IpldRepoBridge {
           const nsKey = parsed.deviceIpns ? `${parsed.deviceIpns}/${parsed.pathKey}` : parsed.pathKey;
           const prev = maxSeqByNamespacePath.get(nsKey) ?? 0;
           if (parsed.sequence > prev) maxSeqByNamespacePath.set(nsKey, parsed.sequence);
+          recordNsSha(nsKey, remoteSha);
         }
         result.created.push(refName);
         continue;
@@ -416,6 +425,13 @@ export class IpldRepoBridge {
       if (await this.objects.isAncestor(localSha, remoteSha)) {
         await this.refs.createBranchAt(branchName, remoteSha);
         localRefs[refName] = remoteSha;
+        const parsedFf = parseAuditBranchName(branchName);
+        if (parsedFf) {
+          const nsKey = parsedFf.deviceIpns
+            ? `${parsedFf.deviceIpns}/${parsedFf.pathKey}`
+            : parsedFf.pathKey;
+          recordNsSha(nsKey, remoteSha);
+        }
         result.fastForwarded.push(refName);
         continue;
       }
@@ -428,16 +444,46 @@ export class IpldRepoBridge {
       const parsed = parseAuditBranchName(branchName);
       if (parsed) {
         const nsKey = parsed.deviceIpns ? `${parsed.deviceIpns}/${parsed.pathKey}` : parsed.pathKey;
-        const nextSeq = (maxSeqByNamespacePath.get(nsKey) ?? parsed.sequence) + 1;
+        const existingNsShas = localShasByNsKey.get(nsKey) ?? [];
+        let alreadyCovered = false;
+        for (const existingSha of existingNsShas) {
+          if (existingSha === remoteSha || (await this.objects.isAncestor(remoteSha, existingSha))) {
+            alreadyCovered = true;
+            break;
+          }
+        }
+        if (alreadyCovered) {
+          result.unchanged.push(refName);
+          continue;
+        }
+
+        const nsMax = maxSeqByNamespacePath.get(nsKey) ?? parsed.sequence;
+        const nextSeq = nsMax + 1;
         maxSeqByNamespacePath.set(nsKey, nextSeq);
         const bifurcatedBranch = `${nsKey}/${nextSeq}`;
-        await this.refs.createBranchAt(bifurcatedBranch, remoteSha);
-        localRefs[`refs/heads/${bifurcatedBranch}`] = remoteSha;
-        result.bifurcated.push({
-          remoteRef: refName,
-          createdBranch: bifurcatedBranch,
-          tipSha: remoteSha,
-        });
+        // Regra determinística: o maior SHA permanece na ref original e o outro vai para a bifurcação,
+        // garantindo que ambos os peers produzam exatamente o mesmo mapa de refs e o mesmo ROOT_CID.
+        if (remoteSha > localSha) {
+          await this.refs.createBranchAt(bifurcatedBranch, localSha);
+          await this.refs.createBranchAt(branchName, remoteSha);
+          localRefs[refName] = remoteSha;
+          localRefs[`refs/heads/${bifurcatedBranch}`] = localSha;
+          recordNsSha(nsKey, remoteSha);
+          result.bifurcated.push({
+            remoteRef: refName,
+            createdBranch: bifurcatedBranch,
+            tipSha: localSha,
+          });
+        } else {
+          await this.refs.createBranchAt(bifurcatedBranch, remoteSha);
+          localRefs[`refs/heads/${bifurcatedBranch}`] = remoteSha;
+          recordNsSha(nsKey, remoteSha);
+          result.bifurcated.push({
+            remoteRef: refName,
+            createdBranch: bifurcatedBranch,
+            tipSha: remoteSha,
+          });
+        }
       } else {
         result.unchanged.push(refName);
       }
