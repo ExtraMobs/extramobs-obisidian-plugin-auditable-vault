@@ -25,6 +25,8 @@ export function sanitizePathForRef(vaultPath: string): string {
     .map((seg) =>
       seg
         .replace(/[\s~^:?*\[\]\\]+/g, "_")
+        .replace(/\.{2,}/g, "_")
+        .replace(/@\{/g, "_")
         .replace(/\.lock$/i, "_lock")
         .replace(/\.+$/g, "_")
         .replace(/^\.+/g, "_")

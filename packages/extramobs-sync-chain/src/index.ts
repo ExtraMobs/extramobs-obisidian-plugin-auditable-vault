@@ -12,7 +12,13 @@ export {
 } from "./core/encoding";
 export type { IBinaryStorageAdapter, StorageListResult } from "./core/storage";
 
-export { NoopBlockTransform, type IBlockTransform } from "./crypto/block-transform";
+export {
+  AesGcmBlockTransform,
+  DynamicBlockTransform,
+  NoopBlockTransform,
+  type IBlockTransform,
+  type IWireCipher,
+} from "./crypto/block-transform";
 export {
   generateChainSaltHex,
   generateLocalDeviceIpns,
@@ -43,7 +49,9 @@ export {
 } from "./sync/helia-routing";
 export {
   BLOCK_PROTOCOL,
+  BLOCK_PROTOCOL_V2,
   CAR_PROTOCOL,
+  CAR_PROTOCOL_V2,
   fetchBlockDirect,
   fetchDagViaCar,
   readStreamBytes,

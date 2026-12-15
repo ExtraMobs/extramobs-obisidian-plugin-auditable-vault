@@ -84,6 +84,10 @@ export class IpldRepoBridge {
     this.auth = auth;
   }
 
+  setBlockTransform(transform: IBlockTransform): void {
+    this.blockstore.setBlockTransform(transform);
+  }
+
   getAuth(): (IRootSigner & IRootVerifier) | null {
     return this.auth;
   }

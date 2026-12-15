@@ -2,6 +2,22 @@
 
 Todas as mudanças notáveis deste projeto serão documentadas neste arquivo.
 
+## [0.0.4] - 2026-12-15
+
+### Adicionado
+- **Criptografia cifrada ponta a ponta (`AES-256-GCM`)**:
+  - Blocos `dag-cbor` armazenados em disco cifrados via `AesGcmBlockTransform` (`EMENC1` + IV aleatório de 12 bytes + tag GCM de 16 bytes) com derivação dedicada por domínio (`extramobs-block-enc:`), mantendo leitura retrocompatível de blocos legados.
+  - Protocolos RPC diretos cifrados (`/extramobs/block/2.0.0` e `/extramobs/car/2.0.0`) com `IWireCipher` (`extramobs-wire-enc:`), `AAD` vinculada ao `chainFingerprint`/protocolo/direção e envio em chunks de 64 KB para Circuit Relay v2.
+  - Isolamento estrito do Bitswap público: quando a cadeia cifrada está ativa, o nó Helia usa blockstore fechado (`createClosedHeliaBlockstore`) e desabilita o fallback em claro.
+  - Registros IPNS públicos (presença multiaddr e ponteiro `ROOT_CID`) cifrados com `AES-256-GCM` + `AAD` antes de serem publicados no `delegated-ipfs.dev`.
+
+### Corrigido
+- Sanitização de refs Git em `sanitizePathForRef` bloqueando `..` e `@{` (evitando refs quebradas como `Nota de teste..md`).
+- Limite de tamanho no cache `seenNonces` do `HybridEnvelopeCodec` (`MAX_SEEN_NONCES = 2000`), nos mapas de peers/descoberta do `HeliaP2pTransport` e no cache de atividade do `SyncOrchestrator`.
+- Trava contra sobreposição de rodadas de descoberta em `HeliaP2pTransport.runChannelDiscovery`, rejeição explícita de payloads acima de `maxBytes` em `readStreamBytes`, cache de `CryptoKey` em `HybridChainAuth` e tratamento de erro no listener `onEnvelope`.
+
+**Full Changelog**: https://github.com/ExtraMobs/extramobs-obisidian-plugin-auditable-vault/compare/0.0.3...0.0.4
+
 ## [0.0.3] - 2026-12-14
 
 ### Adicionado

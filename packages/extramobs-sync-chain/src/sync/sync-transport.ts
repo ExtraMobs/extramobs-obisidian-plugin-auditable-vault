@@ -1,4 +1,5 @@
 import type { CID } from "multiformats/cid";
+import type { IWireCipher } from "../crypto/block-transform";
 
 export type SyncTransportStatus = "disconnected" | "connecting" | "connected" | "error";
 
@@ -39,6 +40,7 @@ export interface SyncTransportStartConfig {
   bootstrapPeers?: SyncPeerEndpoint[];
   nodePrivateKeyBase64?: string;
   disableDiscovery?: boolean;
+  wireCipher?: IWireCipher;
 }
 
 export type SyncEnvelopeListener = (envelope: SecurePubSubEnvelope) => void;

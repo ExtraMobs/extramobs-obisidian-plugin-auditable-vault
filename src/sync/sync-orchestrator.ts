@@ -519,6 +519,11 @@ export class SyncOrchestrator {
 
   noteLocalActivity(vaultPath: string, idleDelayMs = 1_500): void {
     this.lastLocalActivityAt.set(vaultPath, Date.now());
+    while (this.lastLocalActivityAt.size > 500) {
+      const oldest = this.lastLocalActivityAt.keys().next().value;
+      if (!oldest) break;
+      this.lastLocalActivityAt.delete(oldest);
+    }
     if (this.idleSealTimer !== null && this.idleSealPath === vaultPath) {
       this.scheduleIdleSealAndPublish(vaultPath, idleDelayMs);
     }
@@ -589,6 +594,11 @@ export class SyncOrchestrator {
     const last = this.lastFileRequestAt.get(vaultPath) ?? 0;
     if (now - last < 2_000) return;
     this.lastFileRequestAt.set(vaultPath, now);
+    while (this.lastFileRequestAt.size > 500) {
+      const oldest = this.lastFileRequestAt.keys().next().value;
+      if (!oldest) break;
+      this.lastFileRequestAt.delete(oldest);
+    }
     void this.syncManager.requestFileSync(vaultPath).catch(() => {});
   }
 

@@ -80,7 +80,7 @@ async function collectInputBytes(
  * - Suporta pipeline extensível `IBlockTransform` para futura criptografia simétrica de blocos.
  */
 export class GitIpldBlockstore implements IpldBlockstore, IDagBlockstore {
-  private readonly transform: IBlockTransform;
+  private transform: IBlockTransform;
   private readonly recentCborCache = new Map<string, Uint8Array>();
 
   constructor(
@@ -106,6 +106,11 @@ export class GitIpldBlockstore implements IpldBlockstore, IDagBlockstore {
   }
 
   clearRecentCborCache(): void {
+    this.recentCborCache.clear();
+  }
+
+  setBlockTransform(transform: IBlockTransform): void {
+    this.transform = transform;
     this.recentCborCache.clear();
   }
 

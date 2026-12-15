@@ -100,6 +100,7 @@ export interface IEnvelopeCodec {
 }
 
 const NONCE_TTL_MS = 10 * 60 * 1000;
+const MAX_SEEN_NONCES = 2000;
 
 function serializeSignature(sig: RepoRootHybridSignature): SerializedHybridSignature {
   return {
@@ -135,7 +136,7 @@ function buildEnvelopeSigPayload(
 
 /**
  * Codec padrão da Sync Chain: `AES-256-GCM` + assinatura híbrida `Ed25519 + ML-DSA-65`
- * + proteção anti-replay por timestamp (`±5 min`) e cache de `nonce` (TTL `10 min`).
+ * + proteção anti-replay por cache limitado de `nonce` (TTL `10 min`, máx `2000` entradas).
  */
 export class HybridEnvelopeCodec implements IEnvelopeCodec {
   private readonly seenNonces = new Map<string, number>();
@@ -218,6 +219,11 @@ export class HybridEnvelopeCodec implements IEnvelopeCodec {
         fromBase64(envelope.ciphertextB64)
       );
       this.seenNonces.set(envelope.nonce, now);
+      while (this.seenNonces.size > MAX_SEEN_NONCES) {
+        const oldest = this.seenNonces.keys().next().value;
+        if (!oldest) break;
+        this.seenNonces.delete(oldest);
+      }
       return {
         ok: true,
         body: JSON.parse(UTF8_DECODER.decode(plaintext)) as PubSubMessageBody,

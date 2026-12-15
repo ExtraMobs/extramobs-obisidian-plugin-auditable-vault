@@ -1,8 +1,8 @@
 import type { CID } from "multiformats/cid";
 import {
+  HybridChainAuth,
   SyncChainManager,
   type EnvelopeCodecFactory,
-  type HybridChainAuth,
   type IRootVerifier,
   type ISyncLogger,
   type ISyncStateAdapter,
@@ -46,13 +46,25 @@ export class GitSyncStateAdapter implements ISyncStateAdapter<ImportCarResult> {
   }
 
   setAuth(auth: HybridChainAuth | null): void {
-    this.engine.getIpldBridge().setAuth(auth);
+    const bridge = this.engine.getIpldBridge();
+    bridge.setAuth(auth);
+    if (auth) {
+      bridge.setBlockTransform(auth.createBlockTransform({ allowLegacyPlaintext: true }));
+    }
   }
 
   async verifyCurrentSignedRoot(
     verifier: IRootVerifier
   ): Promise<{ hasSignedRoot: boolean; valid: boolean }> {
-    return this.engine.getIpldBridge().verifyCurrentSignedRoot(verifier);
+    const bridge = this.engine.getIpldBridge();
+    if (verifier instanceof HybridChainAuth) {
+      bridge.setBlockTransform(verifier.createBlockTransform({ allowLegacyPlaintext: true }));
+    }
+    try {
+      return await bridge.verifyCurrentSignedRoot(verifier);
+    } catch {
+      return { hasSignedRoot: true, valid: false };
+    }
   }
 
   getPeers(): SyncPeerRecord[] {

@@ -1,6 +1,6 @@
 {
   "name": "extramobs-sync-chain",
-  "version": "0.1.0",
+  "version": "0.0.4",
   "description": "Isolated P2P sync chain protocol with hybrid PQC signatures, encrypted GossipSub envelopes, Helia/libp2p transport, and CAR v1 transfer.",
   "type": "module",
   "main": "./src/index.ts",

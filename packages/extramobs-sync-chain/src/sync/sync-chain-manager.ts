@@ -316,6 +316,7 @@ export class SyncChainManager<TApplyResult = unknown> {
 
     this.events.onStatusChange?.("connecting");
     try {
+      const wireCipher = auth.createWireCipher();
       await this.transport.start({
         topic: cleanTopic,
         chainFingerprint: fingerprint,
@@ -323,11 +324,20 @@ export class SyncChainManager<TApplyResult = unknown> {
         relayMultiaddrs: config.relayMultiaddrs,
         bootstrapPeers: config.knownPeerEndpoints,
         nodePrivateKeyBase64: config.nodePrivateKeyBase64,
+        wireCipher,
       });
 
       this.unsubscribeEnvelope?.();
       this.unsubscribeEnvelope = this.transport.onEnvelope((envelope) => {
-        void this.handleIncomingEnvelope(envelope);
+        void this.handleIncomingEnvelope(envelope).catch((err) => {
+          this.logOp(
+            "error",
+            "in",
+            "envelope_error",
+            "Erro ao processar envelope PubSub",
+            err instanceof Error ? err.message : String(err)
+          );
+        });
       });
 
       this.unsubscribePeerSub?.();

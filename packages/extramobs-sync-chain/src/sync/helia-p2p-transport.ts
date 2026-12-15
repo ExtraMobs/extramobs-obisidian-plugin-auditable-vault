@@ -12,6 +12,7 @@ import { CID } from "multiformats/cid";
 import * as rawCodec from "multiformats/codecs/raw";
 import { sha256 } from "multiformats/hashes/sha2";
 import { fromBase64, toBase64, UTF8_DECODER, UTF8_ENCODER } from "../core/encoding";
+import type { IWireCipher } from "../crypto/block-transform";
 import type { IDagBlockstore } from "../ipld/dag-blockstore";
 import {
   DelegatedIpnsDiscovery,
@@ -36,6 +37,46 @@ import type {
 } from "./sync-transport";
 
 const DISCOVERY_INTERVAL_MS = 20_000;
+const MAX_CACHED_PEERS = 100;
+
+function createClosedHeliaBlockstore() {
+  return {
+    async open(): Promise<void> {},
+    async close(): Promise<void> {},
+    async has(): Promise<boolean> {
+      return false;
+    },
+    async *get(): AsyncGenerator<Uint8Array> {
+      throw new Error("Bitswap público desativado em cadeias cifradas.");
+    },
+    async put(key: CID): Promise<CID> {
+      return key;
+    },
+    async delete(): Promise<void> {},
+    async *putMany(
+      source: AsyncIterable<{ cid: CID }> | Iterable<{ cid: CID }>
+    ): AsyncGenerator<CID> {
+      for await (const entry of source) {
+        yield entry.cid;
+      }
+    },
+    async *getMany(): AsyncGenerator<never> {},
+    async *deleteMany(source: AsyncIterable<CID> | Iterable<CID>): AsyncGenerator<CID> {
+      for await (const cid of source) {
+        yield cid;
+      }
+    },
+    async *getAll(): AsyncGenerator<never> {},
+  };
+}
+
+function pruneMapLimit<K, V>(map: Map<K, V>, max: number): void {
+  while (map.size > max) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
 
 function topicChannel(topic: string, chainFingerprint?: string): string {
   const clean = topic.trim();
@@ -72,6 +113,9 @@ export class HeliaP2pTransport implements ISyncTransport {
   private readonly discoveredPeers = new Map<string, string[]>();
   private readonly peerDialCooldownUntil = new Map<string, number>();
   private readonly pendingPeerSubTimers = new Map<string, number>();
+  private wireCipher: IWireCipher | null = null;
+  private chainFingerprint = "";
+  private discoveryInFlight = false;
   private readonly envelopeListeners = new Set<SyncEnvelopeListener>();
   private readonly peerSubListeners = new Set<SyncPeerSubscribedListener>();
   private readonly rootDiscoveredListeners = new Set<SyncRootDiscoveredListener>();
@@ -187,6 +231,8 @@ export class HeliaP2pTransport implements ISyncTransport {
     }
 
     this.status = "connecting";
+    this.wireCipher = config.wireCipher ?? null;
+    this.chainFingerprint = config.chainFingerprint ?? "";
     const channel = topicChannel(config.topic, config.chainFingerprint);
 
     let createdNode: Awaited<ReturnType<typeof createHelia>> | null = null;
@@ -197,7 +243,9 @@ export class HeliaP2pTransport implements ISyncTransport {
         : undefined;
 
       const heliaNode = createHelia({
-        blockstore: this.blockstore.toHeliaBlockstore() as never,
+        blockstore: (this.wireCipher
+          ? createClosedHeliaBlockstore()
+          : this.blockstore.toHeliaBlockstore()) as never,
         bitswap: {
           runOnLimitedConnections: true,
         },
@@ -231,7 +279,11 @@ export class HeliaP2pTransport implements ISyncTransport {
       this.channelCid = CID.createV1(rawCodec.code, channelHash);
 
       if (!config.disableDiscovery) {
-        await this.discovery.start(config.chainEd25519Seed);
+        await this.discovery.start(
+          config.chainEd25519Seed,
+          this.wireCipher,
+          this.chainFingerprint
+        );
       }
 
       const pubsub = (heliaNode.libp2p.services as Record<string, unknown>).pubsub as {
@@ -295,7 +347,10 @@ export class HeliaP2pTransport implements ISyncTransport {
       pubsub.addEventListener("message", this.messageHandler);
       pubsub.addEventListener("subscription-change", this.subscriptionHandler);
 
-      await registerDirectBlockProtocols(heliaNode, this.blockstore);
+      await registerDirectBlockProtocols(heliaNode, this.blockstore, {
+        wireCipher: this.wireCipher ?? undefined,
+        chainFingerprint: this.chainFingerprint,
+      });
 
       if (config.relayMultiaddrs) {
         for (const addr of config.relayMultiaddrs) {
@@ -381,6 +436,9 @@ export class HeliaP2pTransport implements ISyncTransport {
     await this.discovery.stop();
     this.discoveredPeers.clear();
     this.peerDialCooldownUntil.clear();
+    this.wireCipher = null;
+    this.chainFingerprint = "";
+    this.discoveryInFlight = false;
     this.subscribedTopic = null;
     this.channelCid = null;
     this.messageHandler = null;
@@ -426,15 +484,27 @@ export class HeliaP2pTransport implements ISyncTransport {
     }
 
     let lastErr: unknown = null;
+    const rpcOptions = {
+      wireCipher: this.wireCipher ?? undefined,
+      chainFingerprint: this.chainFingerprint,
+    };
     for (let attempt = 0; attempt < 2; attempt++) {
       const direct = await fetchBlockDirect(
         this.helia,
         this.blockstore,
         this.getDirectPeerCandidates(),
-        cid
+        cid,
+        rpcOptions
       );
       if (direct) {
         return direct;
+      }
+
+      if (this.wireCipher) {
+        if (attempt === 0) {
+          await sleep(1_200);
+        }
+        continue;
       }
 
       try {
@@ -463,7 +533,13 @@ export class HeliaP2pTransport implements ISyncTransport {
       }
     }
 
-    throw lastErr instanceof Error ? lastErr : new Error("Falha ao buscar bloco via Bitswap.");
+    throw lastErr instanceof Error
+      ? lastErr
+      : new Error(
+          this.wireCipher
+            ? "Falha ao buscar bloco cifrado dos peers da cadeia."
+            : "Falha ao buscar bloco via Bitswap."
+        );
   }
 
   async fetchDag(rootCid: CID, stopAtCids?: Set<string>): Promise<number> {
@@ -473,7 +549,11 @@ export class HeliaP2pTransport implements ISyncTransport {
         this.blockstore,
         this.getDirectPeerCandidates(),
         rootCid,
-        stopAtCids
+        stopAtCids,
+        {
+          wireCipher: this.wireCipher ?? undefined,
+          chainFingerprint: this.chainFingerprint,
+        }
       );
       if (viaCar !== null) {
         return viaCar;
@@ -508,21 +588,28 @@ export class HeliaP2pTransport implements ISyncTransport {
   }
 
   private async runChannelDiscovery(): Promise<void> {
-    if (!this.helia || !this.channelCid) return;
-    await this.discovery.runDiscoveryRound({
-      node: this.helia,
-      channelCid: this.channelCid,
-      ownId: this.getPeerId(),
-      listenMultiaddrs: this.getMultiaddrs(),
-      discoveredPeers: this.discoveredPeers,
-      peerDialCooldownUntil: this.peerDialCooldownUntil,
-      dialPeer: (peerId, addrs) => this.dialPeer(peerId, addrs),
-      onRemoteRootDiscovered: (remoteCid) => {
-        for (const listener of this.rootDiscoveredListeners) {
-          listener(remoteCid);
-        }
-      },
-    });
+    if (!this.helia || !this.channelCid || this.discoveryInFlight) return;
+    this.discoveryInFlight = true;
+    try {
+      await this.discovery.runDiscoveryRound({
+        node: this.helia,
+        channelCid: this.channelCid,
+        ownId: this.getPeerId(),
+        listenMultiaddrs: this.getMultiaddrs(),
+        discoveredPeers: this.discoveredPeers,
+        peerDialCooldownUntil: this.peerDialCooldownUntil,
+        dialPeer: (peerId, addrs) => this.dialPeer(peerId, addrs),
+        onRemoteRootDiscovered: (remoteCid) => {
+          for (const listener of this.rootDiscoveredListeners) {
+            listener(remoteCid);
+          }
+        },
+      });
+      pruneMapLimit(this.discoveredPeers, MAX_CACHED_PEERS);
+      pruneMapLimit(this.peerDialCooldownUntil, MAX_CACHED_PEERS);
+    } finally {
+      this.discoveryInFlight = false;
+    }
   }
 
   private clearTimers(): void {

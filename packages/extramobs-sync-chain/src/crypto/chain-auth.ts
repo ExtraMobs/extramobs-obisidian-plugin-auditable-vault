@@ -7,6 +7,7 @@ import {
   toArrayBuffer,
   UTF8_ENCODER,
 } from "../core/encoding";
+import { AesGcmBlockTransform } from "./block-transform";
 
 export const HYBRID_SIG_ALG = "ed25519+ml-dsa-65" as const;
 
@@ -159,6 +160,7 @@ export class HybridChainAuth implements IRootSigner, IRootVerifier {
   private readonly ed25519PublicKey: Uint8Array;
   private readonly mlDsaSecretKey: Uint8Array;
   private readonly mlDsaPublicKey: Uint8Array;
+  private pubsubKeyPromise: Promise<CryptoKey> | null = null;
 
   private constructor(
     ed25519Seed: Uint8Array,
@@ -252,16 +254,13 @@ export class HybridChainAuth implements IRootSigner, IRootVerifier {
     globalThis.crypto.getRandomValues(iv);
     const aesKey = await globalThis.crypto.subtle.importKey(
       "raw",
-      this.inviteWrapKey.buffer.slice(
-        this.inviteWrapKey.byteOffset,
-        this.inviteWrapKey.byteOffset + this.inviteWrapKey.byteLength
-      ) as ArrayBuffer,
+      toArrayBuffer(this.inviteWrapKey),
       { name: "AES-GCM" },
       false,
       ["encrypt"]
     );
     const encrypted = new Uint8Array(
-      await globalThis.crypto.subtle.encrypt({ name: "AES-GCM", iv }, aesKey, plain as BufferSource)
+      await globalThis.crypto.subtle.encrypt({ name: "AES-GCM", iv }, aesKey, toArrayBuffer(plain))
     );
     return bytesToHex(concatBytes(iv, encrypted));
   }
@@ -284,10 +283,7 @@ export class HybridChainAuth implements IRootSigner, IRootVerifier {
     );
     const aesKey = await globalThis.crypto.subtle.importKey(
       "raw",
-      inviteWrapKey.buffer.slice(
-        inviteWrapKey.byteOffset,
-        inviteWrapKey.byteOffset + inviteWrapKey.byteLength
-      ) as ArrayBuffer,
+      toArrayBuffer(inviteWrapKey),
       { name: "AES-GCM" },
       false,
       ["decrypt"]
@@ -295,7 +291,7 @@ export class HybridChainAuth implements IRootSigner, IRootVerifier {
     let plain: Uint8Array;
     try {
       plain = new Uint8Array(
-        await globalThis.crypto.subtle.decrypt({ name: "AES-GCM", iv }, aesKey, ciphertext)
+        await globalThis.crypto.subtle.decrypt({ name: "AES-GCM", iv }, aesKey, toArrayBuffer(ciphertext))
       );
     } catch {
       throw new Error("Senha incorreta para este convite.");
@@ -337,24 +333,49 @@ export class HybridChainAuth implements IRootSigner, IRootVerifier {
     return new Uint8Array(this.ed25519Seed);
   }
 
-  private async getPubSubEncryptionKey(usage: KeyUsage): Promise<CryptoKey> {
-    const keyBytes = await sha256Bytes(
-      concatBytes(
-        UTF8_ENCODER.encode("extramobs-pubsub-enc:"),
-        this.ed25519Seed,
-        this.mlDsaSeed
-      )
+  /**
+   * Cria `AesGcmBlockTransform` com chave dedicada de 256 bits (`extramobs-block-enc:`)
+   * para cifragem dos blocos `dag-cbor` em disco.
+   */
+  createBlockTransform(options?: { allowLegacyPlaintext?: boolean }): AesGcmBlockTransform {
+    return AesGcmBlockTransform.fromSecretBytes(
+      concatBytes(this.ed25519Seed, this.mlDsaSeed),
+      "extramobs-block-enc:",
+      options
     );
-    return globalThis.crypto.subtle.importKey(
-      "raw",
-      keyBytes.buffer.slice(
-        keyBytes.byteOffset,
-        keyBytes.byteOffset + keyBytes.byteLength
-      ) as ArrayBuffer,
-      { name: "AES-GCM" },
-      false,
-      [usage]
+  }
+
+  /**
+   * Cria `AesGcmBlockTransform` (`IWireCipher`) com chave dedicada de 256 bits (`extramobs-wire-enc:`)
+   * para cifragem estrita de RPC P2P e registros IPNS públicos.
+   */
+  createWireCipher(): AesGcmBlockTransform {
+    return AesGcmBlockTransform.fromSecretBytes(
+      concatBytes(this.ed25519Seed, this.mlDsaSeed),
+      "extramobs-wire-enc:",
+      { allowLegacyPlaintext: false }
     );
+  }
+
+  private getPubSubEncryptionKey(): Promise<CryptoKey> {
+    if (!this.pubsubKeyPromise) {
+      this.pubsubKeyPromise = sha256Bytes(
+        concatBytes(
+          UTF8_ENCODER.encode("extramobs-pubsub-enc:"),
+          this.ed25519Seed,
+          this.mlDsaSeed
+        )
+      ).then((keyBytes) =>
+        globalThis.crypto.subtle.importKey(
+          "raw",
+          toArrayBuffer(keyBytes),
+          { name: "AES-GCM" },
+          false,
+          ["encrypt", "decrypt"]
+        )
+      );
+    }
+    return this.pubsubKeyPromise;
   }
 
   async encryptEnvelopePayload(
@@ -362,14 +383,11 @@ export class HybridChainAuth implements IRootSigner, IRootVerifier {
   ): Promise<{ iv: Uint8Array; ciphertext: Uint8Array }> {
     const iv = new Uint8Array(12);
     globalThis.crypto.getRandomValues(iv);
-    const key = await this.getPubSubEncryptionKey("encrypt");
+    const key = await this.getPubSubEncryptionKey();
     const encrypted = await globalThis.crypto.subtle.encrypt(
       { name: "AES-GCM", iv },
       key,
-      plaintext.buffer.slice(
-        plaintext.byteOffset,
-        plaintext.byteOffset + plaintext.byteLength
-      ) as ArrayBuffer
+      toArrayBuffer(plaintext)
     );
     return {
       iv,
@@ -378,17 +396,14 @@ export class HybridChainAuth implements IRootSigner, IRootVerifier {
   }
 
   async decryptEnvelopePayload(iv: Uint8Array, ciphertext: Uint8Array): Promise<Uint8Array> {
-    const key = await this.getPubSubEncryptionKey("decrypt");
+    const key = await this.getPubSubEncryptionKey();
     const decrypted = await globalThis.crypto.subtle.decrypt(
       {
         name: "AES-GCM",
-        iv: iv.buffer.slice(iv.byteOffset, iv.byteOffset + iv.byteLength) as ArrayBuffer,
+        iv: toArrayBuffer(iv),
       },
       key,
-      ciphertext.buffer.slice(
-        ciphertext.byteOffset,
-        ciphertext.byteOffset + ciphertext.byteLength
-      ) as ArrayBuffer
+      toArrayBuffer(ciphertext)
     );
     return new Uint8Array(decrypted);
   }
