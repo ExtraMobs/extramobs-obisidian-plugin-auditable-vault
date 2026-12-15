@@ -499,12 +499,15 @@ export class SyncChainManager<TApplyResult = unknown> {
     this.events.onPeersChanged?.();
   }
 
-  async broadcastRepoReset(clearVault: boolean): Promise<string> {
+  async broadcastRepoReset(
+    clearVault: boolean,
+    resetOverride?: { resetId: string; resetAt: number }
+  ): Promise<string> {
     if (!this.config || !this.envelopeCodec) {
       throw new Error("Sincronização não conectada.");
     }
-    const resetId = randomHex(12);
-    const resetAt = Date.now();
+    const resetId = resetOverride?.resetId || randomHex(12);
+    const resetAt = resetOverride?.resetAt ?? Date.now();
     addBoundedSetEntry(this.appliedResets, resetId);
     this.clearRetryTimers();
     this.announcedForRemote.clear();
@@ -519,10 +522,7 @@ export class SyncChainManager<TApplyResult = unknown> {
       senderIpns: this.config.deviceIpns,
       deviceName: this.config.deviceName || "Obsidian",
     });
-    const newRootCid = await this.state.getRootCidString();
-    if (newRootCid) {
-      void this.transport.publishChainRootPointer?.(newRootCid).catch(() => {});
-    }
+    await this.publishCurrentRoot();
     return resetId;
   }
 
@@ -743,7 +743,7 @@ export class SyncChainManager<TApplyResult = unknown> {
 
     const remoteCid = CID.parse(remoteCidString.trim());
     const remoteCidStr = remoteCid.toString();
-    const localCid = await this.state.getRootCidString();
+    let localCid = await this.state.getRootCidString();
     if (localCid && localCid === remoteCidStr) {
       this.logOp("info", "local", "sync_skipped", "Raiz remota já idêntica à local", remoteCidStr);
       return null;
@@ -767,6 +767,28 @@ export class SyncChainManager<TApplyResult = unknown> {
       );
       this.events.onSecurityRejection?.(inspection.reason, remoteCidStr);
       return null;
+    }
+
+    if (inspection.pendingRemoteReset) {
+      const r = inspection.pendingRemoteReset;
+      if (!this.appliedResets.has(r.resetId)) {
+        addBoundedSetEntry(this.appliedResets, r.resetId);
+        this.clearRetryTimers();
+        this.announcedForRemote.clear();
+        this.inFlightRootCids.clear();
+        this.failedDiscoveredCids.clear();
+        await this.events.onRepoReset?.({
+          resetId: r.resetId,
+          resetAt: r.resetAt,
+          clearVault: Boolean(r.clearVault),
+          senderIpns: r.resetByIpns,
+          deviceName: r.resetByDeviceName || r.resetByIpns.slice(0, 12),
+        });
+      }
+      localCid = await this.state.getRootCidString();
+      if (localCid && localCid === remoteCidStr) {
+        return null;
+      }
     }
 
     if (!inspection.remoteHasUpdates) {
@@ -1012,8 +1034,12 @@ export class SyncChainManager<TApplyResult = unknown> {
     this.processingQueue = this.processingQueue
       .then(async () => {
         try {
-          await this.syncFromRemoteCid(cleanCid, senderMeta);
-          this.failedDiscoveredCids.delete(cleanCid);
+          const applied = await this.syncFromRemoteCid(cleanCid, senderMeta);
+          if (source === "discovery" && !applied) {
+            setBoundedMapEntry(this.failedDiscoveredCids, cleanCid, Date.now() + 600_000);
+          } else {
+            this.failedDiscoveredCids.delete(cleanCid);
+          }
         } finally {
           this.inFlightRootCids.delete(cleanCid);
         }

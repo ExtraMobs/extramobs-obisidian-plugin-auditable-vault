@@ -9,9 +9,22 @@ export interface SyncPeerRecord {
   removedAt?: number;
 }
 
+export interface RepoResetState {
+  resetId: string;
+  resetAt: number;
+  clearVault: boolean;
+  resetByIpns: string;
+  resetByDeviceName: string;
+}
+
 export type RemoteRootInspection =
   | { valid: false; reason: string }
-  | { valid: true; remoteHasUpdates: boolean; localHasUpdatesForRemote: boolean };
+  | {
+      valid: true;
+      remoteHasUpdates: boolean;
+      localHasUpdatesForRemote: boolean;
+      pendingRemoteReset?: RepoResetState;
+    };
 
 export interface ItemSyncContext {
   itemPath: string;

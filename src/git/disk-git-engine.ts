@@ -1,4 +1,9 @@
-import { AsyncSerialQueue, UTF8_ENCODER, type IBlockTransform } from "extramobs-sync-chain";
+import {
+  AsyncSerialQueue,
+  UTF8_ENCODER,
+  type IBlockTransform,
+  type RepoResetState,
+} from "extramobs-sync-chain";
 import { IpldRepoBridge, type ImportCarResult, type MergeRefsResult } from "../ipld/ipld-repo-bridge";
 import {
   compareDevicePriority,
@@ -158,7 +163,7 @@ export class DiskGitEngine implements IGitAuditEngine {
    * Apaga completamente o histórico Git e os blocos IPLD locais (.git/refs/heads, .git/objects, .git/ipld),
    * recriando um repositório vazio com novo `RepoRoot` e preservando `peers` e `auth` em memória.
    */
-  async resetRepository(): Promise<void> {
+  async resetRepository(resetState?: RepoResetState | null): Promise<void> {
     return this.queue.enqueue(async () => {
       await this.removeTree(".git/refs/heads");
       await this.removeTree(".git/objects");
@@ -167,6 +172,9 @@ export class DiskGitEngine implements IGitAuditEngine {
       await this.storage.writeBinary(".git/HEAD", UTF8_ENCODER.encode("ref: refs/heads/main\n"));
       this.initialized = false;
       await this.ensureGitSkeleton();
+      if (resetState) {
+        this.ipld.setLastReset(resetState);
+      }
       await this.ipld.syncRoot();
       this.initialized = true;
     });

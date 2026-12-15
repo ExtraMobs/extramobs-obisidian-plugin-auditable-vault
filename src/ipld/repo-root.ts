@@ -6,6 +6,7 @@ import {
   type IRootSigner,
   type IRootVerifier,
   type RepoRootHybridSignature,
+  type RepoResetState,
 } from "extramobs-sync-chain";
 import type { IBinaryStorageAdapter } from "../git/storage-adapter";
 import { cidToGitSha, DAG_CBOR_CODEC, gitShaToCid } from "./git-cid";
@@ -72,11 +73,13 @@ export interface IpldRepoRoot {
   head: string;
   refs: Record<string, CID>;
   peers?: RepoRootPeer[];
+  lastReset?: RepoResetState;
   signature?: RepoRootHybridSignature;
 }
 
 export interface EncodeRepoRootOptions {
   peers?: RepoRootPeer[];
+  lastReset?: RepoResetState | null;
   signer?: IRootSigner | null;
 }
 
@@ -102,10 +105,33 @@ function normalizeSortedPeers(peers?: RepoRootPeer[]): RepoRootPeer[] {
   return Array.from(byIpns.values()).sort((a, b) => a.ipnsKey.localeCompare(b.ipnsKey));
 }
 
+function normalizeResetState(reset: RepoResetState): RepoResetState {
+  return {
+    resetId: reset.resetId,
+    resetAt: reset.resetAt,
+    clearVault: Boolean(reset.clearVault),
+    resetByIpns: reset.resetByIpns,
+    resetByDeviceName: reset.resetByDeviceName,
+  };
+}
+
+export function isResetNewer(
+  candidate?: RepoResetState | null,
+  baseline?: RepoResetState | null
+): boolean {
+  if (!candidate || !candidate.resetId || candidate.resetAt <= 0) return false;
+  if (!baseline || !baseline.resetId || baseline.resetAt <= 0) return true;
+  if (candidate.resetAt !== baseline.resetAt) {
+    return candidate.resetAt > baseline.resetAt;
+  }
+  return candidate.resetId > baseline.resetId;
+}
+
 function buildCanonicalUnsignedV2(
   head: string,
   refs: Record<string, CID>,
-  peers: RepoRootPeer[]
+  peers: RepoRootPeer[],
+  lastReset?: RepoResetState | null
 ): Omit<IpldRepoRoot, "signature"> {
   return {
     version: 2,
@@ -113,6 +139,7 @@ function buildCanonicalUnsignedV2(
     head,
     refs,
     peers,
+    ...(lastReset ? { lastReset: normalizeResetState(lastReset) } : {}),
   };
 }
 
@@ -128,10 +155,11 @@ export async function encodeRepoRoot(
 ): Promise<{ cid: CID; bytes: Uint8Array; value: IpldRepoRoot }> {
   const refs = normalizeSortedRefs(refsByName);
   const peers = normalizeSortedPeers(options?.peers);
+  const lastReset = options?.lastReset ? normalizeResetState(options.lastReset) : undefined;
   const signer = options?.signer ?? null;
 
   let value: IpldRepoRoot;
-  if (peers.length === 0 && !signer) {
+  if (peers.length === 0 && !signer && !lastReset) {
     value = {
       version: 1,
       format: REPO_ROOT_FORMAT,
@@ -139,7 +167,7 @@ export async function encodeRepoRoot(
       refs,
     };
   } else {
-    const unsigned = buildCanonicalUnsignedV2(head, refs, peers);
+    const unsigned = buildCanonicalUnsignedV2(head, refs, peers, lastReset);
     if (signer) {
       const canonicalBytes = dagCbor.encode(unsigned);
       const signature = await signer.signPayload(canonicalBytes);
@@ -200,6 +228,25 @@ export function decodeRepoRoot(bytes: Uint8Array): IpldRepoRoot {
       )
     : undefined;
 
+  let lastReset: RepoResetState | undefined;
+  const rawReset = (decoded as Partial<IpldRepoRoot>).lastReset;
+  if (
+    rawReset &&
+    typeof rawReset === "object" &&
+    typeof rawReset.resetId === "string" &&
+    typeof rawReset.resetAt === "number" &&
+    typeof rawReset.resetByIpns === "string" &&
+    typeof rawReset.resetByDeviceName === "string"
+  ) {
+    lastReset = normalizeResetState({
+      resetId: rawReset.resetId,
+      resetAt: rawReset.resetAt,
+      clearVault: Boolean(rawReset.clearVault),
+      resetByIpns: rawReset.resetByIpns,
+      resetByDeviceName: rawReset.resetByDeviceName,
+    });
+  }
+
   let signature: RepoRootHybridSignature | undefined;
   if (decoded.signature && typeof decoded.signature === "object") {
     const s = decoded.signature as Partial<RepoRootHybridSignature>;
@@ -226,6 +273,7 @@ export function decodeRepoRoot(bytes: Uint8Array): IpldRepoRoot {
     head: decoded.head,
     refs: normalizedRefs,
     ...(peers !== undefined ? { peers } : {}),
+    ...(lastReset !== undefined ? { lastReset } : {}),
     ...(signature !== undefined ? { signature } : {}),
   };
 }
@@ -252,7 +300,12 @@ export async function verifyRepoRootBytes(
     return { ok: false, reason: "RepoRoot sem campo signature." };
   }
 
-  const unsigned = buildCanonicalUnsignedV2(root.head, root.refs, root.peers ?? []);
+  const unsigned = buildCanonicalUnsignedV2(
+    root.head,
+    root.refs,
+    root.peers ?? [],
+    root.lastReset ?? null
+  );
   const canonicalBytes = dagCbor.encode(unsigned);
   const valid = await verifier.verifyPayload(canonicalBytes, root.signature);
   if (!valid) {

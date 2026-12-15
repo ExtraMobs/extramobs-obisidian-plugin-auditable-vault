@@ -118,6 +118,7 @@ let encodeRepoRoot;
 let verifyRepoRootBytes;
 let SyncChainManager;
 let createGitSyncChainManager;
+let GitSyncStateAdapter;
 let SyncLogStore;
 let AuditController;
 let buildCommitGraph;
@@ -190,7 +191,7 @@ export {
   SyncChainManager,
   SyncLogStore,
 } from ${JSON.stringify(join(projectRoot, "packages/extramobs-sync-chain/src/index.ts"))};
-export { createGitSyncChainManager } from ${JSON.stringify(join(projectRoot, "src/sync/git-sync-state-adapter.ts"))};
+export { createGitSyncChainManager, GitSyncStateAdapter } from ${JSON.stringify(join(projectRoot, "src/sync/git-sync-state-adapter.ts"))};
 export { encodeRepoRoot, verifyRepoRootBytes } from ${JSON.stringify(join(projectRoot, "src/ipld/repo-root.ts"))};
 export { AuditController } from ${JSON.stringify(join(projectRoot, "src/audit/audit-controller.ts"))};
 export { DraftQueue } from ${JSON.stringify(join(projectRoot, "src/audit/draft-queue.ts"))};
@@ -243,6 +244,7 @@ export { computeLineDiff, computeDiffStats } from ${JSON.stringify(join(projectR
   verifyRepoRootBytes = loaded.verifyRepoRootBytes;
   SyncChainManager = loaded.SyncChainManager;
   createGitSyncChainManager = loaded.createGitSyncChainManager;
+  GitSyncStateAdapter = loaded.GitSyncStateAdapter;
   SyncLogStore = loaded.SyncLogStore;
   AuditController = loaded.AuditController;
   buildCommitGraph = loaded.buildCommitGraph;
@@ -3542,7 +3544,9 @@ describe("Encrypted PubSub Protocol (root_request, zero-loop convergence, file_r
 
     // 1. Broadcast com clearVault = false
     const resetId1 = await managerA.broadcastRepoReset(false);
-    await new Promise((r) => setTimeout(r, 30));
+    for (let i = 0; i < 40 && (resetsAppliedOnB.length < 1 || acksReceivedByA.length < 1); i++) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
     assert.equal(resetsAppliedOnB.length, 1);
     assert.equal(resetsAppliedOnB[0].resetId, resetId1);
     assert.equal(resetsAppliedOnB[0].clearVault, false);
@@ -3552,7 +3556,9 @@ describe("Encrypted PubSub Protocol (root_request, zero-loop convergence, file_r
 
     // 2. Broadcast com clearVault = true
     const resetId2 = await managerA.broadcastRepoReset(true);
-    await new Promise((r) => setTimeout(r, 30));
+    for (let i = 0; i < 40 && (resetsAppliedOnB.length < 2 || acksReceivedByA.length < 2); i++) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
     assert.equal(resetsAppliedOnB.length, 2);
     assert.equal(resetsAppliedOnB[1].resetId, resetId2);
     assert.equal(resetsAppliedOnB[1].clearVault, true);
@@ -3571,7 +3577,9 @@ describe("Encrypted PubSub Protocol (root_request, zero-loop convergence, file_r
     for (const listener of bus) {
       await listener(dupEnv);
     }
-    await new Promise((r) => setTimeout(r, 30));
+    for (let i = 0; i < 40 && acksReceivedByA.length < 3; i++) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
     assert.equal(resetsAppliedOnB.length, 2);
     assert.equal(acksReceivedByA.length, 3);
     assert.equal(acksReceivedByA[2].resetId, resetId2);
@@ -3595,6 +3603,193 @@ describe("Encrypted PubSub Protocol (root_request, zero-loop convergence, file_r
 
     await managerA.disconnect();
     await managerB.disconnect();
+    await engineA.dispose();
+    await engineB.dispose();
+  });
+
+  it("enforces CRDT reset epoch via RepoRoot so stale peers cannot resurrect pre-reset notes and converge on reconnect", async () => {
+    const ipnsA = generateLocalDeviceIpns();
+    const ipnsB = generateLocalDeviceIpns();
+    const engineA = new DiskGitEngine({ storage: createInMemoryStorage(), deviceIpns: ipnsA });
+    const engineB = new DiskGitEngine({ storage: createInMemoryStorage(), deviceIpns: ipnsB });
+    await engineA.init();
+    await engineB.init();
+
+    const sharedBlocks = new Map();
+    const bus = [];
+    const makeTransport = (engine, peerId) => {
+      let status = "disconnected";
+      const bs = engine.getIpldBridge().getBlockstore();
+      const origPut = bs.put.bind(bs);
+      bs.put = async (cid, bytes) => {
+        sharedBlocks.set(cid.toString(), new Uint8Array(bytes));
+        return origPut(cid, bytes);
+      };
+      return {
+        getStatus: () => status,
+        getPeerId: () => peerId,
+        getNetworkStats: () => ({ connectedPeers: 1, channelSubscribers: 1, listenMultiaddrs: [] }),
+        async start() {
+          status = "connected";
+        },
+        async stop() {
+          status = "disconnected";
+        },
+        async dialPeer() {
+          return true;
+        },
+        async fetchBlock(cid) {
+          const bytes = sharedBlocks.get(cid.toString());
+          if (!bytes) throw new Error(`Missing block ${cid.toString()}`);
+          return bytes;
+        },
+        async fetchDag(rootCid) {
+          const stack = [rootCid];
+          const seen = new Set();
+          let count = 0;
+          while (stack.length > 0) {
+            const c = stack.pop();
+            const key = c.toString();
+            if (seen.has(key)) continue;
+            seen.add(key);
+            const bytes = sharedBlocks.get(key);
+            if (!bytes) continue;
+            if (!(await bs.has(c))) {
+              await bs.put(c, bytes);
+              count++;
+            }
+          }
+          return count;
+        },
+        async publishEnvelope(env) {
+          for (const cb of bus) await cb(env);
+        },
+        onEnvelope(cb) {
+          bus.push(cb);
+          return () => {
+            const idx = bus.indexOf(cb);
+            if (idx >= 0) bus.splice(idx, 1);
+          };
+        },
+        onPeerSubscribed() {
+          return () => {};
+        },
+      };
+    };
+
+    const appliedResetsB = [];
+    const managerA = createGitSyncChainManager(engineA, makeTransport(engineA, "12D3KooWEpochA"));
+    const managerB = createGitSyncChainManager(engineB, makeTransport(engineB, "12D3KooWEpochB"), {
+      onRepoReset: async (evt) => {
+        appliedResetsB.push(evt);
+        await engineB.resetRepository({
+          resetId: evt.resetId,
+          resetAt: evt.resetAt,
+          clearVault: evt.clearVault,
+          resetByIpns: evt.senderIpns,
+          resetByDeviceName: evt.deviceName,
+        });
+      },
+    });
+
+    await managerA.connect({ topic: "epoch-test", deviceIpns: ipnsA, deviceName: "PeerA" }, { password: "secret-epoch" });
+    await managerB.connect({ topic: "epoch-test", deviceIpns: ipnsB, deviceName: "PeerB" }, { password: "secret-epoch" });
+
+    // Ambos têm NotaAntiga.md e já trocaram peers antes da desconexão
+    await engineA.commitFile("NotaAntiga.md", "conteudo antigo", "init\n\nnote_created\nNotaAntiga.md");
+    await managerA.syncNow();
+    for (let i = 0; i < 40 && (await engineB.listBranches("NotaAntiga.md")).length === 0; i++) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal((await engineB.listBranches("NotaAntiga.md")).length, 1);
+    await managerB.syncNow();
+    for (let i = 0; i < 40; i++) {
+      const cidA = await engineA.getRootCidString();
+      const cidB = await engineB.getRootCidString();
+      if (cidA && cidA === cidB) break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+
+    // Peer B desconecta; Peer A reseta com clearVault=true gravando lastReset no RepoRoot
+    await managerB.disconnect();
+    const resetAt = Date.now() + 50;
+    const resetState = {
+      resetId: "reset-epoch-1",
+      resetAt,
+      clearVault: true,
+      resetByIpns: ipnsA,
+      resetByDeviceName: "PeerA",
+    };
+    await engineA.resetRepository(resetState);
+    const resetRootCidA = await engineA.getRootCidString();
+    assert.equal((await engineA.listBranches("NotaAntiga.md")).length, 0);
+
+    // Peer B reconecta com estado antigo e envia seu RepoRoot pré-reset primeiro
+    await managerB.connect({ topic: "epoch-test", deviceIpns: ipnsB, deviceName: "PeerB" }, { password: "secret-epoch" });
+    await managerB.syncNow();
+    for (let i = 0; i < 60; i++) {
+      if (appliedResetsB.length >= 1 && (await engineB.listBranches("NotaAntiga.md")).length === 0) {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 25));
+    }
+
+    // Peer A NÃO ressuscitou NotaAntiga.md e reanunciou seu RepoRoot pós-reset para Peer B
+    assert.equal((await engineA.listBranches("NotaAntiga.md")).length, 0);
+    assert.equal(appliedResetsB.length, 1);
+    assert.equal(appliedResetsB[0].resetId, "reset-epoch-1");
+    assert.equal(appliedResetsB[0].clearVault, true);
+    assert.equal((await engineB.listBranches("NotaAntiga.md")).length, 0);
+    assert.equal(await engineA.getRootCidString(), resetRootCidA);
+    assert.deepEqual(engineB.getIpldBridge().getLastReset(), resetState);
+
+    await managerA.disconnect();
+    await managerB.disconnect();
+    await engineA.dispose();
+    await engineB.dispose();
+  });
+
+  it("never resurrects deleted notes or edit pointers when an older RepoRoot arrives from DHT/IPNS", async () => {
+    const ipnsA = generateLocalDeviceIpns();
+    const ipnsB = generateLocalDeviceIpns();
+    const engineA = new DiskGitEngine({ storage: createInMemoryStorage(), deviceIpns: ipnsA });
+    const engineB = new DiskGitEngine({ storage: createInMemoryStorage(), deviceIpns: ipnsB });
+    await engineA.init();
+    await engineB.init();
+
+    const auth = await HybridChainAuth.fromPassword("no-resurrect-pwd", "no-resurrect");
+    engineA.getIpldBridge().setAuth(auth);
+    engineB.getIpldBridge().setAuth(auth);
+
+    // Peer A cria e edita NotaApagada.md (gerando branch ativa + ponteiro edit_)
+    const c1 = await engineA.commitFile("NotaApagada.md", "v1", "init\n\nnote_created\nNotaApagada.md");
+    await engineA.setEditPointer("NotaApagada.md", c1.branchName, c1.commitSha);
+    const oldCar = await engineA.exportCar();
+    await engineB.importCar(oldCar);
+
+    const oldRootCid = await engineA.getIpldBridge().getRootCid();
+    assert.ok(oldRootCid);
+    const oldRootBytes = await engineA.getIpldBridge().getBlockstore().get(oldRootCid);
+
+    // Peer A apaga NotaApagada.md e Peer B sincroniza a exclusão
+    await engineA.deleteFile("NotaApagada.md");
+    const delCar = await engineA.exportCar();
+    await engineB.importCar(delCar);
+    assert.equal((await engineB.listBranches("NotaApagada.md")).length, 0);
+
+    // Injeta o RepoRoot antigo (pré-exclusão, com ref ativa + edit_) em Peer B -> deve ser ignorado!
+    const adapterB = new GitSyncStateAdapter(engineB);
+    const inspection = await adapterB.inspectRemoteRoot(oldRootCid, oldRootBytes, auth, ipnsB);
+    assert.equal(inspection.valid, true);
+    assert.equal(inspection.remoteHasUpdates, false);
+
+    // Mesmo chamando mergeRemoteRefs diretamente com as refs antigas, nada é recriado
+    const oldRoot = await engineA.getIpldBridge().getBlockstore().get(oldRootCid);
+    assert.ok(oldRoot);
+    await engineB.getIpldBridge().applyImportedRoot(oldRootCid, 0);
+    assert.equal((await engineB.listBranches("NotaApagada.md")).length, 0);
+    assert.equal(await engineB.getEditPointer("NotaApagada.md"), null);
+
     await engineA.dispose();
     await engineB.dispose();
   });

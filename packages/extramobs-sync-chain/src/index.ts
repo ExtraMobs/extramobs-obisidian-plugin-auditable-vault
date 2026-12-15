@@ -61,6 +61,7 @@ export type {
   ItemSyncContext,
   MatchedSyncItem,
   RemoteRootInspection,
+  RepoResetState,
   SyncPeerRecord,
 } from "./sync/state-adapter";
 export {

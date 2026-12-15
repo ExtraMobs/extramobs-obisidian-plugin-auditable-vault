@@ -6,7 +6,9 @@ import {
   generateChainSaltHex,
   HeliaP2pTransport,
   HybridChainAuth,
+  randomHex,
   SyncChainManager,
+  type RepoResetState,
   type SerializedChainCredentials,
   type SyncLogDirection,
   type SyncLogLevel,
@@ -155,7 +157,14 @@ export class SyncOrchestrator {
           deps.refreshSettingsTab();
         },
         onRepoReset: async (evt) => {
-          const deletedNotes = await this.executeLocalReset(evt.clearVault);
+          const resetState: RepoResetState = {
+            resetId: evt.resetId,
+            resetAt: evt.resetAt,
+            clearVault: evt.clearVault,
+            resetByIpns: evt.senderIpns,
+            resetByDeviceName: evt.deviceName,
+          };
+          const deletedNotes = await this.executeLocalReset(evt.clearVault, resetState);
           this.logOp(
             "warn",
             "in",
@@ -605,7 +614,18 @@ export class SyncOrchestrator {
   }
 
   async resetRepository(clearVault: boolean): Promise<void> {
-    const deletedNotes = await this.executeLocalReset(clearVault);
+    const sc = this.deps.getSettings().syncChain;
+    const resetId = randomHex(12);
+    const resetAt = Date.now();
+    const resetState: RepoResetState = {
+      resetId,
+      resetAt,
+      clearVault,
+      resetByIpns: sc.deviceIpns,
+      resetByDeviceName: sc.deviceName || "Obsidian",
+    };
+
+    const deletedNotes = await this.executeLocalReset(clearVault, resetState);
     const connected = this.syncManager.getStatus() === "connected";
 
     this.logOp(
@@ -617,7 +637,7 @@ export class SyncOrchestrator {
     );
 
     if (connected) {
-      await this.syncManager.broadcastRepoReset(clearVault);
+      await this.syncManager.broadcastRepoReset(clearVault, { resetId, resetAt });
     }
 
     new Notice(
@@ -628,7 +648,10 @@ export class SyncOrchestrator {
     this.deps.refreshSettingsTab();
   }
 
-  private async executeLocalReset(clearVault: boolean): Promise<number> {
+  private async executeLocalReset(
+    clearVault: boolean,
+    resetState?: RepoResetState | null
+  ): Promise<number> {
     if (this.autoSyncTimer !== null) {
       window.clearTimeout(this.autoSyncTimer);
       this.autoSyncTimer = null;
@@ -642,7 +665,7 @@ export class SyncOrchestrator {
     this.lastLocalActivityAt.clear();
 
     await this.deps.controller.clearAllState();
-    await this.deps.engine.resetRepository();
+    await this.deps.engine.resetRepository(resetState);
     if (clearVault) {
       return await this.deps.materializer.clearAllMarkdownFiles();
     }

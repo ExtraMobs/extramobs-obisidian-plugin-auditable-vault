@@ -5,6 +5,7 @@ import {
   type IBlockTransform,
   type IRootSigner,
   type IRootVerifier,
+  type RepoResetState,
 } from "extramobs-sync-chain";
 import {
   EDIT_BRANCH_PREFIX,
@@ -18,6 +19,7 @@ import { gitShaToCid } from "./git-cid";
 import { GitIpldBlockstore } from "./git-ipld-blockstore";
 import {
   isPeerActive,
+  isResetNewer,
   mergePeerRecord,
   publishRepoRoot,
   readCurrentRootCid,
@@ -58,6 +60,7 @@ export class IpldRepoBridge {
   private readonly blockstore: GitIpldBlockstore;
   private readonly peersByIpns = new Map<string, RepoRootPeer>();
   private readonly liveActivityByIpns = new Map<string, number>();
+  private lastReset: RepoResetState | null = null;
   private auth: (IRootSigner & IRootVerifier) | null = null;
 
   constructor(
@@ -167,10 +170,27 @@ export class IpldRepoBridge {
     return this.peersByIpns.get(ipnsKey)?.deviceName ?? null;
   }
 
+  getLastReset(): RepoResetState | null {
+    return this.lastReset;
+  }
+
+  setLastReset(reset: RepoResetState | null): void {
+    if (!reset) {
+      this.lastReset = null;
+      return;
+    }
+    if (isResetNewer(reset, this.lastReset)) {
+      this.lastReset = { ...reset };
+    }
+  }
+
   async hydratePeersFromCurrentRoot(): Promise<void> {
     const current = await readRepoRoot(this.blockstore, this.storage);
     if (current?.root.peers) {
       this.mergePeers(current.root.peers);
+    }
+    if (current?.root.lastReset) {
+      this.setLastReset(current.root.lastReset);
     }
   }
 
@@ -231,7 +251,16 @@ export class IpldRepoBridge {
           );
         });
 
-      if (refsMatch && peersMatch) {
+      const existingReset = existing.root.lastReset ?? null;
+      const lastResetMatch =
+        (this.lastReset === null && existingReset === null) ||
+        (this.lastReset !== null &&
+          existingReset !== null &&
+          this.lastReset.resetId === existingReset.resetId &&
+          this.lastReset.resetAt === existingReset.resetAt &&
+          Boolean(this.lastReset.clearVault) === Boolean(existingReset.clearVault));
+
+      if (refsMatch && peersMatch && lastResetMatch) {
         if (!this.auth && !existing.root.signature) {
           return existing.cid;
         }
@@ -246,6 +275,7 @@ export class IpldRepoBridge {
 
     return publishRepoRoot(this.blockstore, this.storage, head, allRefs, {
       peers,
+      lastReset: this.lastReset,
       signer: this.auth,
     });
   }
@@ -322,6 +352,9 @@ export class IpldRepoBridge {
     }
 
     this.mergePeers(loaded.root.peers);
+    if (loaded.root.lastReset) {
+      this.setLastReset(loaded.root.lastReset);
+    }
     const hadLocalRefs = Object.keys(await this.refs.listAllHeadRefs()).length > 0;
     const remoteShaRefs = repoRootRefsToShaMap(loaded.root);
     const mergedRefs = await this.mergeRemoteRefs(remoteShaRefs);
@@ -354,8 +387,11 @@ export class IpldRepoBridge {
     };
 
     const existingEditPaths = new Set<string>();
+    const activeLocalPathKeys = new Set<string>();
     const maxSeqByNamespacePath = new Map<string, number>();
     const localShasByNsKey = new Map<string, string[]>();
+    const allLocalHeadShas: string[] = [];
+    const deletedHeadShas: string[] = [];
 
     const recordNsSha = (nsKey: string, sha: string): void => {
       const list = localShasByNsKey.get(nsKey) ?? [];
@@ -369,16 +405,37 @@ export class IpldRepoBridge {
 
       if (!refName.startsWith("refs/heads/")) continue;
       const branch = refName.slice("refs/heads/".length);
-      if (branch.startsWith(EDIT_BRANCH_PREFIX) || branch.startsWith("deleted-")) continue;
+      if (branch.startsWith(EDIT_BRANCH_PREFIX)) continue;
+
+      if (!allLocalHeadShas.includes(sha)) {
+        allLocalHeadShas.push(sha);
+      }
+
+      if (branch.startsWith("deleted-")) {
+        if (!deletedHeadShas.includes(sha)) {
+          deletedHeadShas.push(sha);
+        }
+        continue;
+      }
 
       const parsed = parseAuditBranchName(branch);
       if (parsed) {
         const nsKey = parsed.deviceIpns ? `${parsed.deviceIpns}/${parsed.pathKey}` : parsed.pathKey;
+        activeLocalPathKeys.add(nsKey);
         const prev = maxSeqByNamespacePath.get(nsKey) ?? 0;
         if (parsed.sequence > prev) maxSeqByNamespacePath.set(nsKey, parsed.sequence);
         recordNsSha(nsKey, sha);
       }
     }
+
+    const isCoveredBy = async (remoteSha: string, tips: string[]): Promise<boolean> => {
+      for (const localTip of tips) {
+        if (localTip === remoteSha || (await this.objects.isAncestor(remoteSha, localTip))) {
+          return true;
+        }
+      }
+      return false;
+    };
 
     for (const [refName, remoteSha] of Object.entries(remoteRefs)) {
       if (!refName.startsWith("refs/heads/")) continue;
@@ -388,6 +445,13 @@ export class IpldRepoBridge {
       if (editPath) {
         const localEditSha = localRefs[refName];
         if (!existingEditPaths.has(editPath)) {
+          if (
+            !activeLocalPathKeys.has(editPath) &&
+            (await isCoveredBy(remoteSha, allLocalHeadShas))
+          ) {
+            result.unchanged.push(refName);
+            continue;
+          }
           await this.refs.createBranchAt(branchName, remoteSha);
           existingEditPaths.add(editPath);
           localRefs[refName] = remoteSha;
@@ -408,11 +472,24 @@ export class IpldRepoBridge {
 
       const localSha = localRefs[refName];
       if (!localSha) {
+        if (!branchName.startsWith("deleted-") && (await isCoveredBy(remoteSha, deletedHeadShas))) {
+          result.unchanged.push(refName);
+          continue;
+        }
         await this.refs.createBranchAt(branchName, remoteSha);
         localRefs[refName] = remoteSha;
+        if (!allLocalHeadShas.includes(remoteSha)) {
+          allLocalHeadShas.push(remoteSha);
+        }
+        if (branchName.startsWith("deleted-") && !deletedHeadShas.includes(remoteSha)) {
+          deletedHeadShas.push(remoteSha);
+        }
         const parsed = parseAuditBranchName(branchName);
         if (parsed) {
           const nsKey = parsed.deviceIpns ? `${parsed.deviceIpns}/${parsed.pathKey}` : parsed.pathKey;
+          if (!branchName.startsWith("deleted-")) {
+            activeLocalPathKeys.add(nsKey);
+          }
           const prev = maxSeqByNamespacePath.get(nsKey) ?? 0;
           if (parsed.sequence > prev) maxSeqByNamespacePath.set(nsKey, parsed.sequence);
           recordNsSha(nsKey, remoteSha);

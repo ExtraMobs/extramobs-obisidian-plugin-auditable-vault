@@ -17,7 +17,12 @@ import { EDIT_BRANCH_PREFIX, parseAuditBranchName } from "../git/branch-naming";
 import type { DiskGitEngine } from "../git/disk-git-engine";
 import { cidToGitSha } from "../ipld/git-cid";
 import type { ImportCarResult } from "../ipld/ipld-repo-bridge";
-import { isPeerActive, repoRootRefsToShaMap, verifyRepoRootBytes } from "../ipld/repo-root";
+import {
+  isPeerActive,
+  isResetNewer,
+  repoRootRefsToShaMap,
+  verifyRepoRootBytes,
+} from "../ipld/repo-root";
 
 /**
  * Adaptador que conecta o `DiskGitEngine` / `IpldRepoBridge` do plugin Obsidian
@@ -36,7 +41,8 @@ export class GitSyncStateAdapter implements ISyncStateAdapter<ImportCarResult> {
 
   async hasLocalData(): Promise<boolean> {
     const refs = await this.engine.getIpldBridge().listHeadRefs();
-    return Object.keys(refs).length > 0;
+    if (Object.keys(refs).length > 0) return true;
+    return this.engine.getIpldBridge().getLastReset() !== null;
   }
 
   setAuth(auth: HybridChainAuth | null): void {
@@ -82,6 +88,27 @@ export class GitSyncStateAdapter implements ISyncStateAdapter<ImportCarResult> {
 
     const bridge = this.engine.getIpldBridge();
     const objects = this.engine.getObjectStore();
+    const remoteReset = verification.root.lastReset ?? null;
+    const localReset = bridge.getLastReset();
+
+    // Época CRDT de reset: nunca ressuscita estado pré-reset e propaga resets mais novos
+    if (isResetNewer(localReset, remoteReset)) {
+      return {
+        valid: true,
+        remoteHasUpdates: false,
+        localHasUpdatesForRemote: true,
+      };
+    }
+
+    if (isResetNewer(remoteReset, localReset) && remoteReset) {
+      return {
+        valid: true,
+        remoteHasUpdates: true,
+        localHasUpdatesForRemote: false,
+        pendingRemoteReset: remoteReset,
+      };
+    }
+
     const remoteRefs = repoRootRefsToShaMap(verification.root);
     const localRefs = await bridge.listHeadRefs();
     const remotePeers = verification.root.peers ?? [];
@@ -104,26 +131,31 @@ export class GitSyncStateAdapter implements ISyncStateAdapter<ImportCarResult> {
 
     if (!remoteHasUpdates) {
       const localShasByNsKey = new Map<string, string[]>();
-      for (const [refName, sha] of Object.entries(localRefs)) {
-        if (!refName.startsWith("refs/heads/")) continue;
-        const branch = refName.slice("refs/heads/".length);
-        if (branch.startsWith(EDIT_BRANCH_PREFIX) || branch.startsWith("deleted-")) continue;
-        const parsed = parseAuditBranchName(branch);
-        if (!parsed) continue;
-        const nsKey = parsed.deviceIpns ? `${parsed.deviceIpns}/${parsed.pathKey}` : parsed.pathKey;
-        const list = localShasByNsKey.get(nsKey) ?? [];
-        if (!list.includes(sha)) list.push(sha);
-        localShasByNsKey.set(nsKey, list);
-      }
-
+      const activeLocalPathKeys = new Set<string>();
       const allLocalHeadShas: string[] = [];
+      const deletedHeadShas: string[] = [];
+
       for (const [refName, sha] of Object.entries(localRefs)) {
         if (!refName.startsWith("refs/heads/")) continue;
         const branch = refName.slice("refs/heads/".length);
         if (branch.startsWith(EDIT_BRANCH_PREFIX)) continue;
+
         if (!allLocalHeadShas.includes(sha)) {
           allLocalHeadShas.push(sha);
         }
+        if (branch.startsWith("deleted-")) {
+          if (!deletedHeadShas.includes(sha)) {
+            deletedHeadShas.push(sha);
+          }
+          continue;
+        }
+        const parsed = parseAuditBranchName(branch);
+        if (!parsed) continue;
+        const nsKey = parsed.deviceIpns ? `${parsed.deviceIpns}/${parsed.pathKey}` : parsed.pathKey;
+        activeLocalPathKeys.add(nsKey);
+        const list = localShasByNsKey.get(nsKey) ?? [];
+        if (!list.includes(sha)) list.push(sha);
+        localShasByNsKey.set(nsKey, list);
       }
 
       for (const [refName, remoteSha] of Object.entries(remoteRefs)) {
@@ -132,9 +164,21 @@ export class GitSyncStateAdapter implements ISyncStateAdapter<ImportCarResult> {
           let alreadyAncestral = false;
           if (refName.startsWith("refs/heads/")) {
             const branch = refName.slice("refs/heads/".length);
-            if (!branch.startsWith(EDIT_BRANCH_PREFIX) && !branch.startsWith("deleted-")) {
-              for (const localTip of allLocalHeadShas) {
-                if (localTip === remoteSha || (await objects.isAncestor(remoteSha, localTip))) {
+            if (branch.startsWith(EDIT_BRANCH_PREFIX)) {
+              const rest = branch.slice(EDIT_BRANCH_PREFIX.length);
+              const slashIdx = rest.lastIndexOf("/");
+              const editPath = slashIdx > 0 ? rest.slice(0, slashIdx) : "";
+              if (!activeLocalPathKeys.has(editPath)) {
+                for (const localTip of allLocalHeadShas) {
+                  if (localTip === remoteSha || (await objects.isAncestor(remoteSha, localTip))) {
+                    alreadyAncestral = true;
+                    break;
+                  }
+                }
+              }
+            } else if (!branch.startsWith("deleted-")) {
+              for (const delTip of deletedHeadShas) {
+                if (delTip === remoteSha || (await objects.isAncestor(remoteSha, delTip))) {
                   alreadyAncestral = true;
                   break;
                 }
