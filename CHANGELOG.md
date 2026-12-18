@@ -2,6 +2,20 @@
 
 Todas as mudanças notáveis deste projeto serão documentadas neste arquivo.
 
+## [0.0.6] - 2026-12-18
+
+### Adicionado
+- **Relógio lógico híbrido (HLC)**: o horário de commits e mensagens de sincronização é o relógio do aparelho mais um deslocamento que só cresce, ajustado ao horário mais adiantado visto nas mensagens assinadas da grade (limite de +24h).
+  - Um aparelho com o relógio atrasado passa a gravar suas edições depois do que já recebeu, e não perde mais o "vence o mais recente" por causa da hora errada.
+  - O horário nunca volta para trás, mesmo se o sistema corrigir a hora, e é salvo por aparelho.
+
+### Alterado
+- **Horários gravados sempre em UTC+0**: commits são gravados com fuso `+0000`, e o nome de arquivamento de notas excluídas também usa UTC.
+- As telas (histórico, última atividade dos aparelhos e logs) convertem os horários para o fuso local do aparelho, sempre no formato `DD/MM/AAAA HH:mm[:ss]`.
+- Formato dos commits e das mensagens inalterado: compatível com aparelhos na 0.0.5 e com o histórico existente.
+
+**Full Changelog**: https://github.com/ExtraMobs/extramobs-obisidian-plugin-auditable-vault/compare/0.0.5...0.0.6
+
 ## [0.0.5] - 2026-12-18
 
 ### Adicionado
