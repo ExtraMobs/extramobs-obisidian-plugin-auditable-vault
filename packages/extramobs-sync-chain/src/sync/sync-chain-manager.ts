@@ -1,4 +1,5 @@
 import { CID } from "multiformats/cid";
+import { addBounded, setBounded } from "../core/bounded";
 import { randomHex } from "../core/encoding";
 import type { HybridClock } from "../core/hybrid-clock";
 import {
@@ -119,21 +120,11 @@ const RETRY_DELAYS_MS = [4_000, 10_000];
 const MAX_TRACKED_STATE_ENTRIES = 200;
 
 function setBoundedMapEntry<K, V>(map: Map<K, V>, key: K, value: V): void {
-  map.set(key, value);
-  while (map.size > MAX_TRACKED_STATE_ENTRIES) {
-    const oldest = map.keys().next().value;
-    if (oldest === undefined) break;
-    map.delete(oldest);
-  }
+  setBounded(map, key, value, MAX_TRACKED_STATE_ENTRIES);
 }
 
 function addBoundedSetEntry<T>(set: Set<T>, value: T): void {
-  set.add(value);
-  while (set.size > MAX_TRACKED_STATE_ENTRIES) {
-    const oldest = set.values().next().value;
-    if (oldest === undefined) break;
-    set.delete(oldest);
-  }
+  addBounded(set, value, MAX_TRACKED_STATE_ENTRIES);
 }
 
 /**

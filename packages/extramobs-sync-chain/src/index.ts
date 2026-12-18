@@ -1,4 +1,5 @@
 export { AsyncSerialQueue } from "./core/async-queue";
+export { addBounded, setBounded, trimOldest } from "./core/bounded";
 export { HybridClock, type HybridClockOptions } from "./core/hybrid-clock";
 export {
   bytesToHex,

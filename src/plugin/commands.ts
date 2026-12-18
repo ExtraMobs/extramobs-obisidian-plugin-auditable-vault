@@ -107,7 +107,7 @@ async function openAuditModal(plugin: Plugin, ctx: AuditCommandsContext, targetF
     return;
   }
 
-  s.sync.requestFileSyncThrottled(activeFile.path);
+  s.sync.scheduler.requestFileSyncThrottled(activeFile.path);
 
   try {
     if (mdView?.file?.path === activeFile.path) {

@@ -5,6 +5,7 @@ import {
   UTF8_DECODER,
   UTF8_ENCODER,
 } from "../core/encoding";
+import { trimOldest } from "../core/bounded";
 import type { HybridClock } from "../core/hybrid-clock";
 import type { HybridChainAuth, RepoRootHybridSignature } from "../crypto/chain-auth";
 import type { SecurePubSubEnvelope, SerializedHybridSignature } from "./sync-transport";
@@ -222,11 +223,7 @@ export class HybridEnvelopeCodec implements IEnvelopeCodec {
       );
       this.seenNonces.set(envelope.nonce, now);
       this.clock?.observe(envelope.timestamp);
-      while (this.seenNonces.size > MAX_SEEN_NONCES) {
-        const oldest = this.seenNonces.keys().next().value;
-        if (!oldest) break;
-        this.seenNonces.delete(oldest);
-      }
+      trimOldest(this.seenNonces, MAX_SEEN_NONCES);
       return {
         ok: true,
         body: JSON.parse(UTF8_DECODER.decode(plaintext)) as PubSubMessageBody,

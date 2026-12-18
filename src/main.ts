@@ -84,7 +84,7 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
 
   async onunload(): Promise<void> {
     const services = this.services;
-    services?.sync.clearTimers();
+    services?.sync.scheduler.clearTimers();
     await this.handlers?.flushActiveEditor(formatCommitMessage("edit", "unload"));
     await services?.sync.dispose();
     await services?.syncLogStore.flush();

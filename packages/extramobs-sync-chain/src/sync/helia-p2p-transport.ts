@@ -9,6 +9,7 @@ import { peerIdFromString } from "@libp2p/peer-id";
 import { multiaddr } from "@multiformats/multiaddr";
 import { createHelia } from "helia";
 import { CID } from "multiformats/cid";
+import { trimOldest } from "../core/bounded";
 import * as rawCodec from "multiformats/codecs/raw";
 import { sha256 } from "multiformats/hashes/sha2";
 import { fromBase64, toBase64, UTF8_DECODER, UTF8_ENCODER } from "../core/encoding";
@@ -68,14 +69,6 @@ function createClosedHeliaBlockstore() {
     },
     async *getAll(): AsyncGenerator<never> {},
   };
-}
-
-function pruneMapLimit<K, V>(map: Map<K, V>, max: number): void {
-  while (map.size > max) {
-    const oldest = map.keys().next().value;
-    if (oldest === undefined) break;
-    map.delete(oldest);
-  }
 }
 
 function topicChannel(topic: string, chainFingerprint?: string): string {
@@ -565,8 +558,8 @@ export class HeliaP2pTransport implements ISyncTransport {
           }
         },
       });
-      pruneMapLimit(this.discoveredPeers, MAX_CACHED_PEERS);
-      pruneMapLimit(this.peerDialCooldownUntil, MAX_CACHED_PEERS);
+      trimOldest(this.discoveredPeers, MAX_CACHED_PEERS);
+      trimOldest(this.peerDialCooldownUntil, MAX_CACHED_PEERS);
     } finally {
       this.discoveryInFlight = false;
     }

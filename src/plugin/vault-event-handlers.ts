@@ -49,13 +49,13 @@ export class VaultEventHandlers {
     const file = mdView?.file;
     if (!s || !mdView || !isMarkdownFile(file)) return;
 
-    s.sync.clearIdleSealIfPath(file.path);
+    s.sync.scheduler.clearIdleSealIfPath(file.path);
     const content = mdView.editor.getValue();
     await s.controller.ensureFileTracked(file.path, content);
     await s.controller.closeEditGroup(file.path, content, reason, (branchName) => {
       this.notifyBifurcation(branchName);
     });
-    s.sync.scheduleAutoSyncPublish();
+    s.sync.scheduler.scheduleAutoSyncPublish();
   }
 
   /** Começa a rastrear a nota que já estava aberta quando o plugin carregou. */
@@ -76,23 +76,23 @@ export class VaultEventHandlers {
         onProgrammaticEdit: (vaultPath, currentContent) =>
           this.handleProgrammaticEdit(vaultPath, currentContent),
         onGroupBoundary: (vaultPath, closedContent, nextContent) => {
-          this.services()?.sync.noteLocalActivity(vaultPath);
+          this.services()?.sync.scheduler.noteLocalActivity(vaultPath);
           void this.handleGroupBoundary(vaultPath, closedContent, nextContent);
         },
         onNativeUndo: (vaultPath, beforeContent, afterContent) => {
           const s = this.services();
           void s?.controller
             .syncAfterNativeUndo(vaultPath, beforeContent, afterContent)
-            .then(() => this.services()?.sync.scheduleAutoSyncPublish(400));
+            .then(() => this.services()?.sync.scheduler.scheduleAutoSyncPublish(400));
         },
         onNativeRedo: (vaultPath, afterContent) => {
           const s = this.services();
           void s?.controller
             .syncAfterNativeRedo(vaultPath, afterContent)
-            .then(() => this.services()?.sync.scheduleAutoSyncPublish(400));
+            .then(() => this.services()?.sync.scheduler.scheduleAutoSyncPublish(400));
         },
         onCursorActivity: (vaultPath) => {
-          this.services()?.sync.noteLocalActivity(vaultPath);
+          this.services()?.sync.scheduler.noteLocalActivity(vaultPath);
         },
       })
     );
@@ -135,7 +135,7 @@ export class VaultEventHandlers {
         void s?.controller
           .handleDelete(file.path)
           .then(() => {
-            this.services()?.sync.scheduleAutoSyncPublish();
+            this.services()?.sync.scheduler.scheduleAutoSyncPublish();
           })
           .catch((err) => {
             console.error("Falha ao registrar exclusão da nota no histórico:", err);
@@ -149,15 +149,15 @@ export class VaultEventHandlers {
       void this.flushActiveEditor(formatCommitMessage("edit", "window_blur"));
     });
     this.plugin.registerDomEvent(window, "focus", () => {
-      this.services()?.sync.handleAppResume();
+      this.services()?.sync.scheduler.handleAppResume();
     });
     this.plugin.registerDomEvent(document, "visibilitychange", () => {
       if (document.visibilityState === "visible") {
-        this.services()?.sync.handleAppResume();
+        this.services()?.sync.scheduler.handleAppResume();
       }
     });
     this.plugin.registerDomEvent(window, "online", () => {
-      this.services()?.sync.handleNetworkOnline();
+      this.services()?.sync.scheduler.handleNetworkOnline();
     });
   }
 
@@ -166,7 +166,7 @@ export class VaultEventHandlers {
     s?.controller.recordLiveEdit(vaultPath, currentContent, formatCommitMessage("edit"), (branchName) => {
       this.notifyBifurcation(branchName);
     });
-    s?.sync.scheduleIdleSealAndPublish(vaultPath, 1_500);
+    s?.sync.scheduler.scheduleIdleSealAndPublish(vaultPath, 1_500);
   }
 
   /** Mudança no editor sem ação do usuário: com outro sincronizador ativo, pode ser uma chegada externa. */
@@ -183,7 +183,7 @@ export class VaultEventHandlers {
         () => diskHasContent(this.app, vaultPath, currentContent),
         (branchName) => this.notifyBifurcation(branchName)
       )
-      .then(() => this.services()?.sync.scheduleIdleSealAndPublish(vaultPath, 1_500))
+      .then(() => this.services()?.sync.scheduler.scheduleIdleSealAndPublish(vaultPath, 1_500))
       .catch((err) => console.error("Falha ao registrar mudança programática:", err));
   }
 
@@ -197,7 +197,7 @@ export class VaultEventHandlers {
     await s.controller.recordGroupBoundary(vaultPath, closedContent, nextContent, (branchName) => {
       this.notifyBifurcation(branchName);
     });
-    s.sync.scheduleIdleSealAndPublish(vaultPath, 1_500);
+    s.sync.scheduler.scheduleIdleSealAndPublish(vaultPath, 1_500);
   }
 
   private handleCreate(file: unknown): void {
@@ -214,7 +214,7 @@ export class VaultEventHandlers {
         }
       })
       .then(() => {
-        this.services()?.sync.scheduleAutoSyncPublish();
+        this.services()?.sync.scheduler.scheduleAutoSyncPublish();
       })
       .catch(() => {});
   }
@@ -228,7 +228,7 @@ export class VaultEventHandlers {
       .then((content) => this.services()?.controller.recordExternalArrival(file.path, content))
       .then((result) => {
         if (result === "external" || result === "known") {
-          this.services()?.sync.scheduleAutoSyncPublish();
+          this.services()?.sync.scheduler.scheduleAutoSyncPublish();
         }
       })
       .catch(() => {});
@@ -244,7 +244,7 @@ export class VaultEventHandlers {
     if (currentFile && currentPath === this.lastActiveMdPath) {
       const content = await readCurrentNoteContent(this.app, currentFile);
       await s.controller.ensureFileTracked(currentFile.path, content);
-      s.sync.requestFileSyncThrottled(currentFile.path);
+      s.sync.scheduler.requestFileSyncThrottled(currentFile.path);
       return;
     }
 
@@ -257,7 +257,7 @@ export class VaultEventHandlers {
           formatCommitMessage("edit", "switch_note"),
           (branchName) => this.notifyBifurcation(branchName)
         );
-        s.sync.scheduleAutoSyncPublish();
+        s.sync.scheduler.scheduleAutoSyncPublish();
       }
     }
 
@@ -271,10 +271,10 @@ export class VaultEventHandlers {
       const diskContent = await this.app.vault.read(currentFile);
       const result = await s.controller.recordExternalArrivalOnOpen(currentFile.path, content, diskContent);
       if (result === "external" || result === "known") {
-        s.sync.scheduleAutoSyncPublish();
+        s.sync.scheduler.scheduleAutoSyncPublish();
       }
     }
-    s.sync.requestFileSyncThrottled(currentFile.path);
+    s.sync.scheduler.requestFileSyncThrottled(currentFile.path);
   }
 
   private async handleFileRename(oldPath: string, file: TFile): Promise<void> {
@@ -285,6 +285,6 @@ export class VaultEventHandlers {
     if (this.lastActiveMdPath === oldPath) {
       this.lastActiveMdPath = file.path;
     }
-    s.sync.scheduleAutoSyncPublish();
+    s.sync.scheduler.scheduleAutoSyncPublish();
   }
 }
