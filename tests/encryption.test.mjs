@@ -90,6 +90,34 @@ describe("v0.0.4 End-to-End Encryption & Audit Fixes", () => {
     await engine.dispose();
   });
 
+  it("reopens with an encrypted root before the chain is unlocked, keeping peers and reset for after unlock", async () => {
+    const storage = createInMemoryStorage();
+    const ipns = generateLocalDeviceIpns();
+    const auth = await HybridChainAuth.fromPassword("reopen-pwd", "reopen", generateChainSaltHex());
+
+    const first = new DiskGitEngine({ storage, deviceIpns: ipns });
+    await first.init();
+    const firstAdapter = new GitSyncStateAdapter(first);
+    firstAdapter.setAuth(auth);
+    firstAdapter.registerPeer({ ipnsKey: "peer-remoto", deviceName: "Celular", addedAt: 1 });
+    await first.commitFile("A.md", "a", "init\n\nnote_created\nA.md");
+    const lockedRootCid = await firstAdapter.syncRoot();
+    await first.dispose();
+
+    // App reaberto: o motor inicia sem a chave da cadeia (como no onload)
+    const reopened = new DiskGitEngine({ storage, deviceIpns: ipns });
+    await reopened.init();
+    await reopened.commitFile("B.md", "b", "init\n\nnote_created\nB.md");
+    assert.equal(await reopened.getRootCidString(), lockedRootCid, "raiz cifrada não é sobrescrita antes do desbloqueio");
+
+    const adapter = new GitSyncStateAdapter(reopened);
+    adapter.setAuth(auth);
+    await adapter.syncRoot();
+    assert.ok(adapter.getPeers().some((p) => p.ipnsKey === "peer-remoto"), "pares da raiz cifrada voltam após o desbloqueio");
+    assert.ok((await reopened.listBranches("B.md")).length > 0);
+    await reopened.dispose();
+  });
+
   it("isolates public Bitswap blockstore when HeliaP2pTransport starts with wireCipher", async () => {
     const engine = new DiskGitEngine({ storage: createInMemoryStorage(), deviceIpns: generateLocalDeviceIpns() });
     await engine.init();

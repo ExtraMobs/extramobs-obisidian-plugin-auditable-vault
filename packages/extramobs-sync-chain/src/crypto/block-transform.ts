@@ -27,6 +27,14 @@ export interface IWireCipher {
   decryptString(encoded: string, aad?: string): Promise<string>;
 }
 
+/** Bloco cifrado pela cadeia lido sem a chave: a cadeia ainda não foi desbloqueada neste dispositivo. */
+export class EncryptedBlockError extends Error {
+  constructor() {
+    super("Bloco cifrado pela cadeia: desbloqueie a cadeia para lê-lo.");
+    this.name = "EncryptedBlockError";
+  }
+}
+
 /**
  * Transformação neutra (identidade), usada quando não há chave de cadeia ativa.
  */
@@ -38,6 +46,7 @@ export class NoopBlockTransform implements IBlockTransform {
   }
 
   async decode(stored: Uint8Array): Promise<Uint8Array> {
+    if (hasMagicPrefix(stored)) throw new EncryptedBlockError();
     return stored;
   }
 }

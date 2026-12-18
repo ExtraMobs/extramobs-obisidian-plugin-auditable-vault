@@ -17,10 +17,11 @@ export async function detectExternalFileSync(app: App): Promise<string | null> {
   try {
     const internal = (
       app as unknown as {
-        internalPlugins?: { getEnabledPluginById?: (id: string) => unknown };
+        internalPlugins?: { getEnabledPluginById?: (id: string) => { vaultId?: unknown } | null };
       }
     ).internalPlugins;
-    if (internal?.getEnabledPluginById?.("sync")) return "Obsidian Sync";
+    // O plugin núcleo Sync vem ligado por padrão; só conta se estiver vinculado a um cofre remoto
+    if (internal?.getEnabledPluginById?.("sync")?.vaultId) return "Obsidian Sync";
   } catch {
     // API interna indisponível nesta versão: segue com as outras pistas
   }

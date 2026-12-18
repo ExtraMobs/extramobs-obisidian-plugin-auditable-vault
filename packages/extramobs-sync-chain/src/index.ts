@@ -17,6 +17,7 @@ export type { IBinaryStorageAdapter, StorageListResult } from "./core/storage";
 export {
   AesGcmBlockTransform,
   DynamicBlockTransform,
+  EncryptedBlockError,
   NoopBlockTransform,
   type IBlockTransform,
   type IWireCipher,

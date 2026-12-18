@@ -2,6 +2,7 @@ import type { CID } from "multiformats/cid";
 import {
   decodeCarV1,
   encodeCarV1,
+  EncryptedBlockError,
   type IBlockTransform,
   type IRootSigner,
   type IRootVerifier,
@@ -62,6 +63,8 @@ export class IpldRepoBridge {
   private readonly liveActivityByIpns = new Map<string, number>();
   private lastReset: RepoResetState | null = null;
   private auth: (IRootSigner & IRootVerifier) | null = null;
+  /** Raiz em disco cifrada pela cadeia e ainda sem chave (app reaberto antes do desbloqueio). */
+  private rootLocked = false;
 
   constructor(
     private readonly objects: GitObjectStore,
@@ -190,7 +193,15 @@ export class IpldRepoBridge {
   }
 
   async hydratePeersFromCurrentRoot(): Promise<void> {
-    const current = await readRepoRoot(this.blockstore, this.storage, undefined, this.getDeviceIpns());
+    let current: Awaited<ReturnType<typeof readRepoRoot>>;
+    try {
+      current = await readRepoRoot(this.blockstore, this.storage, undefined, this.getDeviceIpns());
+    } catch (err) {
+      if (!(err instanceof EncryptedBlockError)) throw err;
+      this.rootLocked = true;
+      return;
+    }
+    this.rootLocked = false;
     if (current?.root.peers) {
       this.mergePeers(current.root.peers);
     }
@@ -224,6 +235,12 @@ export class IpldRepoBridge {
   }
 
   async syncRoot(): Promise<CID> {
+    if (this.rootLocked) {
+      await this.hydratePeersFromCurrentRoot();
+      // Ainda sem chave: mantém a raiz cifrada até o desbloqueio, senão a nova raiz perderia pares e reset
+      const lockedCid = this.rootLocked ? await readCurrentRootCid(this.storage, this.getDeviceIpns()) : null;
+      if (lockedCid) return lockedCid;
+    }
     const [rawHead, allRefs] = await Promise.all([
       this.refs.readHeadTarget(),
       this.refs.listAllHeadRefs(),
