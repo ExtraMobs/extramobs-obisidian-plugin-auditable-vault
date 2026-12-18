@@ -21,16 +21,18 @@ Plugin de arquivamento e auditoria robusto para o Obsidian com versionamento int
 - **Escopo da Fase 1**: monitoramento de arquivos `.md` + Modal simples para inspecionar branches/commits da nota ativa e alternar entre qualquer ponto da árvore.
 
 ## Estrutura do projeto
-- `src/main.ts`: ponto de entrada do plugin (ciclo de vida `onload`/`onunload`, hooks do workspace, comandos).
-- `src/core/`: primitivas reutilizáveis (`async-queue.ts`).
-- `src/crypto/`: pipeline extensível de blocos (`block-transform.ts`) e autenticação híbrida pós-quântica `Ed25519 + ML-DSA-65` (`chain-auth.ts`).
-- `src/git/`: motor Git 100% em disco (`types.ts`, `storage-adapter.ts`, `branch-naming.ts`, `commit-message.ts`, `git-object-store.ts`, `git-ref-store.ts`, `disk-git-engine.ts`).
-- `src/ipld/`: camada IPLD com armazenamento único (`git-cid.ts`, `git-ipld-blockstore.ts`, `repo-root.ts` v1/v2 com `peers[]` e `signature`, `car-codec.ts`, `ipld-repo-bridge.ts`).
-- `src/sync/`: transporte P2P abstraído (`sync-transport.ts`, `helia-p2p-transport.ts` encapsulando Helia/GossipSub, `sync-chain-manager.ts`).
-- `src/audit/`: orquestração do versionamento reativo e materialização segura (`draft-queue.ts`, `audit-controller.ts`, `vault-note-materializer.ts`).
+- `src/main.ts`: ponto de entrada; só carrega dados, monta os serviços e liga eventos, comandos e configurações.
+- `src/plugin/`: integração com o Obsidian — persistência (`plugin-data-store.ts`: `data.json` + `localStorage` do aparelho + HLC), montagem dos serviços (`audit-services.ts`), eventos de editor/vault/janela (`vault-event-handlers.ts`), comandos (`commands.ts`) e utilitários de workspace (`workspace-notes.ts`).
+- `src/vault/tracked-files.ts`: regra única de quais arquivos têm histórico (hoje `.md`); ponto de extensão para mídias.
+- `src/git/`: motor Git 100% em disco (`types.ts`, `storage-adapter.ts`, `branch-naming.ts`, `commit-message.ts`, `git-object-store.ts`, `git-ref-store.ts`, `disk-git-engine.ts`, `active-files.ts` para escolher a versão de cada nota no vault, `branch-reconciler.ts` e `chronological-replay.ts` para conciliar históricos).
+- `src/ipld/`: camada IPLD com armazenamento único (`git-cid.ts`, `git-ipld-blockstore.ts`, `repo-root.ts` com `peers[]` e `signature`, `ipld-repo-bridge.ts`).
+- `src/sync/`: sincronização no plugin — `sync-orchestrator.ts` (conexão, cadeia, reset e aplicação das mudanças remotas), `sync-scheduler.ts` (temporizadores de publicação), `join-flow.ts` (entrada por convite) e `git-sync-state-adapter.ts` (ponte entre o motor Git e o pacote).
+- `src/audit/`: versionamento reativo e materialização segura (`draft-queue.ts`, `audit-controller.ts`, `vault-note-materializer.ts`).
 - `src/editor/`: extensão reativa do CodeMirror 6 (`cm6-audit-extension.ts`).
-- `src/ui/`: modal de histórico e renderizadores dedicados (`audit-modal.ts`, `linear-timeline.ts`, `commit-graph.ts`, `commit-presenter.ts`, `graph-svg-renderer.ts`, `diff-preview-renderer.ts`, `text-diff.ts`).
-- `src/settings/`: configuração, saneamento e aba de ajustes (`audit-settings.ts`).
+- `src/ui/`: modais e renderizadores (`audit-modal.ts`, `linear-timeline.ts`, `commit-graph.ts`, `commit-presenter.ts`, `graph-svg-renderer.ts`, `diff-preview-renderer.ts`, `text-diff.ts`, `time-format.ts` para exibir horários UTC no fuso local).
+- `src/settings/`: modelo e saneamento (`settings-model.ts`), aba (`settings-tab.ts`) com uma seção por arquivo em `sections/`, detecção de outros sincronizadores (`external-sync-detect.ts`) e nome do aparelho (`device-name.ts`).
+- `packages/extramobs-sync-chain/`: pacote de sincronização independente do Obsidian — `core/` (fila, limites de coleção `bounded.ts`, codificação, relógio HLC), `crypto/` (cifra de blocos e autenticação híbrida `Ed25519 + ML-DSA-65`), `ipld/` (CAR) e `sync/` (`sync-chain-manager.ts` com uma tabela de handlers por tipo de mensagem, envelopes, convites, transporte Helia/GossipSub, RPC cifrado, logs).
+- `tests/`: um arquivo `*.test.mjs` por área, com bundle e utilitários compartilhados em `tests/helpers/harness.mjs`.
 - `ARCHITECTURE_AUDIT.md`: análise de pendências, correções e investigações futuras.
 - `styles.css`: estilos customizados do plugin.
 - `manifest.json`: metadados do plugin (`id`, `name`, `version`, `minAppVersion`, `isDesktopOnly`).
