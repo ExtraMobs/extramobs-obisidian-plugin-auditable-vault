@@ -1,6 +1,6 @@
 {
   "name": "extramobs-auditable-vault",
-  "version": "0.0.6",
+  "version": "0.0.7",
   "description": "Track note history in a hidden Git repository with reactive versioning, branching, and inline diffs.",
   "main": "main.js",
   "scripts": {

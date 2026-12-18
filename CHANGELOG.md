@@ -2,6 +2,20 @@
 
 Todas as mudanças notáveis deste projeto serão documentadas neste arquivo.
 
+## [0.0.7] - 2026-12-18
+
+### Alterado
+- **Código reorganizado em módulos de responsabilidade única**, preparando a sincronização de mídias. Sem mudança de comportamento esperada.
+  - `main.ts` passou a só montar e ligar o plugin; persistência, eventos, comandos e serviços ficam em `src/plugin/`.
+  - Configurações: o modelo fica separado da tela, e cada seção tem o próprio arquivo.
+  - A sincronização foi dividida em agendador de publicações, fluxo de entrada por convite e orquestrador.
+  - As mensagens da cadeia passam por uma tabela de handlers, um por tipo de mensagem.
+  - Uma regra única define quais arquivos têm histórico (`src/vault/tracked-files.ts`).
+- Mensagens da cadeia enviadas pelo próprio aparelho são ignoradas de forma uniforme.
+- Testes divididos por área.
+
+**Full Changelog**: https://github.com/ExtraMobs/extramobs-obisidian-plugin-auditable-vault/compare/0.0.6...0.0.7
+
 ## [0.0.6] - 2026-12-18
 
 ### Adicionado
