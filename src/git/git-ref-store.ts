@@ -143,6 +143,9 @@ export class GitRefStore {
     const walk = async (relDir: string): Promise<void> => {
       const listed = await this.storage.list(relDir);
       for (const fileRel of listed.files) {
+        // Toda ref do plugin termina no número de sequência; o resto são cópias de conflito de
+        // sincronizadores de arquivos (ex.: "1 2", "1.sync-conflict-...") e não podem virar branches
+        if (!/^\d+$/.test(fileRel.split("/").pop() ?? "")) continue;
         try {
           const bytes = await this.storage.readBinary(fileRel);
           const sha = UTF8_DECODER.decode(bytes).trim().toLowerCase();

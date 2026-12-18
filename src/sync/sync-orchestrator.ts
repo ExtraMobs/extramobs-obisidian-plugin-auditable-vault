@@ -42,6 +42,8 @@ export interface SyncOrchestratorDeps {
   getCmView: (mdView: MarkdownView) => EditorView | null;
   /** Aguardado antes de conectar (ex.: limpeza de objetos soltos na inicialização). */
   beforeConnect?: () => Promise<void>;
+  /** Notas chegam por outro sincronizador: a cadeia aplica só o histórico, sem gravar/apagar notas. */
+  isExternalFileSync?: () => boolean;
 }
 
 /**
@@ -74,10 +76,11 @@ export class SyncOrchestrator {
       {
         onSyncApplied: async (evt) => {
           const sc = deps.getSettings().syncChain;
-          const deletedPaths = evt.importResult.deletedPaths ?? [];
+          const writeFiles = !deps.isExternalFileSync?.();
+          const deletedPaths = writeFiles ? (evt.importResult.deletedPaths ?? []) : [];
           const deletedCount =
             deletedPaths.length > 0 ? await deps.materializer.deleteVaultFiles(deletedPaths) : 0;
-          const mat = await deps.materializer.materializeActiveFiles(sc.deviceIpns);
+          const mat = await deps.materializer.materializeActiveFiles(sc.deviceIpns, { writeFiles });
           const nonConflictUpdates = (mat.updatedFiles ?? []).filter(
             (f) => !mat.conflicts.includes(f.vaultPath)
           );
@@ -117,7 +120,9 @@ export class SyncOrchestrator {
         },
         onFileSyncApplied: async (evt) => {
           const sc = deps.getSettings().syncChain;
-          const mat = await deps.materializer.materializeSingleFile(evt.filePath, sc.deviceIpns);
+          const mat = await deps.materializer.materializeSingleFile(evt.filePath, sc.deviceIpns, {
+            writeFiles: !deps.isExternalFileSync?.(),
+          });
           const nonConflictUpdates = (mat.updatedFiles ?? []).filter(
             (f) => !mat.conflicts.includes(f.vaultPath)
           );

@@ -1,5 +1,6 @@
 import { App, Notice, Plugin, PluginSettingTab, Setting } from "obsidian";
 import { promptResetRepository } from "../ui/reset-repo-modal";
+import type { ExternalFileSyncMode } from "./external-sync-detect";
 import type { PersistedAuditState } from "../audit/audit-controller";
 import type {
   SerializedChainCredentials,
@@ -28,6 +29,8 @@ export interface SyncChainSettings {
   knownPeerEndpoints: SyncPeerEndpoint[];
   /** Momento (ms) em que este dispositivo ativou/entrou na cadeia atual; 0 = membro anterior a este campo. */
   joinedAt: number;
+  /** Notas já chegam por outro sincronizador (iCloud, Syncthing…): a cadeia P2P leva só o histórico. */
+  externalFileSync: ExternalFileSyncMode;
 }
 
 export interface SyncChainPeerView {
@@ -59,18 +62,37 @@ export interface StoredPluginData {
  */
 export type DeviceLocalSettings = Pick<
   SyncChainSettings,
-  "deviceIpns" | "deviceName" | "nodePrivateKeyBase64" | "rememberCredentials" | "savedCredentials"
+  | "deviceIpns"
+  | "deviceName"
+  | "nodePrivateKeyBase64"
+  | "rememberCredentials"
+  | "savedCredentials"
+  | "externalFileSync"
 >;
 
 export function splitDeviceLocalSettings(settings: AuditPluginSettings): {
   shared: StoredSettings;
   local: DeviceLocalSettings;
 } {
-  const { deviceIpns, deviceName, nodePrivateKeyBase64, rememberCredentials, savedCredentials, ...sharedSync } =
-    settings.syncChain;
+  const {
+    deviceIpns,
+    deviceName,
+    nodePrivateKeyBase64,
+    rememberCredentials,
+    savedCredentials,
+    externalFileSync,
+    ...sharedSync
+  } = settings.syncChain;
   return {
     shared: { ...settings, syncChain: sharedSync },
-    local: { deviceIpns, deviceName, nodePrivateKeyBase64, rememberCredentials, savedCredentials },
+    local: {
+      deviceIpns,
+      deviceName,
+      nodePrivateKeyBase64,
+      rememberCredentials,
+      savedCredentials,
+      externalFileSync,
+    },
   };
 }
 
@@ -88,6 +110,7 @@ export const DEFAULT_SYNC_CHAIN_SETTINGS: SyncChainSettings = {
   nodePrivateKeyBase64: "",
   knownPeerEndpoints: [],
   joinedAt: 0,
+  externalFileSync: "auto",
 };
 
 export const DEFAULT_SETTINGS: AuditPluginSettings = {
@@ -182,6 +205,8 @@ function sanitizeSyncChainSettings(raw?: Partial<SyncChainSettings> | null): Syn
       typeof raw?.joinedAt === "number" && Number.isFinite(raw.joinedAt) && raw.joinedAt > 0
         ? raw.joinedAt
         : 0,
+    externalFileSync:
+      raw?.externalFileSync === "on" || raw?.externalFileSync === "off" ? raw.externalFileSync : "auto",
   };
 }
 
@@ -220,6 +245,7 @@ export interface AuditSettingsHost {
   removeSyncChainPeer?(ipnsKey: string): Promise<void>;
   openRecentLogsModal?(): void;
   resetAuditRepository?(clearVault: boolean): Promise<void>;
+  getDetectedExternalSync?(): string | null;
 }
 
 function formatLastActive(ts: number, isCurrent: boolean, isConnected: boolean): string {
@@ -309,12 +335,47 @@ export class AuditSettingTab extends PluginSettingTab {
       );
   }
 
+  private renderExternalSyncSetting(section: HTMLElement): void {
+    const sync = this.host.settings.syncChain;
+    const detected = this.host.getDetectedExternalSync?.() ?? null;
+    const desc = createFragment((frag) => {
+      frag.appendText(
+        detected ? `Detectado neste dispositivo: ${detected}. ` : "Nenhum outro sincronizador detectado. "
+      );
+      frag.appendText(
+        "Quando ativo, a sincronização em cadeia leva só o histórico e deixa as notas com o outro serviço; " +
+          "mudanças que chegarem por ele são registradas como chegada externa e repassadas aos demais dispositivos."
+      );
+      frag.createEl("br");
+      frag.createEl("strong", {
+        text: "Recomendado: use apenas uma forma de sincronização. Combinar várias pode gerar conflitos.",
+      });
+    });
+
+    new Setting(section)
+      .setName("Outro sincronizador de notas")
+      .setDesc(desc)
+      .addDropdown((dropdown) =>
+        dropdown
+          .addOption("auto", `Automático (${detected ?? "nenhum detectado"})`)
+          .addOption("on", "Sim, as notas chegam por outro serviço")
+          .addOption("off", "Não, a cadeia sincroniza as notas")
+          .setValue(sync.externalFileSync)
+          .onChange(async (value) => {
+            sync.externalFileSync = value === "on" || value === "off" ? value : "auto";
+            await this.host.saveSettings();
+            this.display();
+          })
+      );
+  }
+
   private renderSyncSection(containerEl: HTMLElement): void {
     const section = containerEl.createDiv({ cls: "audit-settings-section" });
     section.createEl("h3", { text: "Sincronização", cls: "audit-settings-section-title" });
 
     const sync = this.host.settings.syncChain;
     const status = this.host.getSyncChainStatus?.() ?? "disconnected";
+    this.renderExternalSyncSetting(section);
 
     if (!sync.enabled) {
       new Setting(section)

@@ -11,7 +11,7 @@
  *   git clone extramobs-ipld://C:/caminho/para/audit-repo destino
  */
 import * as dagCbor from "@ipld/dag-cbor";
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import process from "node:process";
 import { createInterface } from "node:readline";
@@ -136,8 +136,7 @@ function loadSource(sourcePath) {
     };
   }
 
-  const rootCidPath = join(sourcePath, ".git", "ipld", "ROOT_CID");
-  const rootCidStr = readFileSync(rootCidPath, "utf8").trim();
+  const rootCidStr = readFileSync(resolveRootPointerPath(sourcePath), "utf8").trim();
   const rootCid = CID.parse(rootCidStr);
   const rootBlockPath = join(sourcePath, ".git", "ipld", "blocks", `${rootCid.toString()}.cbor`);
   const repoRoot = dagCbor.decode(new Uint8Array(readFileSync(rootBlockPath)));
@@ -159,6 +158,18 @@ function writeObjectToGitDir(gitDir, sha, rawBytes) {
   if (existsSync(objPath)) return;
   mkdirSync(dirname(objPath), { recursive: true });
   writeFileSync(objPath, zlibSync(rawBytes));
+}
+
+/** Ponteiro de raiz mais recente: `.git/ipld/roots/<ipns>` (um por dispositivo) ou o legado `ROOT_CID`. */
+function resolveRootPointerPath(sourcePath) {
+  const rootsDir = join(sourcePath, ".git", "ipld", "roots");
+  if (existsSync(rootsDir)) {
+    const newest = readdirSync(rootsDir)
+      .map((name) => join(rootsDir, name))
+      .sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs)[0];
+    if (newest) return newest;
+  }
+  return join(sourcePath, ".git", "ipld", "ROOT_CID");
 }
 
 async function main() {

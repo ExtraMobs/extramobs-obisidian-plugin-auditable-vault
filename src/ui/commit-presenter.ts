@@ -27,6 +27,8 @@ const DETAIL_DISPLAY_TEXT: Record<CommitDetailCode | "unknown", string> = {
   note_renamed: "Nota renomeada",
   note_deleted: "Nota excluída",
   conflict_merged: "Merge automático entre dispositivos",
+  external_sync: "Recebida de outro sincronizador (iCloud, Syncthing…)",
+  external_absorbed: "Chegada externa absorvida pelo histórico original",
   unknown: "Evento desconhecido",
 };
 

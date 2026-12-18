@@ -1,3 +1,4 @@
+import { isExternalAbsorbMessage } from "../git/commit-message";
 import type { AuditBranch, AuditCommit } from "../git/types";
 import { getBranchColor, sortBranchesPrioritizingDevice } from "./commit-graph";
 
@@ -83,15 +84,34 @@ export function buildLinearTimeline(
         branchOfCommit.set(commit.sha, { name: branch.name, color });
       }
     }
-    const tipList = tipsBySha.get(branch.tipSha) ?? [];
-    tipList.push(branch);
-    tipsBySha.set(branch.tipSha, tipList);
   });
+
+  // Merges de absorção de chegada externa são só ponteiros: exibe o commit original (1º pai) no lugar deles
+  const resolveAlias = (sha: string): string => {
+    let current = sha;
+    for (let hops = 0; hops < 32; hops++) {
+      const commit = commitBySha.get(current);
+      if (!commit || !commit.parentSha || !isExternalAbsorbMessage(commit.message)) break;
+      current = commit.parentSha;
+    }
+    return current;
+  };
+
+  for (const branch of sortedBranches) {
+    const tipKey = resolveAlias(branch.tipSha);
+    const tipList = tipsBySha.get(tipKey) ?? [];
+    tipList.push(branch);
+    tipsBySha.set(tipKey, tipList);
+  }
 
   const rawSteps: RawLinearStep[] = [];
   const seenShas = new Set<string>();
 
   const pushStep = (commit: AuditCommit, branchName: string, color: string, isUndoRepeat: boolean) => {
+    if (isExternalAbsorbMessage(commit.message)) {
+      seenShas.add(commit.sha);
+      return;
+    }
     const prev = rawSteps[rawSteps.length - 1];
     rawSteps.push({
       commit,
@@ -103,7 +123,8 @@ export function buildLinearTimeline(
     seenShas.add(commit.sha);
   };
 
-  const emitUndoStepsTo = (targetSha: string) => {
+  const emitUndoStepsTo = (rawTargetSha: string) => {
+    const targetSha = resolveAlias(rawTargetSha);
     const prev = rawSteps[rawSteps.length - 1];
     if (!prev || prev.commit.sha === targetSha) return;
 
@@ -163,6 +184,10 @@ export function buildLinearTimeline(
       pushStep(commit, branch.name, color, false);
     }
   });
+
+  if (activeCommitSha) {
+    activeCommitSha = resolveAlias(activeCommitSha);
+  }
 
   if (activeCommitSha && rawSteps.length > 0) {
     const latestSha = rawSteps[rawSteps.length - 1].commit.sha;

@@ -5,7 +5,11 @@ import {
   parseAuditBranchName,
 } from "./branch-naming";
 import { replayChronologicalOperations } from "./chronological-replay";
-import { formatCommitMessage, parseRenameTransition } from "./commit-message";
+import {
+  formatCommitMessage,
+  isExternalArrivalMessage,
+  parseRenameTransition,
+} from "./commit-message";
 import type { GitObjectStore } from "./git-object-store";
 import type { GitRefStore } from "./git-ref-store";
 import type { AuditCommit } from "./types";
@@ -195,6 +199,35 @@ export class TimestampMergeReconciler implements IBranchReconcileStrategy {
       for (const remoteEntry of divergentEntries) {
         if (remoteEntry.sha === currentLocalSha) continue;
         if (await objects.isAncestor(remoteEntry.sha, currentLocalSha)) continue;
+
+        // Absorção: um dos lados é só a chegada externa (iCloud/Syncthing…) do mesmo conteúdo do outro.
+        // O merge põe o commit original como 1º pai e vira apenas um ponteiro na linha do tempo.
+        const localMeta = await objects.getCommitTreeAndMessage(currentLocalSha);
+        const remoteMeta = await objects.getCommitTreeAndMessage(remoteEntry.sha);
+        if (
+          localMeta &&
+          remoteMeta &&
+          localMeta.treeSha === remoteMeta.treeSha &&
+          (isExternalArrivalMessage(localMeta.message) || isExternalArrivalMessage(remoteMeta.message))
+        ) {
+          const resolved = await objects.readSingleMarkdownFileAtCommit(remoteEntry.sha);
+          if (resolved) {
+            const localIsExternal = isExternalArrivalMessage(localMeta.message);
+            const absorbSha = await createMergeCommit({
+              vaultPath: normalizeVaultPath(resolved.vaultPath),
+              content: resolved.content,
+              message: formatCommitMessage("merge", "external_absorbed", remoteEntry.branchName),
+              branchName: localBest.branchName,
+              parentShas: localIsExternal
+                ? [remoteEntry.sha, currentLocalSha]
+                : [currentLocalSha, remoteEntry.sha],
+            });
+            await refs.setEditPointer(resolved.vaultPath, localBest.branchName, absorbSha, localIpns);
+            currentLocalSha = absorbSha;
+            changed = true;
+            continue;
+          }
+        }
 
         const remoteParents = await objects.getCommitParents(remoteEntry.sha);
         const localParents = await objects.getCommitParents(currentLocalSha);

@@ -19,6 +19,14 @@ interface SaveFilePickerWindow {
   }>;
 }
 
+export interface MaterializeOptions {
+  /**
+   * `false` quando as notas chegam por outro sincronizador: não cria nem altera arquivos,
+   * só acompanha o cursor das notas cujo disco já tem o conteúdo do histórico.
+   */
+  writeFiles?: boolean;
+}
+
 export interface MaterializeResult {
   createdCount: number;
   updatedCount: number;
@@ -37,7 +45,10 @@ export class VaultNoteMaterializer {
     private readonly controller: AuditController
   ) {}
 
-  async materializeActiveFiles(preferredDeviceIpns?: string | null): Promise<MaterializeResult> {
+  async materializeActiveFiles(
+    preferredDeviceIpns?: string | null,
+    options?: MaterializeOptions
+  ): Promise<MaterializeResult> {
     const activeFiles = await this.engine.collectActiveVaultFiles(preferredDeviceIpns);
     let createdCount = 0;
     let updatedCount = 0;
@@ -45,7 +56,7 @@ export class VaultNoteMaterializer {
     const updatedFiles: Array<{ vaultPath: string; content: string }> = [];
 
     for (const item of activeFiles) {
-      const outcome = await this.materializeItem(item, preferredDeviceIpns);
+      const outcome = await this.materializeItem(item, preferredDeviceIpns, options);
       if (outcome.created) {
         createdCount++;
         updatedFiles.push({ vaultPath: item.vaultPath, content: item.content });
@@ -62,7 +73,8 @@ export class VaultNoteMaterializer {
 
   async materializeSingleFile(
     vaultPath: string,
-    preferredDeviceIpns?: string | null
+    preferredDeviceIpns?: string | null,
+    options?: MaterializeOptions
   ): Promise<MaterializeResult & { updatedContent?: string }> {
     const target = normalizeVaultPath(vaultPath);
     const activeFiles = await this.engine.collectActiveVaultFiles(preferredDeviceIpns);
@@ -71,7 +83,7 @@ export class VaultNoteMaterializer {
       return { createdCount: 0, updatedCount: 0, conflicts: [], updatedFiles: [] };
     }
 
-    const outcome = await this.materializeItem(item, preferredDeviceIpns);
+    const outcome = await this.materializeItem(item, preferredDeviceIpns, options);
     const changed = outcome.updated || outcome.created;
     return {
       createdCount: outcome.created ? 1 : 0,
@@ -106,8 +118,14 @@ export class VaultNoteMaterializer {
 
   private async materializeItem(
     item: MaterializedVaultFile,
-    preferredDeviceIpns?: string | null
+    preferredDeviceIpns?: string | null,
+    options?: MaterializeOptions
   ): Promise<{ created: boolean; updated: boolean; conflict: boolean }> {
+    if (options?.writeFiles === false) {
+      await this.followCursorWithoutWriting(item);
+      return { created: false, updated: false, conflict: false };
+    }
+
     let created = false;
     let updated = false;
     let conflict = false;
@@ -180,6 +198,14 @@ export class VaultNoteMaterializer {
     }
 
     return { created, updated, conflict };
+  }
+
+  private async followCursorWithoutWriting(item: MaterializedVaultFile): Promise<void> {
+    const existing = this.app.vault.getAbstractFileByPath(item.vaultPath);
+    if (!(existing instanceof TFile) || this.controller.isEditingActive(item.vaultPath)) return;
+    if (this.controller.getCursorCommitSha(item.vaultPath) === item.commitSha) return;
+    if ((await this.app.vault.read(existing)) !== item.content) return;
+    await this.controller.syncExternalCursor(item.vaultPath, item.branchName, item.commitSha, item.content);
   }
 
   async exportCarWithNativePicker(): Promise<void> {

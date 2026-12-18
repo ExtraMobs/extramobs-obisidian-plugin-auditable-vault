@@ -284,6 +284,17 @@ export class GitObjectStore {
     return this.findFirstMarkdownPathInTree(treeMatch[1], "");
   }
 
+  /** Árvore raiz e mensagem de um commit (sem descomprimir blobs). */
+  async getCommitTreeAndMessage(
+    commitSha: string
+  ): Promise<{ treeSha: string; message: string } | null> {
+    const raw = await this.readCommitText(commitSha);
+    const treeSha = raw?.match(/^tree\s+([0-9a-f]{40})/m)?.[1];
+    if (!raw || !treeSha) return null;
+    const sepIdx = raw.indexOf("\n\n");
+    return { treeSha, message: sepIdx !== -1 ? raw.slice(sepIdx + 2).trim() : "" };
+  }
+
   async getParentCommit(commitSha: string): Promise<string | null> {
     const parents = await this.getCommitParents(commitSha);
     return parents.length > 0 ? parents[0] : null;
@@ -344,6 +355,7 @@ export class GitObjectStore {
         parents.push(match[1]);
       }
       const authorLine = raw.match(/^author\s+(.+?)\s+(\d+)\s+([+-]\d{4})$/m);
+      const treeSha = raw.match(/^tree\s+([0-9a-f]{40})/m)?.[1];
       const sepIdx = raw.indexOf("\n\n");
       const message = sepIdx !== -1 ? raw.slice(sepIdx + 2).trim() : "";
 
@@ -362,6 +374,7 @@ export class GitObjectStore {
         author,
         timestamp,
         message,
+        ...(treeSha ? { treeSha } : {}),
       });
 
       currentSha = parents[0] ?? "";

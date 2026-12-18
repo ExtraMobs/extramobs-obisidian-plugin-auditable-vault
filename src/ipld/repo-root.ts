@@ -13,7 +13,38 @@ import { cidToGitSha, DAG_CBOR_CODEC, gitShaToCid } from "./git-cid";
 import type { GitIpldBlockstore } from "./git-ipld-blockstore";
 
 export const REPO_ROOT_FORMAT = "extramobs-auditable-vault/git-ipld" as const;
-const ROOT_CID_REL_PATH = ".git/ipld/ROOT_CID";
+const LEGACY_ROOT_CID_REL_PATH = ".git/ipld/ROOT_CID";
+const ROOT_POINTERS_DIR = ".git/ipld/roots";
+
+/**
+ * Ponteiro da raiz atual deste dispositivo: um arquivo por aparelho (`roots/<ipns>`), para que cópias
+ * feitas por iCloud/Syncthing/Obsidian Sync da pasta do repositório nunca sobrescrevam a raiz de outro.
+ */
+function rootPointerPath(deviceIpns?: string | null): string {
+  return deviceIpns ? `${ROOT_POINTERS_DIR}/${deviceIpns}` : LEGACY_ROOT_CID_REL_PATH;
+}
+
+async function readRootPointer(storage: IBinaryStorageAdapter, relPath: string): Promise<CID | null> {
+  if (!(await storage.exists(relPath))) return null;
+  try {
+    const text = UTF8_DECODER.decode(await storage.readBinary(relPath)).trim();
+    return text ? CID.parse(text) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Todas as raízes apontadas por algum dispositivo (inclusive o ponteiro legado). */
+async function listReferencedRootCids(storage: IBinaryStorageAdapter): Promise<Set<string>> {
+  const out = new Set<string>();
+  const legacy = await readRootPointer(storage, LEGACY_ROOT_CID_REL_PATH);
+  if (legacy) out.add(legacy.toString());
+  for (const fileRel of (await storage.list(ROOT_POINTERS_DIR)).files) {
+    const cid = await readRootPointer(storage, fileRel);
+    if (cid) out.add(cid.toString());
+  }
+  return out;
+}
 
 const UTF8_ENCODER = new TextEncoder();
 const UTF8_DECODER = new TextDecoder("utf-8");
@@ -331,38 +362,58 @@ export async function publishRepoRoot(
   storage: IBinaryStorageAdapter,
   head: string,
   refsByName: Record<string, string>,
-  options?: EncodeRepoRootOptions
+  options?: EncodeRepoRootOptions & { deviceIpns?: string | null }
 ): Promise<CID> {
+  const deviceIpns = options?.deviceIpns ?? null;
   const { cid, bytes } = await encodeRepoRoot(head, refsByName, options);
+  const previous = await readCurrentRootCid(storage, deviceIpns);
   await blockstore.put(cid, bytes);
-  await storage.writeBinary(ROOT_CID_REL_PATH, UTF8_ENCODER.encode(`${cid.toString()}\n`));
+  await storage.writeBinary(rootPointerPath(deviceIpns), UTF8_ENCODER.encode(`${cid.toString()}\n`));
+  if (deviceIpns) {
+    await storage.remove(LEGACY_ROOT_CID_REL_PATH);
+  }
 
-  const keepFile = blockstore.cborRelPath(cid);
-  for (const fileRel of await blockstore.listCborBlockFiles()) {
-    if (fileRel !== keepFile) {
-      await storage.remove(fileRel);
+  const keepKey = cid.toString();
+  const sessionKeys = blockstore.drainSessionCborCids();
+  if (!deviceIpns) {
+    // Repositório sem identidade de dispositivo: mantém só a raiz atual
+    const keepFile = blockstore.cborRelPath(cid);
+    for (const fileRel of await blockstore.listCborBlockFiles()) {
+      if (fileRel !== keepFile) await storage.remove(fileRel);
     }
+    return cid;
+  }
+
+  // Só apaga raízes que este processo gravou/baixou e a raiz anterior deste dispositivo; nunca as de outros
+  // aparelhos, que podem chegar por cópia de arquivos antes do ponteiro delas
+  const candidates = new Set(sessionKeys);
+  if (previous) candidates.add(previous.toString());
+  const referenced = await listReferencedRootCids(storage);
+  for (const key of candidates) {
+    if (key === keepKey || referenced.has(key)) continue;
+    await storage.remove(blockstore.cborRelPath(CID.parse(key)));
   }
 
   return cid;
 }
 
-export async function readCurrentRootCid(storage: IBinaryStorageAdapter): Promise<CID | null> {
-  if (!(await storage.exists(ROOT_CID_REL_PATH))) return null;
-  try {
-    const text = UTF8_DECODER.decode(await storage.readBinary(ROOT_CID_REL_PATH)).trim();
-    return text ? CID.parse(text) : null;
-  } catch {
-    return null;
-  }
+export async function readCurrentRootCid(
+  storage: IBinaryStorageAdapter,
+  deviceIpns?: string | null
+): Promise<CID | null> {
+  const own = await readRootPointer(storage, rootPointerPath(deviceIpns));
+  if (own || !deviceIpns) return own;
+  // Migração: repositórios anteriores guardavam a raiz em um único ROOT_CID
+  return readRootPointer(storage, LEGACY_ROOT_CID_REL_PATH);
 }
 
 export async function readRepoRoot(
   blockstore: GitIpldBlockstore,
   storage: IBinaryStorageAdapter,
-  cid?: CID
+  cid?: CID,
+  deviceIpns?: string | null
 ): Promise<{ cid: CID; root: IpldRepoRoot } | null> {
-  const targetCid = cid ?? (await readCurrentRootCid(storage));
+  const targetCid = cid ?? (await readCurrentRootCid(storage, deviceIpns));
   if (!targetCid) return null;
   if (!(await blockstore.has(targetCid))) return null;
 

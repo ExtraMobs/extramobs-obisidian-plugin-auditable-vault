@@ -101,7 +101,8 @@ export class DiskGitEngine implements IGitAuditEngine {
       this.objects,
       this.refs,
       options.storage,
-      options.blockTransform
+      options.blockTransform,
+      () => this.deviceIpns
     );
     this.reconciler = options.reconciler ?? new TimestampMergeReconciler();
   }
@@ -352,7 +353,17 @@ export class DiskGitEngine implements IGitAuditEngine {
           return b.seq - a.seq;
         });
 
-        const chosen = list[0];
+        const shaOf = (c: Candidate) =>
+          editByNsPath.get(c.deviceIpns ? `${c.deviceIpns}/${c.pathKey}` : c.pathKey)?.sha ?? c.sha;
+        // Prioridade de dispositivo desempata, mas uma versão que descende da escolhida é mais nova
+        // (ex.: um aparelho-ponte repassou a chegada externa antes do histórico do autor original)
+        let chosen = list[0];
+        for (const other of list.slice(1)) {
+          const otherSha = shaOf(other);
+          if (otherSha !== shaOf(chosen) && (await this.objects.isAncestor(shaOf(chosen), otherSha))) {
+            chosen = other;
+          }
+        }
         const nsKey = chosen.deviceIpns
           ? `${chosen.deviceIpns}/${chosen.pathKey}`
           : chosen.pathKey;
@@ -388,6 +399,30 @@ export class DiskGitEngine implements IGitAuditEngine {
       }
 
       return files;
+    });
+  }
+
+  /**
+   * Procura nas branches deste dispositivo um commit recente cuja nota tenha exatamente `content`
+   * (mesma árvore Git). Reconhece chegadas por sincronizador externo que o histórico já conhece.
+   */
+  async findLocalCommitWithContent(
+    vaultPath: string,
+    content: string,
+    depth = 50
+  ): Promise<{ branchName: string; commitSha: string } | null> {
+    return this.queue.enqueue(async () => {
+      const blobSha = await this.objects.writeBlob(content);
+      const treeSha = await this.objects.writeTreeForSingleFile(normalizeVaultPath(vaultPath), blobSha);
+      const branches = await this.refs.listDeviceBranches(vaultPath, this.deviceIpns);
+      for (const branch of [...branches].reverse()) {
+        for (const commit of await this.objects.getLogFromTip(branch.tipSha, depth)) {
+          if (commit.treeSha === treeSha) {
+            return { branchName: branch.name, commitSha: commit.sha };
+          }
+        }
+      }
+      return null;
     });
   }
 

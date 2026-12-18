@@ -67,7 +67,8 @@ export class IpldRepoBridge {
     private readonly objects: GitObjectStore,
     private readonly refs: GitRefStore,
     private readonly storage: IBinaryStorageAdapter,
-    blockTransform?: IBlockTransform
+    blockTransform?: IBlockTransform,
+    private readonly getDeviceIpns: () => string | null = () => null
   ) {
     this.blockstore = new GitIpldBlockstore(objects, storage, blockTransform);
   }
@@ -189,7 +190,7 @@ export class IpldRepoBridge {
   }
 
   async hydratePeersFromCurrentRoot(): Promise<void> {
-    const current = await readRepoRoot(this.blockstore, this.storage);
+    const current = await readRepoRoot(this.blockstore, this.storage, undefined, this.getDeviceIpns());
     if (current?.root.peers) {
       this.mergePeers(current.root.peers);
     }
@@ -205,7 +206,7 @@ export class IpldRepoBridge {
   async verifyCurrentSignedRoot(
     verifier: IRootVerifier
   ): Promise<{ hasSignedRoot: boolean; valid: boolean }> {
-    const current = await readRepoRoot(this.blockstore, this.storage);
+    const current = await readRepoRoot(this.blockstore, this.storage, undefined, this.getDeviceIpns());
     if (!current || !current.root.signature) {
       return { hasSignedRoot: false, valid: true };
     }
@@ -215,7 +216,7 @@ export class IpldRepoBridge {
   }
 
   async getRootCid(): Promise<CID | null> {
-    return readCurrentRootCid(this.storage);
+    return readCurrentRootCid(this.storage, this.getDeviceIpns());
   }
 
   async listHeadRefs(): Promise<Record<string, string>> {
@@ -232,7 +233,7 @@ export class IpldRepoBridge {
 
     // Idempotência: se o RepoRoot atual em disco já reflete exatamente o mesmo HEAD, refs, peers e assinatura válida,
     // reutiliza o mesmo CID sem re-assinar (evita apagar o .cbor que peers remotos estão baixando).
-    const existing = await readRepoRoot(this.blockstore, this.storage);
+    const existing = await readRepoRoot(this.blockstore, this.storage, undefined, this.getDeviceIpns());
     if (existing && existing.root.head === head) {
       const existingRefs = repoRootRefsToShaMap(existing.root);
       const refKeys = Object.keys(allRefs);
@@ -281,6 +282,7 @@ export class IpldRepoBridge {
       peers,
       lastReset: this.lastReset,
       signer: this.auth,
+      deviceIpns: this.getDeviceIpns(),
     });
   }
 

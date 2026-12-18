@@ -29,6 +29,7 @@ import {
   type SyncChainPeerView,
 } from "./settings/audit-settings";
 import { detectDefaultDeviceName } from "./settings/device-name";
+import { detectExternalFileSync, isExternalFileSyncActive } from "./settings/external-sync-detect";
 import { SyncOrchestrator } from "./sync/sync-orchestrator";
 import { AuditHistoryModal } from "./ui/audit-modal";
 import { RecentLogsModal } from "./ui/recent-logs-modal";
@@ -51,9 +52,19 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
   private syncLogStore: SyncLogStore | null = null;
   private lastActiveMdPath: string | null = null;
   private settingTab: AuditSettingTab | null = null;
+  private detectedExternalSync: string | null = null;
 
   getIpldBridge(): IpldRepoBridge | null {
     return this.ipldBridge;
+  }
+
+  getDetectedExternalSync(): string | null {
+    return this.detectedExternalSync;
+  }
+
+  /** Notas chegam por outro sincronizador neste dispositivo (configuração ou detecção automática). */
+  private isExternalFileSync(): boolean {
+    return isExternalFileSyncActive(this.settings.syncChain.externalFileSync, this.detectedExternalSync);
   }
 
   getSyncChainManager(): SyncChainManager<ImportCarResult> | null {
@@ -76,6 +87,8 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
       this.settings.syncChain.nodePrivateKeyBase64 = await generateNodePrivateKeyBase64();
       settingsDirty = true;
     }
+
+    this.detectedExternalSync = await detectExternalFileSync(this.app).catch(() => null);
 
     const repoDir = `${this.app.vault.configDir}/plugins/${this.manifest.id}/audit-repo`;
     const storage = new ObsidianVaultStorageAdapter(this.app.vault.adapter, repoDir);
@@ -144,6 +157,7 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
       getActiveMarkdownFile: () => this.getActiveMarkdownFile(),
       getCmView: (mdView) => this.getCmView(mdView),
       beforeConnect: () => startupPrune,
+      isExternalFileSync: () => this.isExternalFileSync(),
     });
 
     if (settingsDirty) {
@@ -296,16 +310,21 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
       createAuditEditorExtension({
         getActiveMarkdownPath: () => this.getActiveMarkdownFile()?.path ?? null,
         isSuppressed: (vaultPath) => this.controller?.isSuppressed(vaultPath) ?? false,
-        onLiveEdit: (vaultPath, currentContent) => {
-          this.controller?.recordLiveEdit(
-            vaultPath,
-            currentContent,
-            formatCommitMessage("edit"),
-            (branchName) => {
-              this.notifyBifurcation(branchName);
-            }
-          );
-          this.sync?.scheduleIdleSealAndPublish(vaultPath, 1_500);
+        onLiveEdit: (vaultPath, currentContent) => this.handleLiveEdit(vaultPath, currentContent),
+        onProgrammaticEdit: (vaultPath, currentContent) => {
+          if (!this.isExternalFileSync() || !this.controller) {
+            this.handleLiveEdit(vaultPath, currentContent);
+            return;
+          }
+          void this.controller
+            .recordProgrammaticChange(
+              vaultPath,
+              currentContent,
+              () => this.diskHasContent(vaultPath, currentContent),
+              (branchName) => this.notifyBifurcation(branchName)
+            )
+            .then(() => this.sync?.scheduleIdleSealAndPublish(vaultPath, 1_500))
+            .catch((err) => console.error("Falha ao registrar mudança programática:", err));
         },
         onGroupBoundary: (vaultPath, closedContent, nextContent) => {
           this.sync?.noteLocalActivity(vaultPath);
@@ -354,9 +373,34 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
           if (!isMarkdownFile(file) || !this.controller) return;
           if (this.controller.isSuppressed(file.path)) return;
           void this.readCurrentNoteContent(file)
-            .then((content) => this.controller?.ensureFileTracked(file.path, content))
+            .then(async (content) => {
+              // shortcut: nota nova com conteúdo, com outro sincronizador ativo, é tratada como chegada externa;
+              // nota criada vazia é do usuário. Templates que já criam com texto ficam marcados como externos.
+              if (this.isExternalFileSync() && content.length > 0) {
+                await this.controller?.recordExternalArrival(file.path, content);
+              } else {
+                await this.controller?.ensureFileTracked(file.path, content);
+              }
+            })
             .then(() => {
               this.sync?.scheduleAutoSyncPublish();
+            })
+            .catch(() => {});
+        })
+      );
+
+      // Notas fechadas alteradas por outro sincronizador (as abertas chegam pelo editor como mudança programática)
+      this.registerEvent(
+        this.app.vault.on("modify", (file) => {
+          if (!isMarkdownFile(file) || !this.controller || !this.isExternalFileSync()) return;
+          if (this.controller.isSuppressed(file.path) || this.isOpenInEditor(file.path)) return;
+          void this.app.vault
+            .read(file)
+            .then((content) => this.controller?.recordExternalArrival(file.path, content))
+            .then((result) => {
+              if (result === "external" || result === "known") {
+                this.sync?.scheduleAutoSyncPublish();
+              }
             })
             .catch(() => {});
         })
@@ -475,6 +519,24 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
     return editor?.cm ?? null;
   }
 
+  private handleLiveEdit(vaultPath: string, currentContent: string): void {
+    this.controller?.recordLiveEdit(vaultPath, currentContent, formatCommitMessage("edit"), (branchName) => {
+      this.notifyBifurcation(branchName);
+    });
+    this.sync?.scheduleIdleSealAndPublish(vaultPath, 1_500);
+  }
+
+  private async diskHasContent(vaultPath: string, content: string): Promise<boolean> {
+    const file = this.app.vault.getAbstractFileByPath(vaultPath);
+    return isMarkdownFile(file) && (await this.app.vault.read(file)) === content;
+  }
+
+  private isOpenInEditor(vaultPath: string): boolean {
+    return this.app.workspace
+      .getLeavesOfType("markdown")
+      .some((leaf) => leaf.view instanceof MarkdownView && leaf.view.file?.path === vaultPath);
+  }
+
   private async readCurrentNoteContent(file: TFile): Promise<string> {
     const activeView = this.app.workspace.getActiveViewOfType(MarkdownView);
     if (activeView?.file?.path === file.path) {
@@ -545,6 +607,14 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
     if (currentFile) {
       const content = await this.readCurrentNoteContent(currentFile);
       await this.controller.ensureFileTracked(currentFile.path, content);
+      // Nota aberta diferente do histórico sem edição local: mudou por fora (ex.: com o app fechado)
+      if (this.isExternalFileSync() && !this.controller.isEditingActive(currentFile.path)) {
+        const diskContent = await this.app.vault.read(currentFile);
+        const result = await this.controller.recordExternalArrival(currentFile.path, diskContent);
+        if (result === "external" || result === "known") {
+          this.sync?.scheduleAutoSyncPublish();
+        }
+      }
       this.sync?.requestFileSyncThrottled(currentFile.path);
     }
   }

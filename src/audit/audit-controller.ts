@@ -204,6 +204,51 @@ export class AuditController {
     });
   }
 
+  /**
+   * Registra uma nota que mudou fora do editor (ex.: entregue por iCloud/Syncthing/Obsidian Sync):
+   * - conteúdo que o histórico deste dispositivo já conhece: só move o cursor, sem commit;
+   * - conteúdo novo: commit selado `external / external_sync` (este dispositivo não é o autor),
+   *   repassado pela cadeia P2P e absorvido quando o histórico original chegar.
+   */
+  async recordExternalArrival(
+    vaultPath: string,
+    content: string
+  ): Promise<"unchanged" | "known" | "external"> {
+    const cutoffSeq = this.drafts.nextSeq();
+    this.drafts.clearStale(vaultPath, cutoffSeq);
+
+    return this.queue.enqueue(async () => {
+      this.drafts.clearStale(vaultPath, cutoffSeq);
+      return this.recordExternalArrivalInternal(vaultPath, content);
+    });
+  }
+
+  /**
+   * Mudança no editor sem ação do usuário (sem `userEvent` no CodeMirror): se o disco já tem esse
+   * conteúdo, o Obsidian só recarregou a nota após uma escrita externa; senão é edição de outro plugin.
+   */
+  async recordProgrammaticChange(
+    vaultPath: string,
+    content: string,
+    diskHasContent: () => Promise<boolean>,
+    onBifurcation?: (branchName: string) => void
+  ): Promise<void> {
+    const cutoffSeq = this.drafts.nextSeq();
+    this.drafts.clearStale(vaultPath, cutoffSeq);
+
+    return this.queue.enqueue(async () => {
+      this.drafts.clearStale(vaultPath, cutoffSeq);
+      if (await diskHasContent()) {
+        await this.recordExternalArrivalInternal(vaultPath, content);
+        return;
+      }
+      const res = await this.commitOrAmendInternal(vaultPath, content, formatCommitMessage("edit"));
+      if (res?.bifurcated) {
+        onBifurcation?.(res.branchName);
+      }
+    });
+  }
+
   async commitSnapshot(
     vaultPath: string,
     content: string,
@@ -512,6 +557,34 @@ export class AuditController {
     if (storedContent !== null) {
       this.lastCommittedContent.set(vaultPath, storedContent);
     }
+  }
+
+  private async recordExternalArrivalInternal(
+    vaultPath: string,
+    content: string
+  ): Promise<"unchanged" | "known" | "external"> {
+    if (!this.cursors.has(vaultPath) && (await this.engine.listBranches(vaultPath)).length > 0) {
+      await this.ensureFileTrackedInternal(vaultPath, content);
+    }
+    if (this.lastCommittedContent.get(vaultPath) === content) {
+      return "unchanged";
+    }
+    this.clearOpenGroup(vaultPath);
+
+    const known = await this.engine.findLocalCommitWithContent?.(vaultPath, content);
+    if (known) {
+      await this.moveCursorTo(vaultPath, known.branchName, known.commitSha, content);
+      return "known";
+    }
+
+    const res = await this.engine.commitFile(
+      vaultPath,
+      content,
+      formatCommitMessage("external", "external_sync"),
+      this.cursors.get(vaultPath)?.activeCommitSha
+    );
+    await this.moveCursorTo(vaultPath, res.branchName, res.commitSha, content);
+    return "external";
   }
 
   private async commitOrAmendInternal(

@@ -11,6 +11,11 @@ export interface AuditEditorHooks {
   onNativeUndo(vaultPath: string, beforeContent: string, afterContent: string): void;
   onNativeRedo(vaultPath: string, afterContent: string): void;
   onCursorActivity?(vaultPath: string): void;
+  /**
+   * Mudança no documento sem `userEvent` (ex.: o Obsidian recarregando a nota após uma escrita externa
+   * ou outro plugin editando). Quando ausente, é tratada como `onLiveEdit`.
+   */
+  onProgrammaticEdit?(vaultPath: string, currentContent: string): void;
 }
 
 export function replaceEditorContent(view: EditorView, content: string): void {
@@ -59,6 +64,14 @@ export function createAuditEditorExtension(hooks: AuditEditorHooks): Extension[]
 
     if (isRedo) {
       hooks.onNativeRedo(path, nextContent);
+      return;
+    }
+
+    const fromUser = update.transactions.some(
+      (tr) => tr.annotation(Transaction.userEvent) !== undefined
+    );
+    if (!fromUser && hooks.onProgrammaticEdit) {
+      hooks.onProgrammaticEdit(path, nextContent);
       return;
     }
 

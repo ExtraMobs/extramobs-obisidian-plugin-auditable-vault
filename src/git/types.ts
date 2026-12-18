@@ -5,6 +5,8 @@ export interface AuditCommit {
   message: string;
   timestamp: string;
   author: string;
+  /** Árvore do commit: igual entre commits de mesmo caminho e mesmo conteúdo (base da absorção externa). */
+  treeSha?: string;
 }
 
 export interface AuditBranch {
@@ -87,6 +89,12 @@ export interface IGitAuditEngine {
 
   /** Recupera o ponteiro de edição ativo a partir da branch `edit_<branchName>` no Git. */
   getEditPointer(vaultPath: string): Promise<EditPointer | null>;
+
+  /** Commit recente das branches deste dispositivo com exatamente este conteúdo (mesma árvore), se houver. */
+  findLocalCommitWithContent?(
+    vaultPath: string,
+    content: string
+  ): Promise<{ branchName: string; commitSha: string } | null>;
 }
 
 export type GitHistoryReader = Pick<IGitAuditEngine, "getLog" | "readFileAtCommit">;

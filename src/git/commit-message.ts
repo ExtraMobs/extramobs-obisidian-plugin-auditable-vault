@@ -1,4 +1,4 @@
-export const COMMIT_GROUPS = ["init", "edit", "rename", "delete", "merge"] as const;
+export const COMMIT_GROUPS = ["init", "edit", "rename", "delete", "merge", "external"] as const;
 export type CommitGroup = (typeof COMMIT_GROUPS)[number];
 
 export const COMMIT_DETAIL_CODES = [
@@ -13,6 +13,8 @@ export const COMMIT_DETAIL_CODES = [
   "note_renamed",
   "note_deleted",
   "conflict_merged",
+  "external_sync",
+  "external_absorbed",
 ] as const;
 export type CommitDetailCode = (typeof COMMIT_DETAIL_CODES)[number];
 
@@ -79,6 +81,17 @@ export function parseCommitMessage(raw: string): ParsedCommitMessage {
     context,
     raw,
   };
+}
+
+/** Commit registrado por um aparelho que recebeu a mudança de um sincronizador externo (não é autor dela). */
+export function isExternalArrivalMessage(rawMessage: string): boolean {
+  return parseCommitMessage(rawMessage).group === "external";
+}
+
+/** Merge que absorve uma chegada externa no commit original de mesmo conteúdo (é só um ponteiro). */
+export function isExternalAbsorbMessage(rawMessage: string): boolean {
+  const parsed = parseCommitMessage(rawMessage);
+  return parsed.group === "merge" && parsed.detail === "external_absorbed";
 }
 
 /** Extrai `{ oldPath, newPath }` de um commit `rename / note_renamed`, ou `null`. */

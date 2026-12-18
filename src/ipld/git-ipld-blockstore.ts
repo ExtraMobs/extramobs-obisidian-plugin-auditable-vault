@@ -63,6 +63,8 @@ function collectCidsFromValue(value: unknown, out: CID[]): void {
 export class GitIpldBlockstore implements IpldBlockstore, IDagBlockstore {
   private transform: IBlockTransform;
   private readonly recentCborCache = new Map<string, Uint8Array>();
+  // Blocos dag-cbor gravados por este processo: candidatos à limpeza quando nenhuma raiz os aponta
+  private readonly sessionCborCids = new Set<string>();
 
   constructor(
     private readonly objects: GitObjectStore,
@@ -84,6 +86,12 @@ export class GitIpldBlockstore implements IpldBlockstore, IDagBlockstore {
 
   cborRelPath(cid: CID): string {
     return joinPosix(IPLD_BLOCKS_DIR, `${cid.toString()}.cbor`);
+  }
+
+  drainSessionCborCids(): string[] {
+    const keys = Array.from(this.sessionCborCids);
+    this.sessionCborCids.clear();
+    return keys;
   }
 
   clearRecentCborCache(): void {
@@ -158,6 +166,7 @@ export class GitIpldBlockstore implements IpldBlockstore, IDagBlockstore {
       if (!(await this.storage.exists(rel))) {
         const encoded = await this.transform.encode(bytes);
         await this.storage.writeBinary(rel, encoded);
+        this.sessionCborCids.add(cid.toString());
       }
       this.rememberRecentCbor(cid, bytes);
       return cid;
