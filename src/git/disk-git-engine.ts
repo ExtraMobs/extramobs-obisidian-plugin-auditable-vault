@@ -6,14 +6,12 @@ import {
   type RepoResetState,
 } from "extramobs-sync-chain";
 import { IpldRepoBridge, type ImportCarResult, type MergeRefsResult } from "../ipld/ipld-repo-bridge";
+import { collectActiveVaultFiles, type MaterializedVaultFile } from "./active-files";
 import {
-  compareDevicePriority,
-  EDIT_BRANCH_PREFIX,
   formatArchivedBranchName,
   formatBranchName,
   formatDeleteTimestamp,
   normalizeVaultPath,
-  parseAuditBranchName,
 } from "./branch-naming";
 import {
   type BranchReconcileResult,
@@ -50,14 +48,6 @@ export interface DiskGitEngineOptions {
   clock?: HybridClock;
 }
 
-export interface MaterializedVaultFile {
-  vaultPath: string;
-  content: string;
-  branchName: string;
-  commitSha: string;
-  hasOtherDeviceVersions: boolean;
-}
-
 export interface FileSyncContext {
   filePath: string;
   branchName: string | null;
@@ -72,6 +62,10 @@ export interface MatchedFileBranch {
   branchCid: string;
 }
 
+function changedByReconcile(result: BranchReconcileResult): boolean {
+  return result.rebasedBranches.length > 0 || result.deletedPaths.length > 0;
+}
+
 const DEFAULT_GIT_CONFIG =
   "[core]\n\trepositoryformatversion = 0\n\tfilemode = false\n\tbare = false\n";
 const DEFAULT_GIT_DESCRIPTION = "ExtraMobs Auditable Vault repository\n";
@@ -81,6 +75,8 @@ const DEFAULT_GIT_DESCRIPTION = "ExtraMobs Auditable Vault repository\n";
  * Grava `.git/objects` e `.git/refs/heads` diretamente via `IBinaryStorageAdapter`
  * e mantém o manifesto IPLD (`RepoRoot`) sincronizado sobre os mesmos objetos.
  */
+export type { MaterializedVaultFile } from "./active-files";
+
 export class DiskGitEngine implements IGitAuditEngine {
   private readonly queue = new AsyncSerialQueue();
   private readonly storage: IBinaryStorageAdapter;
@@ -212,16 +208,7 @@ export class DiskGitEngine implements IGitAuditEngine {
     return this.queue.enqueue(async () => {
       await this.ensureGitSkeleton();
       const res = await this.ipld.importCar(carBytes);
-      const reconciled = await this.autoRebaseConflictFreeBranchesInternal();
-      if (reconciled.rebasedBranches.length > 0 || reconciled.deletedPaths.length > 0) {
-        const rootCid = await this.ipld.syncRoot();
-        return {
-          ...res,
-          rootCid,
-          deletedPaths: reconciled.deletedPaths,
-        };
-      }
-      return res;
+      return this.withReconciledRoot(res);
     });
   }
 
@@ -230,16 +217,7 @@ export class DiskGitEngine implements IGitAuditEngine {
       await this.ensureGitSkeleton();
       const { CID } = await import("multiformats/cid");
       const res = await this.ipld.applyImportedRoot(CID.parse(remoteRootCidString), blocksImported);
-      const reconciled = await this.autoRebaseConflictFreeBranchesInternal();
-      if (reconciled.rebasedBranches.length > 0 || reconciled.deletedPaths.length > 0) {
-        const rootCid = await this.ipld.syncRoot();
-        return {
-          ...res,
-          rootCid,
-          deletedPaths: reconciled.deletedPaths,
-        };
-      }
-      return res;
+      return this.withReconciledRoot(res);
     });
   }
 
@@ -258,7 +236,7 @@ export class DiskGitEngine implements IGitAuditEngine {
   async autoRebaseConflictFreeBranches(preferredDeviceIpns?: string | null): Promise<string[]> {
     return this.queue.enqueue(async () => {
       const reconciled = await this.autoRebaseConflictFreeBranchesInternal(preferredDeviceIpns);
-      if (reconciled.rebasedBranches.length > 0 || reconciled.deletedPaths.length > 0) {
+      if (changedByReconcile(reconciled)) {
         await this.ipld.syncRoot();
       }
       return reconciled.rebasedBranches;
@@ -271,6 +249,13 @@ export class DiskGitEngine implements IGitAuditEngine {
 
   async isAncestor(ancestorSha: string, descendantSha: string): Promise<boolean> {
     return this.queue.enqueue(() => this.objects.isAncestor(ancestorSha, descendantSha));
+  }
+
+  /** Reconcilia após importar histórico remoto; se algo mudou, a raiz é regravada e as exclusões repassadas. */
+  private async withReconciledRoot(res: ImportCarResult): Promise<ImportCarResult> {
+    const reconciled = await this.autoRebaseConflictFreeBranchesInternal();
+    if (!changedByReconcile(reconciled)) return res;
+    return { ...res, rootCid: await this.ipld.syncRoot(), deletedPaths: reconciled.deletedPaths };
   }
 
   private async autoRebaseConflictFreeBranchesInternal(
@@ -323,103 +308,13 @@ export class DiskGitEngine implements IGitAuditEngine {
    * e sinalizando quando a mesma nota possui versões em outros dispositivos da cadeia.
    */
   async collectActiveVaultFiles(preferredDeviceIpns?: string | null): Promise<MaterializedVaultFile[]> {
-    return this.queue.enqueue(async () => {
-      const localIpns = preferredDeviceIpns?.trim() || this.deviceIpns;
-      const allRefs = await this.refs.listAllHeadRefs();
-
-      type Candidate = {
-        pathKey: string;
-        deviceIpns: string | null;
-        branchName: string;
-        sha: string;
-        seq: number;
-      };
-
-      const editByNsPath = new Map<string, { branchName: string; sha: string }>();
-      const candidatesByPathKey = new Map<string, Candidate[]>();
-
-      for (const [refName, sha] of Object.entries(allRefs)) {
-        if (!refName.startsWith("refs/heads/")) continue;
-        const branch = refName.slice("refs/heads/".length);
-        if (branch.startsWith("deleted-")) continue;
-
-        if (branch.startsWith(EDIT_BRANCH_PREFIX)) {
-          const targetBranch = branch.slice(EDIT_BRANCH_PREFIX.length);
-          const parsed = parseAuditBranchName(targetBranch);
-          if (!parsed) continue;
-          const nsKey = parsed.deviceIpns ? `${parsed.deviceIpns}/${parsed.pathKey}` : parsed.pathKey;
-          editByNsPath.set(nsKey, { branchName: targetBranch, sha });
-          continue;
-        }
-
-        const parsed = parseAuditBranchName(branch);
-        if (!parsed) continue;
-        const list = candidatesByPathKey.get(parsed.pathKey) ?? [];
-        list.push({
-          pathKey: parsed.pathKey,
-          deviceIpns: parsed.deviceIpns,
-          branchName: branch,
-          sha,
-          seq: parsed.sequence,
-        });
-        candidatesByPathKey.set(parsed.pathKey, list);
-      }
-
-      const files: MaterializedVaultFile[] = [];
-      for (const list of candidatesByPathKey.values()) {
-        list.sort((a, b) => {
-          const cmp = compareDevicePriority(a.deviceIpns, b.deviceIpns, localIpns);
-          if (cmp !== 0) return cmp;
-          return b.seq - a.seq;
-        });
-
-        const shaOf = (c: Candidate) =>
-          editByNsPath.get(c.deviceIpns ? `${c.deviceIpns}/${c.pathKey}` : c.pathKey)?.sha ?? c.sha;
-        // Prioridade de dispositivo desempata, mas uma versão que descende da escolhida é mais nova
-        // (ex.: um aparelho-ponte repassou a chegada externa antes do histórico do autor original)
-        let chosen = list[0];
-        for (const other of list.slice(1)) {
-          const otherSha = shaOf(other);
-          if (otherSha !== shaOf(chosen) && (await this.objects.isAncestor(shaOf(chosen), otherSha))) {
-            chosen = other;
-          }
-        }
-        const nsKey = chosen.deviceIpns
-          ? `${chosen.deviceIpns}/${chosen.pathKey}`
-          : chosen.pathKey;
-        const active = editByNsPath.get(nsKey);
-        const branchName = active ? active.branchName : chosen.branchName;
-        const commitSha = active ? active.sha : chosen.sha;
-        const resolved = await this.objects.readTrackedFileAtCommit(commitSha);
-        if (!resolved) continue;
-
-        let hasOtherDeviceVersions = false;
-        for (const other of list) {
-          if ((other.deviceIpns ?? "") === (chosen.deviceIpns ?? "")) continue;
-          const otherNsKey = other.deviceIpns
-            ? `${other.deviceIpns}/${other.pathKey}`
-            : other.pathKey;
-          const otherSha = editByNsPath.get(otherNsKey)?.sha ?? other.sha;
-          if (otherSha === commitSha) continue;
-          const otherIsAncestor = await this.objects.isAncestor(otherSha, commitSha);
-          const chosenIsAncestor = await this.objects.isAncestor(commitSha, otherSha);
-          if (!otherIsAncestor && !chosenIsAncestor) {
-            hasOtherDeviceVersions = true;
-            break;
-          }
-        }
-
-        files.push({
-          vaultPath: resolved.vaultPath,
-          content: resolved.content,
-          branchName,
-          commitSha,
-          hasOtherDeviceVersions,
-        });
-      }
-
-      return files;
-    });
+    return this.queue.enqueue(() =>
+      collectActiveVaultFiles({
+        localIpns: preferredDeviceIpns?.trim() || this.deviceIpns,
+        refs: this.refs,
+        objects: this.objects,
+      })
+    );
   }
 
   /**
