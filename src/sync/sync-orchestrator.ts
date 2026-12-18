@@ -1,5 +1,5 @@
-import type { EditorView } from "@codemirror/view";
-import { type App, MarkdownView, Notice, type TFile } from "obsidian";
+import { type App, MarkdownView, Notice } from "obsidian";
+import { getActiveMarkdownFile, getCmView } from "../plugin/workspace-notes";
 import type { AuditController } from "../audit/audit-controller";
 import type { VaultNoteMaterializer } from "../audit/vault-note-materializer";
 import {
@@ -38,8 +38,6 @@ export interface SyncOrchestratorDeps {
   savePluginData: () => Promise<void>;
   refreshSettingsTab: () => void;
   onBifurcation: (branchName: string) => void;
-  getActiveMarkdownFile: () => TFile | null;
-  getCmView: (mdView: MarkdownView) => EditorView | null;
   /** Aguardado antes de conectar (ex.: limpeza de objetos soltos na inicialização). */
   beforeConnect?: () => Promise<void>;
   /** Notas chegam por outro sincronizador: a cadeia aplica só o histórico, sem gravar/apagar notas. */
@@ -621,7 +619,7 @@ export class SyncOrchestrator {
     if (now - this.lastAppResumeAt < 5_000) return;
     this.lastAppResumeAt = now;
     void this.syncManager.requestRootSync().catch(() => {});
-    const activeFile = this.deps.getActiveMarkdownFile();
+    const activeFile = getActiveMarkdownFile(this.deps.app);
     if (activeFile) {
       this.requestFileSyncThrottled(activeFile.path);
     }
@@ -709,7 +707,7 @@ export class SyncOrchestrator {
       ) {
         continue;
       }
-      const cmView = this.deps.getCmView(leaf.view);
+      const cmView = getCmView(leaf.view);
       if (!cmView) continue;
       if (cmView.state.doc.toString() === nextContent) continue;
       await this.deps.controller.withSuppressed(filePath, () => {

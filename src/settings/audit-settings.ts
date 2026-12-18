@@ -3,6 +3,7 @@ import { promptResetRepository } from "../ui/reset-repo-modal";
 import { formatLocalDateTime } from "../ui/time-format";
 import type { ExternalFileSyncMode } from "./external-sync-detect";
 import type { PersistedAuditState } from "../audit/audit-controller";
+import type { SyncOrchestrator } from "../sync/sync-orchestrator";
 import type {
   SerializedChainCredentials,
   SyncNetworkStats,
@@ -231,22 +232,12 @@ export interface AuditSettingsHost {
   settings: AuditPluginSettings;
   saveSettings(): Promise<void>;
   onAuthorSettingsChanged(authorName: string, authorEmail: string): Promise<void>;
-  getSyncChainStatus?(): SyncTransportStatus;
-  getSyncNetworkStats?(): SyncNetworkStats;
-  getSyncChainPeers?(): SyncChainPeerView[];
-  hasActiveSyncCredentials?(): boolean;
-  activateNewSyncChain?(password: string): Promise<void>;
-  connectSyncChain?(password?: string): Promise<void>;
-  syncChainNow?(): Promise<void>;
-  leaveSyncChain?(): Promise<void>;
-  copySyncChainInvite?(): Promise<void>;
-  joinSyncChainWithInvite?(inviteCode: string, password?: string): Promise<void>;
-  persistSessionCredentials?(): Promise<void>;
-  clearSavedSyncCredentials?(): Promise<void>;
-  removeSyncChainPeer?(ipnsKey: string): Promise<void>;
-  openRecentLogsModal?(): void;
-  resetAuditRepository?(clearVault: boolean): Promise<void>;
-  getDetectedExternalSync?(): string | null;
+  getDetectedExternalSync(): string | null;
+  /** Sincronização do vault; `null` antes do motor iniciar ou após descarregar. */
+  readonly sync: SyncOrchestrator | null;
+  /** Fecha a edição em andamento e sincroniza. */
+  syncNow(): Promise<void>;
+  openRecentLogsModal(): void;
 }
 
 function formatLastActive(ts: number, isCurrent: boolean, isConnected: boolean): string {
@@ -334,7 +325,7 @@ export class AuditSettingTab extends PluginSettingTab {
 
   private renderExternalSyncSetting(section: HTMLElement): void {
     const sync = this.host.settings.syncChain;
-    const detected = this.host.getDetectedExternalSync?.() ?? null;
+    const detected = this.host.getDetectedExternalSync();
     const desc = createFragment((frag) => {
       frag.appendText(
         detected ? `Detectado neste dispositivo: ${detected}. ` : "Nenhum outro sincronizador detectado. "
@@ -371,7 +362,7 @@ export class AuditSettingTab extends PluginSettingTab {
     section.createEl("h3", { text: "Sincronização", cls: "audit-settings-section-title" });
 
     const sync = this.host.settings.syncChain;
-    const status = this.host.getSyncChainStatus?.() ?? "disconnected";
+    const status = this.host.sync?.getStatus() ?? "disconnected";
     this.renderExternalSyncSetting(section);
 
     if (!sync.enabled) {
@@ -389,9 +380,9 @@ export class AuditSettingTab extends PluginSettingTab {
               if (!result) return;
               try {
                 if (result.action === "create") {
-                  await this.host.activateNewSyncChain?.(result.password);
+                  await this.host.sync?.activateNewChain(result.password);
                 } else {
-                  await this.host.joinSyncChainWithInvite?.(
+                  await this.host.sync?.joinWithInvite(
                     result.inviteCode,
                     result.password
                   );
@@ -407,7 +398,7 @@ export class AuditSettingTab extends PluginSettingTab {
       return;
     }
 
-    const stats = this.host.getSyncNetworkStats?.() ?? {
+    const stats = this.host.sync?.getNetworkStats() ?? {
       connectedPeers: 0,
       channelSubscribers: 0,
       listenMultiaddrs: [],
@@ -425,7 +416,7 @@ export class AuditSettingTab extends PluginSettingTab {
       statusSetting.addButton((btn) =>
         btn.setButtonText("Sincronizar").onClick(async () => {
           try {
-            await this.host.syncChainNow?.();
+            await this.host.syncNow();
             this.display();
           } catch (err) {
             new Notice(err instanceof Error ? err.message : "Erro ao sincronizar.");
@@ -439,12 +430,12 @@ export class AuditSettingTab extends PluginSettingTab {
           .setCta()
           .onClick(async () => {
             const hasCreds =
-              Boolean(this.host.hasActiveSyncCredentials?.()) ||
+              Boolean(this.host.sync?.hasActiveCredentials()) ||
               Boolean(sync.savedCredentials);
             const pwd = hasCreds ? undefined : await promptChainPassword(this.app, "unlock");
             if (!hasCreds && !pwd) return;
             try {
-              await this.host.connectSyncChain?.(pwd ?? undefined);
+              await this.host.sync?.connect(pwd ?? undefined);
               this.display();
             } catch (err) {
               new Notice(
@@ -498,10 +489,10 @@ export class AuditSettingTab extends PluginSettingTab {
         toggle.setValue(sync.rememberCredentials).onChange(async (value) => {
           sync.rememberCredentials = value;
           if (value) {
-            await this.host.persistSessionCredentials?.();
+            await this.host.sync?.persistSessionCredentials();
           } else {
             sync.savedCredentials = null;
-            await this.host.clearSavedSyncCredentials?.();
+            await this.host.sync?.clearSavedCredentials();
           }
           await this.host.saveSettings();
         })
@@ -516,7 +507,7 @@ export class AuditSettingTab extends PluginSettingTab {
           .setCta()
           .onClick(async () => {
             try {
-              await this.host.copySyncChainInvite?.();
+              await this.host.sync?.copyInvite();
             } catch (err) {
               new Notice(err instanceof Error ? err.message : "Erro ao gerar convite.");
             }
@@ -530,7 +521,7 @@ export class AuditSettingTab extends PluginSettingTab {
             const confirmed = await confirmLeaveChain(this.app);
             if (!confirmed) return;
             try {
-              await this.host.leaveSyncChain?.();
+              await this.host.sync?.leaveChain();
               this.display();
             } catch (err) {
               new Notice(
@@ -540,7 +531,7 @@ export class AuditSettingTab extends PluginSettingTab {
           })
       );
 
-    const peers = this.host.getSyncChainPeers?.() ?? [];
+    const peers = this.host.sync?.getPeers() ?? [];
     const peersListEl = section.createDiv({ cls: "audit-sync-peers-list" });
     if (peers.length === 0) {
       peersListEl.createDiv({
@@ -575,7 +566,7 @@ export class AuditSettingTab extends PluginSettingTab {
             removeBtn.disabled = true;
             void (async () => {
               try {
-                await this.host.removeSyncChainPeer?.(peer.ipnsKey);
+                await this.host.sync?.removePeer(peer.ipnsKey);
                 this.display();
               } catch (err) {
                 removeBtn.disabled = false;
@@ -631,7 +622,7 @@ export class AuditSettingTab extends PluginSettingTab {
         )
         .addButton((btn) =>
           btn.setButtonText("Ver logs").onClick(() => {
-            this.host.openRecentLogsModal?.();
+            this.host.openRecentLogsModal();
           })
         );
     }
@@ -652,7 +643,7 @@ export class AuditSettingTab extends PluginSettingTab {
               inSyncChain: sync.enabled,
             });
             if (!choice.confirmed) return;
-            await this.host.resetAuditRepository?.(choice.clearVault);
+            await this.host.sync?.resetRepository(choice.clearVault);
           })
       );
   }
