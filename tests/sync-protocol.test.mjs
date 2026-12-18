@@ -164,6 +164,40 @@ describe("Encrypted PubSub Protocol (root_request, zero-loop convergence, file_r
     await engineB.dispose();
   });
 
+  it("repairs an empty object file when the remote root has the same tips", async () => {
+    const ipnsA = generateLocalDeviceIpns();
+    const ipnsB = generateLocalDeviceIpns();
+    const net = createSharedMockNetwork();
+    const storageB = createInMemoryStorage();
+    const engineA = new DiskGitEngine({ storage: createInMemoryStorage(), deviceIpns: ipnsA });
+    const engineB = new DiskGitEngine({ storage: storageB, deviceIpns: ipnsB });
+    await engineA.init();
+    await engineB.init();
+    const managerA = createGitSyncChainManager(engineA, net.createTransport(engineA, "12D3KooWHoleA"));
+    const managerB = createGitSyncChainManager(engineB, net.createTransport(engineB, "12D3KooWHoleB"));
+    const salt = generateChainSaltHex();
+    await managerA.connect({ topic: "hole-test", deviceIpns: ipnsA, deviceName: "PC", chainSaltHex: salt }, { password: "pw" });
+    await managerB.connect({ topic: "hole-test", deviceIpns: ipnsB, deviceName: "Celular", chainSaltHex: salt }, { password: "pw" });
+
+    const c1 = await engineA.commitFile("Buraco.md", "v1", "init\n\nnote_created\nBuraco.md");
+    await engineA.commitFile("Buraco.md", "v1 v2", "edit");
+    await managerA.publishCurrentRoot();
+    for (let i = 0; i < 200 && !(await engineB.getObjectStore().hasObject(c1.commitSha)); i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.equal(await engineB.getObjectStore().hasObject(c1.commitSha), true, "B recebeu o histórico");
+
+    // Gravação interrompida no aparelho B: o commit antigo vira arquivo vazio
+    const objectsB = engineB.getObjectStore();
+    await storageB.writeBinary(objectsB.objectRelPath(c1.commitSha), new Uint8Array(0));
+    assert.equal(await objectsB.hasObject(c1.commitSha), false);
+
+    await managerB.syncFromRemoteCid(await engineA.getRootCidString());
+    assert.equal(await objectsB.hasObject(c1.commitSha), true, "objeto vazio recuperado do outro aparelho");
+    await managerA.disconnect();
+    await managerB.disconnect();
+  });
+
   it("tracks peer lastActiveAt, propagates ghost peer removal to all devices, and allows rejoining when reactivated", async () => {
     const ipnsA = generateLocalDeviceIpns();
     const ipnsB = generateLocalDeviceIpns();

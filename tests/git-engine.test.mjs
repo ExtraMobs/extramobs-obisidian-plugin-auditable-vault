@@ -9,8 +9,12 @@ import {
   createNodeFsStorage,
   createInMemoryStorage,
   branchNaming,
+  CID,
   DiskGitEngine,
+  GitSyncStateAdapter,
+  HybridChainAuth,
   formatCommitMessage,
+  generateLocalDeviceIpns,
   isTrackedNotePath,
 } from "./helpers/harness.mjs";
 
@@ -150,6 +154,47 @@ for (const mode of ["nodefs-adapter", "mobile-in-memory"]) {
 }
 
 describe("DiskGitEngine modular ref store & updateAuthor", () => {
+  it("treats empty object files (interrupted write) as missing and recovers holes and tips on the next sync", async () => {
+    const auth = await HybridChainAuth.fromPassword("hole-pwd", "hole");
+    const healthy = new DiskGitEngine({ storage: createInMemoryStorage(), deviceIpns: generateLocalDeviceIpns() });
+    await healthy.init();
+    healthy.getIpldBridge().setAuth(auth);
+    const c1 = await healthy.commitFile("Nota.md", "um", "init\n\nnote_created\nNota.md");
+    const c2 = await healthy.commitFile("Nota.md", "um dois", "edit");
+    const t1 = await healthy.commitFile("Tip.md", "ponta", "init\n\nnote_created\nTip.md");
+
+    const brokenStorage = createInMemoryStorage();
+    const brokenIpns = generateLocalDeviceIpns();
+    const broken = new DiskGitEngine({ storage: brokenStorage, deviceIpns: brokenIpns });
+    await broken.init();
+    broken.getIpldBridge().setAuth(auth);
+    await broken.importCar(await healthy.exportCar());
+    const objects = broken.getObjectStore();
+    // Buraco no meio do histórico (c1, abaixo de c2) e ponta vazia (t1)
+    await brokenStorage.writeBinary(objects.objectRelPath(c1.commitSha), new Uint8Array(0));
+    await brokenStorage.writeBinary(objects.objectRelPath(t1.commitSha), new Uint8Array(0));
+    assert.equal(await objects.hasObject(c1.commitSha), false, "arquivo vazio não conta como objeto presente");
+
+    const adapter = new GitSyncStateAdapter(broken);
+    // A raiz remota tem as mesmas pontas; mesmo assim há o que buscar
+    const remoteRootCid = await healthy.getIpldBridge().getRootCid();
+    const remoteRootBytes = await healthy.getIpldBridge().getBlockstore().get(remoteRootCid);
+    const inspection = await adapter.inspectRemoteRoot(remoteRootCid, remoteRootBytes, auth, brokenIpns);
+    assert.equal(inspection.remoteHasUpdates, true, "ponta igual com objeto faltando pede nova busca");
+    const known = await adapter.collectKnownCids(CID.parse(await broken.getRootCidString()));
+    await broken.importCar(await healthy.getIpldBridge().exportCar(known));
+
+    assert.equal(await objects.hasObject(c1.commitSha), true, "buraco no histórico reenviado");
+    assert.equal(await objects.hasObject(t1.commitSha), true, "ponta vazia reenviada");
+    for (const [path, shas] of [["Nota.md", [c2.commitSha, c1.commitSha]], ["Tip.md", [t1.commitSha]]]) {
+      const [branch] = await broken.listBranches(path);
+      assert.deepEqual((await broken.getLog(branch.name ?? branch, 10)).map((c) => c.sha), shas);
+    }
+    await healthy.dispose();
+    await broken.dispose();
+  });
+
+
   it("isolates branches across nested folders and updates commit author live", async () => {
     const repoDir = mkdtempSync(join(tmpdir(), "audit-author-"));
     try {

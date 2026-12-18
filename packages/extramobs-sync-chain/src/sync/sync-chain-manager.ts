@@ -697,7 +697,8 @@ export class SyncChainManager<TApplyResult = unknown> {
     const remoteCid = CID.parse(remoteCidString.trim());
     const remoteCidStr = remoteCid.toString();
     let localCid = await this.state.getRootCidString();
-    if (localCid && localCid === remoteCidStr) {
+    // Raiz igual só basta se o histórico local estiver inteiro; com buraco, segue e busca o que falta
+    if (localCid && localCid === remoteCidStr && ((await this.state.isDagComplete?.(remoteCid)) ?? true)) {
       this.logOp("info", "local", "sync_skipped", "Raiz remota já idêntica à local", remoteCidStr);
       return null;
     }

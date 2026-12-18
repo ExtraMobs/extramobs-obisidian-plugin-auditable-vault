@@ -126,9 +126,10 @@ export class GitObjectStore {
     return joinPosix(".git/objects", clean.slice(0, 2), clean.slice(2));
   }
 
+  /** Presente e legível: arquivo vazio ou corrompido (gravação interrompida) conta como ausente, para ser baixado de novo. */
   async hasObject(sha: string): Promise<boolean> {
     if (!/^[0-9a-f]{40}$/i.test(sha)) return false;
-    return this.storage.exists(this.objectRelPath(sha));
+    return (await this.readRawObject(sha)) !== null;
   }
 
   async writeRawGitBytes(raw: Uint8Array, expectedSha?: string): Promise<string> {
@@ -137,10 +138,8 @@ export class GitObjectStore {
       throw new Error(`SHA-1 divergente ao gravar objeto Git: esperado ${expectedSha}, obtido ${sha}`);
     }
 
-    const relPath = this.objectRelPath(sha);
-    if (!(await this.storage.exists(relPath))) {
-      const compressed = zlibSync(raw);
-      await this.storage.writeBinary(relPath, compressed);
+    if (!(await this.hasObject(sha))) {
+      await this.storage.writeBinary(this.objectRelPath(sha), zlibSync(raw));
     }
     return sha;
   }

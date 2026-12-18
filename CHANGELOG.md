@@ -2,6 +2,11 @@
 
 Todas as mudanças notáveis deste projeto serão documentadas neste arquivo.
 
+## [Não publicado]
+
+### Corrigido
+- **Nota que nunca terminava de sincronizar.** Se a gravação de um objeto do histórico fosse interrompida (o Android suspende ou fecha o app com frequência), ficava um arquivo vazio que o plugin tratava como presente. O outro aparelho nunca reenviava esse objeto e a nota não aparecia. Agora um objeto vazio ou corrompido conta como ausente: ele é pedido de novo e regravado, mesmo quando os dois aparelhos já estão com o mesmo estado.
+
 ## [0.0.7] - 2026-12-18
 
 ### Alterado

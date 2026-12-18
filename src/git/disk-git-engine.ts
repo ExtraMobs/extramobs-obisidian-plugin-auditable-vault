@@ -176,7 +176,7 @@ export class DiskGitEngine implements IGitAuditEngine {
       await this.removeTree(".git/refs/heads");
       await this.removeTree(".git/objects");
       await this.removeTree(".git/ipld");
-      this.ipld.getBlockstore().clearRecentCborCache();
+      this.ipld.getBlockstore().clearCaches();
       await this.storage.writeBinary(".git/HEAD", UTF8_ENCODER.encode("ref: refs/heads/main\n"));
       this.initialized = false;
       await this.ensureGitSkeleton();
@@ -627,6 +627,8 @@ export class DiskGitEngine implements IGitAuditEngine {
 
   private async pruneUnreachableInternal(): Promise<number> {
     const rootShas = await this.refs.readAllHeadRefShas();
-    return this.objects.pruneUnreachableObjects(rootShas);
+    const pruned = await this.objects.pruneUnreachableObjects(rootShas);
+    this.ipld.getBlockstore().clearCaches();
+    return pruned;
   }
 }

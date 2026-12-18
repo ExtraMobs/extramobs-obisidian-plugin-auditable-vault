@@ -69,6 +69,8 @@ export interface ISyncStateAdapter<TApplyResult = unknown> {
    * (ex.: a raiz e as pontas das refs). Não precisa listar o histórico inteiro.
    */
   collectKnownCids(rootCid: CID): Promise<Set<string>>;
+  /** `false` se falta algum bloco abaixo de `cid` no disco local (ex.: gravação interrompida). Ausente: supõe completo. */
+  isDagComplete?(cid: CID): Promise<boolean>;
   applyImportedRoot(remoteCidStr: string, blocksFetched: number): Promise<TApplyResult>;
   summarizeApplyResult?(result: TApplyResult): string;
 

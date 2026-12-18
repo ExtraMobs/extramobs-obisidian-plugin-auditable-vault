@@ -65,6 +65,8 @@ export class GitIpldBlockstore implements IpldBlockstore, IDagBlockstore {
   private readonly recentCborCache = new Map<string, Uint8Array>();
   // Blocos dag-cbor gravados por este processo: candidatos à limpeza quando nenhuma raiz os aponta
   private readonly sessionCborCids = new Set<string>();
+  // Blocos com o sub-DAG inteiro no disco (conteúdo imutável); esquecido quando algo é apagado
+  private readonly completeCids = new Set<string>();
 
   constructor(
     private readonly objects: GitObjectStore,
@@ -96,6 +98,49 @@ export class GitIpldBlockstore implements IpldBlockstore, IDagBlockstore {
 
   clearRecentCborCache(): void {
     this.recentCborCache.clear();
+  }
+
+  /** Esquece os caches de leitura; chamar depois de apagar blocos fora de `delete` (limpeza, reset). */
+  clearCaches(): void {
+    this.recentCborCache.clear();
+    this.completeCids.clear();
+  }
+
+  /**
+   * `true` se o bloco e tudo abaixo dele estão legíveis no disco. Só um bloco completo pode ser anunciado
+   * como conhecido: o par remoto para de enviar nele, e um buraco abaixo (gravação interrompida) nunca voltaria.
+   */
+  async isComplete(rootCid: CID): Promise<boolean> {
+    const done = new Map<string, boolean>();
+    const stack: Array<{ cid: CID; children: CID[] | null }> = [{ cid: rootCid, children: null }];
+    while (stack.length > 0) {
+      const top = stack[stack.length - 1];
+      const key = top.cid.toString();
+      if (top.children === null) {
+        if (done.has(key) || this.completeCids.has(key)) {
+          done.set(key, done.get(key) ?? true);
+          stack.pop();
+          continue;
+        }
+        const bytes = await this.readIfPresent(top.cid);
+        if (!bytes) {
+          done.set(key, false);
+          stack.pop();
+          continue;
+        }
+        top.children = this.extractLinks(top.cid, bytes);
+        for (const child of top.children) {
+          if (!done.has(child.toString())) stack.push({ cid: child, children: null });
+        }
+        continue;
+      }
+      // Filhos já avaliados (pilha): o bloco é completo se todos forem
+      const complete = top.children.every((c) => done.get(c.toString()) ?? this.completeCids.has(c.toString()));
+      done.set(key, complete);
+      if (complete) this.completeCids.add(key);
+      stack.pop();
+    }
+    return done.get(rootCid.toString()) ?? false;
   }
 
   setBlockTransform(transform: IBlockTransform): void {
@@ -179,6 +224,7 @@ export class GitIpldBlockstore implements IpldBlockstore, IDagBlockstore {
     if (cid.code === GIT_RAW_CODEC) {
       const sha = cidToGitSha(cid);
       if (!sha) return;
+      this.completeCids.clear();
       await this.storage.remove(this.objects.objectRelPath(sha));
       return;
     }
@@ -206,6 +252,15 @@ export class GitIpldBlockstore implements IpldBlockstore, IDagBlockstore {
     return [];
   }
 
+  /** Bytes do bloco ou `null` se ausente; lê o objeto Git uma vez só, em vez de `has` seguido de `get`. */
+  private async readIfPresent(cid: CID): Promise<Uint8Array | null> {
+    if (cid.code === GIT_RAW_CODEC) {
+      const sha = cidToGitSha(cid);
+      return sha ? ((await this.objects.readRawObject(sha))?.raw ?? null) : null;
+    }
+    return (await this.has(cid)) ? this.get(cid) : null;
+  }
+
   /**
    * Percorre o DAG a partir de `rootCid` (suportando `dag-cbor` e `git-raw`),
    * parando em quaisquer CIDs presentes em `stopAtCids` (para sync incremental delta).
@@ -223,8 +278,8 @@ export class GitIpldBlockstore implements IpldBlockstore, IDagBlockstore {
       if (visited.has(key) || stopAtCids?.has(key)) continue;
       visited.add(key);
 
-      if (!(await this.has(cid))) continue;
-      const bytes = await this.get(cid);
+      const bytes = await this.readIfPresent(cid);
+      if (!bytes) continue;
       yield { cid, bytes };
 
       if (cid.code === DAG_CBOR_CODEC) {

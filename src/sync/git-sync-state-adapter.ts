@@ -211,6 +211,11 @@ export class GitSyncStateAdapter implements ISyncStateAdapter<ImportCarResult> {
           continue;
         }
         if (localSha === remoteSha || (await objects.isAncestor(remoteSha, localSha))) {
+          // Mesma ponta, mas com objeto faltando ou vazio no disco (gravação interrompida): busca de novo
+          if (!(await bridge.getBlockstore().isComplete(gitShaToCid(localSha)))) {
+            remoteHasUpdates = true;
+            break;
+          }
           continue;
         }
         let coveredInNs = false;
@@ -259,11 +264,20 @@ export class GitSyncStateAdapter implements ISyncStateAdapter<ImportCarResult> {
     };
   }
 
+  isDagComplete(cid: CID): Promise<boolean> {
+    return this.engine.getIpldBridge().getBlockstore().isComplete(cid);
+  }
+
   async collectKnownCids(rootCid: CID): Promise<Set<string>> {
-    // Raiz + pontas das refs: o peer remoto para nelas sem que precisemos ler o histórico inteiro do disco
-    const known = new Set([rootCid.toString()]);
-    for (const sha of Object.values(await this.engine.getIpldBridge().listHeadRefs())) {
-      known.add(gitShaToCid(sha).toString());
+    // Raiz e pontas das refs, só se o histórico abaixo delas estiver completo: o peer remoto para nelas, então uma ponta com objeto
+    // faltando ou vazio (gravação interrompida) fica de fora para o histórico dela ser reenviado
+    const bridge = this.engine.getIpldBridge();
+    const blockstore = bridge.getBlockstore();
+    const known = new Set<string>();
+    if (await blockstore.isComplete(rootCid)) known.add(rootCid.toString());
+    for (const sha of new Set(Object.values(await bridge.listHeadRefs()))) {
+      const tip = gitShaToCid(sha);
+      if (await blockstore.isComplete(tip)) known.add(tip.toString());
     }
     return known;
   }
