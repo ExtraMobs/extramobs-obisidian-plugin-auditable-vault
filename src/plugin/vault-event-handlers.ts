@@ -1,7 +1,7 @@
 import { MarkdownView, Notice, type Plugin, type TFile } from "obsidian";
 import { formatCommitMessage } from "../git/commit-message";
 import { createAuditEditorExtension } from "../editor/cm6-audit-extension";
-import type { AuditPluginSettings } from "../settings/audit-settings";
+import type { AuditPluginSettings } from "../settings/settings-model";
 import type { AuditServices } from "./audit-services";
 import {
   diskHasContent,

@@ -7,7 +7,7 @@ import {
   sanitizeSettings,
   splitDeviceLocalSettings,
   type StoredPluginData,
-} from "../settings/audit-settings";
+} from "../settings/settings-model";
 import { detectDefaultDeviceName } from "../settings/device-name";
 
 const DEVICE_LOCAL_STORAGE_KEY = "extramobs-auditable-vault:device";

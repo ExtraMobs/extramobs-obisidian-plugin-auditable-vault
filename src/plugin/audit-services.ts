@@ -5,7 +5,7 @@ import { VaultNoteMaterializer } from "../audit/vault-note-materializer";
 import { DiskGitEngine } from "../git/disk-git-engine";
 import { ObsidianVaultStorageAdapter } from "../git/storage-adapter";
 import type { IpldRepoBridge } from "../ipld/ipld-repo-bridge";
-import type { AuditPluginSettings } from "../settings/audit-settings";
+import type { AuditPluginSettings } from "../settings/settings-model";
 import { SyncOrchestrator } from "../sync/sync-orchestrator";
 
 /** Serviços que existem enquanto o plugin está carregado; criados juntos e descartados juntos. */

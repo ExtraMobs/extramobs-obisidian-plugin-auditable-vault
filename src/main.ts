@@ -5,12 +5,8 @@ import { type AuditServices, createAuditServices, registerSelfPeer } from "./plu
 import { registerAuditCommands } from "./plugin/commands";
 import { ensureDeviceIdentity, PluginDataStore } from "./plugin/plugin-data-store";
 import { VaultEventHandlers } from "./plugin/vault-event-handlers";
-import {
-  type AuditPluginSettings,
-  type AuditSettingsHost,
-  AuditSettingTab,
-  DEFAULT_SETTINGS,
-} from "./settings/audit-settings";
+import { type AuditPluginSettings, DEFAULT_SETTINGS } from "./settings/settings-model";
+import { type AuditSettingsHost, AuditSettingTab } from "./settings/settings-tab";
 import { detectExternalFileSync, isExternalFileSyncActive } from "./settings/external-sync-detect";
 import type { SyncOrchestrator } from "./sync/sync-orchestrator";
 import { RecentLogsModal } from "./ui/recent-logs-modal";

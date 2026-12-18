@@ -161,7 +161,7 @@ export { createGitSyncChainManager, GitSyncStateAdapter } from ${JSON.stringify(
 export { encodeRepoRoot, verifyRepoRootBytes } from ${JSON.stringify(join(projectRoot, "src/ipld/repo-root.ts"))};
 export { AuditController } from ${JSON.stringify(join(projectRoot, "src/audit/audit-controller.ts"))};
 export { DraftQueue } from ${JSON.stringify(join(projectRoot, "src/audit/draft-queue.ts"))};
-export { sanitizeSettings, splitDeviceLocalSettings } from ${JSON.stringify(join(projectRoot, "src/settings/audit-settings.ts"))};
+export { sanitizeSettings, splitDeviceLocalSettings } from ${JSON.stringify(join(projectRoot, "src/settings/settings-model.ts"))};
 export { detectDefaultDeviceName } from ${JSON.stringify(join(projectRoot, "src/settings/device-name.ts"))};
 export { VaultNoteMaterializer } from ${JSON.stringify(join(projectRoot, "src/audit/vault-note-materializer.ts"))};
 export { TFile as MockTFile } from "obsidian";

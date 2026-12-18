@@ -24,7 +24,7 @@ import {
   type AuditPluginSettings,
   DEFAULT_SYNC_CHAIN_SETTINGS,
   type SyncChainPeerView,
-} from "../settings/audit-settings";
+} from "../settings/settings-model";
 import { ChainJoinProgressModal, promptChainPassword } from "../ui/chain-password-modal";
 import { createGitSyncChainManager } from "./git-sync-state-adapter";
 
