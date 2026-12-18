@@ -1,6 +1,7 @@
 import { CID } from "multiformats/cid";
 import { addBounded, setBounded } from "../core/bounded";
 import { randomHex } from "../core/encoding";
+import { senderDisplayName, summarizeMessage } from "./message-summary";
 import type { HybridClock } from "../core/hybrid-clock";
 import {
   HybridChainAuth,
@@ -184,58 +185,30 @@ export class SyncChainManager<TApplyResult = unknown> {
     this.logger?.log({ level, direction, operation, summary, details });
   }
 
-  private summarizeBody(body: PubSubMessageBody): { summary: string; details?: string } {
-    switch (body.type) {
-      case "root_announce":
-        return {
-          summary: `Anúncio de raiz (${body.deviceName || body.senderIpns.slice(0, 12)})`,
-          details: `CID: ${body.rootCid}`,
-        };
-      case "root_request":
-        return {
-          summary: `Pedido de raiz (${body.deviceName || body.senderIpns.slice(0, 12)})`,
-          details: body.knownRootCid ? `Conhecido: ${body.knownRootCid}` : undefined,
-        };
-      case "root_response":
-        return {
-          summary: `Resposta de raiz: ${body.status} (${body.deviceName || body.senderIpns.slice(0, 12)})`,
-          details: body.rootCid
-            ? `CID: ${body.rootCid}`
-            : body.errorMessage || undefined,
-        };
-      case "file_request":
-        return {
-          summary: `Pedido de nota: ${body.filePath}`,
-          details: body.branchCid ? `Branch CID: ${body.branchCid}` : undefined,
-        };
-      case "file_response":
-        return {
-          summary: `Resposta de nota: ${body.filePath}`,
-          details: `Branch CID: ${body.branchCid}`,
-        };
-      case "peer_removed":
-        return {
-          summary: `Remoção de dispositivo: ${body.targetIpns.slice(0, 16)}...`,
-          details: `Por: ${body.deviceName || body.senderIpns.slice(0, 12)}`,
-        };
-      case "peer_removed_ack":
-        return {
-          summary: `Confirmação de remoção (${body.deviceName || body.senderIpns.slice(0, 12)})`,
-          details: `Alvo: ${body.targetIpns.slice(0, 16)}... · já aplicado: ${body.alreadyApplied ? "sim" : "não"}`,
-        };
-      case "repo_reset":
-        return {
-          summary: `Reset de repositório (${body.deviceName || body.senderIpns.slice(0, 12)})`,
-          details: body.clearVault
-            ? `Limpar auditoria e notas do vault · id: ${body.resetId}`
-            : `Limpar apenas auditoria · id: ${body.resetId}`,
-        };
-      case "repo_reset_ack":
-        return {
-          summary: `Confirmação de reset (${body.deviceName || body.senderIpns.slice(0, 12)})`,
-          details: `id: ${body.resetId} · vault: ${body.clearVault ? "sim" : "não"} · já aplicado: ${body.alreadyApplied ? "sim" : "não"}`,
-        };
-    }
+  /** Remetente desta máquina, usado em toda mensagem publicada. */
+  private selfIdentity(config: SyncChainConfig): { senderIpns: string; deviceName: string } {
+    return { senderIpns: config.deviceIpns, deviceName: config.deviceName || "Obsidian" };
+  }
+
+  /** Configuração da cadeia se estiver conectada e autenticada (só então dá para publicar), senão `null`. */
+  private liveConfig(): SyncChainConfig | null {
+    return this.config && this.envelopeCodec && this.transport.getStatus() === "connected" ? this.config : null;
+  }
+
+  /** Descarta caches de sincronização em andamento (após reset ou desconexão). */
+  private clearSyncCaches(): void {
+    this.clearRetryTimers();
+    this.announcedForRemote.clear();
+    this.inFlightRootCids.clear();
+    this.failedDiscoveredCids.clear();
+  }
+
+  /** Marca um reset como aplicado; retorna `false` se ele já tinha sido. */
+  private markResetApplied(resetId: string): boolean {
+    if (this.appliedResets.has(resetId)) return false;
+    addBoundedSetEntry(this.appliedResets, resetId);
+    this.clearSyncCaches();
+    return true;
   }
 
   getStatus(): SyncTransportStatus {
@@ -400,15 +373,12 @@ export class SyncChainManager<TApplyResult = unknown> {
     this.unsubscribePeerSub = null;
     this.unsubscribeRootDiscovered?.();
     this.unsubscribeRootDiscovered = null;
-    this.clearRetryTimers();
+    this.clearSyncCaches();
     this.envelopeCodec?.reset();
     this.envelopeCodec = null;
     this.connectedAt = 0;
-    this.announcedForRemote.clear();
     this.ackedRemovals.clear();
     this.appliedResets.clear();
-    this.inFlightRootCids.clear();
-    this.failedDiscoveredCids.clear();
     await this.transport.stop();
     this.auth = null;
     this.chainFingerprint = null;
@@ -418,16 +388,14 @@ export class SyncChainManager<TApplyResult = unknown> {
   }
 
   async publishCurrentRoot(): Promise<string | null> {
-    if (!this.config || !this.envelopeCodec || this.transport.getStatus() !== "connected") {
-      return null;
-    }
+    const config = this.liveConfig();
+    if (!config) return null;
     const rootStr = await this.state.syncRoot();
 
     await this.publishSecureMessage({
       type: "root_announce",
       rootCid: rootStr,
-      senderIpns: this.config.deviceIpns,
-      deviceName: this.config.deviceName || "Obsidian",
+      ...this.selfIdentity(config),
     });
     void this.transport.publishChainRootPointer?.(rootStr).catch(() => {});
 
@@ -435,26 +403,23 @@ export class SyncChainManager<TApplyResult = unknown> {
   }
 
   async requestRootSync(): Promise<string | null> {
-    if (!this.config || !this.envelopeCodec || this.transport.getStatus() !== "connected") {
-      return null;
-    }
+    const config = this.liveConfig();
+    if (!config) return null;
 
     const requestId = randomHex(16);
     const knownRootCid = await this.state.getRootCidString();
     await this.publishSecureMessage({
       type: "root_request",
       requestId,
-      senderIpns: this.config.deviceIpns,
-      deviceName: this.config.deviceName || "Obsidian",
+      ...this.selfIdentity(config),
       knownRootCid,
     });
     return requestId;
   }
 
   async requestFileSync(vaultPath: string): Promise<string | null> {
-    if (!this.config || !this.envelopeCodec || this.transport.getStatus() !== "connected") {
-      return null;
-    }
+    const config = this.liveConfig();
+    if (!config) return null;
     if (!this.state.getItemSyncContext) {
       return null;
     }
@@ -466,8 +431,7 @@ export class SyncChainManager<TApplyResult = unknown> {
     await this.publishSecureMessage({
       type: "file_request",
       requestId,
-      senderIpns: this.config.deviceIpns,
-      deviceName: this.config.deviceName || "Obsidian",
+      ...this.selfIdentity(config),
       filePath: ctx.itemPath,
       renameHistory: ctx.renameHistory,
       branchCid: ctx.branchCid,
@@ -494,13 +458,13 @@ export class SyncChainManager<TApplyResult = unknown> {
     const removedAt = this.now();
     this.state.removePeer(cleanTarget, removedAt);
     await this.state.syncRoot();
-    if (this.config && this.envelopeCodec && this.transport.getStatus() === "connected") {
+    const config = this.liveConfig();
+    if (config) {
       await this.publishSecureMessage({
         type: "peer_removed",
         targetIpns: cleanTarget,
         removedAt,
-        senderIpns: this.config.deviceIpns,
-        deviceName: this.config.deviceName || "Obsidian",
+        ...this.selfIdentity(config),
       });
       await this.publishCurrentRoot();
     }
@@ -516,19 +480,14 @@ export class SyncChainManager<TApplyResult = unknown> {
     }
     const resetId = resetOverride?.resetId || randomHex(12);
     const resetAt = resetOverride?.resetAt ?? this.now();
-    addBoundedSetEntry(this.appliedResets, resetId);
-    this.clearRetryTimers();
-    this.announcedForRemote.clear();
-    this.inFlightRootCids.clear();
-    this.failedDiscoveredCids.clear();
+    this.markResetApplied(resetId);
 
     await this.publishSecureMessage({
       type: "repo_reset",
       resetId,
       resetAt,
       clearVault,
-      senderIpns: this.config.deviceIpns,
-      deviceName: this.config.deviceName || "Obsidian",
+      ...this.selfIdentity(this.config),
     });
     await this.publishCurrentRoot();
     return resetId;
@@ -576,165 +535,151 @@ export class SyncChainManager<TApplyResult = unknown> {
   private async publishSecureMessage(body: PubSubMessageBody): Promise<void> {
     const envelope = await this.sealEnvelope(body);
     await this.transport.publishEnvelope(envelope);
-    const info = this.summarizeBody(body);
+    const info = summarizeMessage(body);
     this.logOp("info", "out", body.type, info.summary, info.details);
   }
 
+  /** Um handler por tipo de mensagem: um tipo novo é só uma entrada nova aqui. */
+  private readonly messageHandlers: {
+    [K in PubSubMessageBody["type"]]: (
+      body: Extract<PubSubMessageBody, { type: K }>,
+      config: SyncChainConfig
+    ) => Promise<void> | void;
+  } = {
+    root_announce: (body) =>
+      this.enqueueRemoteCid(body.rootCid, { senderIpns: body.senderIpns, deviceName: body.deviceName }),
+    root_request: (body) => this.handleRootRequest(body),
+    root_response: (body) => this.handleRootResponse(body),
+    file_request: (body) => this.handleFileRequest(body),
+    file_response: (body) => this.enqueueFileResponse(body),
+    peer_removed: (body, config) => this.handlePeerRemoved(body, config),
+    peer_removed_ack: (body, config) => this.handlePeerRemovedAck(body, config),
+    repo_reset: (body, config) => this.handleRepoReset(body, config),
+    repo_reset_ack: (body) =>
+      this.events.onRepoResetAck?.({
+        resetId: body.resetId,
+        resetAt: body.resetAt,
+        clearVault: Boolean(body.clearVault),
+        senderIpns: body.senderIpns,
+        deviceName: body.deviceName,
+        alreadyApplied: body.alreadyApplied,
+      }),
+  };
+
   private async handleIncomingEnvelope(envelope: SecurePubSubEnvelope): Promise<void> {
     const body = await this.openEnvelope(envelope);
-    if (!body || !this.config) return;
+    const config = this.config;
+    // Mensagens próprias (eco do canal) não mudam nada aqui
+    if (!body || !config || body.senderIpns === config.deviceIpns) return;
 
-    if (body.senderIpns !== this.config.deviceIpns) {
-      const info = this.summarizeBody(body);
-      this.logOp("info", "in", body.type, info.summary, info.details);
-    }
-
-    if (body.senderIpns && body.senderIpns !== this.config.deviceIpns) {
-      this.state.touchPeerActivity(
-        body.senderIpns,
-        body.deviceName || "Obsidian",
-        envelope.timestamp || Date.now()
-      );
+    const info = summarizeMessage(body);
+    this.logOp("info", "in", body.type, info.summary, info.details);
+    if (body.senderIpns) {
+      this.state.touchPeerActivity(body.senderIpns, body.deviceName || "Obsidian", envelope.timestamp || Date.now());
       this.events.onPeersChanged?.();
     }
 
-    switch (body.type) {
-      case "root_announce": {
-        if (body.senderIpns === this.config.deviceIpns) return;
-        this.enqueueRemoteCid(body.rootCid, {
-          senderIpns: body.senderIpns,
-          deviceName: body.deviceName,
-        });
-        break;
-      }
-      case "root_request": {
-        await this.handleRootRequest(body);
-        break;
-      }
-      case "root_response": {
-        await this.handleRootResponse(body);
-        break;
-      }
-      case "file_request": {
-        await this.handleFileRequest(body);
-        break;
-      }
-      case "file_response": {
-        this.enqueueFileResponse(body);
-        break;
-      }
-      case "peer_removed": {
-        if (!body.targetIpns) break;
-        if (body.targetIpns === this.config.deviceIpns) {
-          if (body.removedAt < this.connectedAt) return;
-          void this.publishSecureMessage({
-            type: "peer_removed_ack",
-            targetIpns: body.targetIpns,
-            removedAt: body.removedAt,
-            senderIpns: this.config.deviceIpns,
-            deviceName: this.config.deviceName || "Obsidian",
-            alreadyApplied: false,
-          }).catch(() => {});
-          await this.events.onSelfRemoved?.({
-            removedByIpns: body.senderIpns,
-            removedByDeviceName: body.deviceName || body.senderIpns.slice(0, 12),
-            removedAt: body.removedAt,
-          });
-          return;
-        }
-        const changed = this.state.removePeer(body.targetIpns, body.removedAt);
-        if (changed) {
-          await this.state.syncRoot();
-          this.events.onPeersChanged?.();
-        }
-        const ackKey = `${body.targetIpns}:${body.removedAt}`;
-        if (!this.ackedRemovals.has(ackKey)) {
-          addBoundedSetEntry(this.ackedRemovals, ackKey);
-          void this.publishSecureMessage({
-            type: "peer_removed_ack",
-            targetIpns: body.targetIpns,
-            removedAt: body.removedAt,
-            senderIpns: this.config.deviceIpns,
-            deviceName: this.config.deviceName || "Obsidian",
-            alreadyApplied: !changed,
-          }).catch(() => {});
-        }
-        break;
-      }
-      case "peer_removed_ack": {
-        if (body.senderIpns === this.config.deviceIpns) return;
-        this.events.onPeerRemovedAck?.({
-          targetIpns: body.targetIpns,
-          removedAt: body.removedAt,
-          senderIpns: body.senderIpns,
-          deviceName: body.deviceName,
-          alreadyApplied: body.alreadyApplied,
-        });
-        if (body.targetIpns && body.targetIpns !== this.config.deviceIpns) {
-          const changed = this.state.removePeer(body.targetIpns, body.removedAt);
-          if (changed) {
-            await this.state.syncRoot();
-            this.events.onPeersChanged?.();
-          }
-        }
-        break;
-      }
-      case "repo_reset": {
-        if (body.senderIpns === this.config.deviceIpns) return;
-        if (!body.resetId || body.resetAt < this.connectedAt - 60_000) return;
-        const alreadyApplied = this.appliedResets.has(body.resetId);
-        if (!alreadyApplied) {
-          addBoundedSetEntry(this.appliedResets, body.resetId);
-          this.clearRetryTimers();
-          this.announcedForRemote.clear();
-          this.inFlightRootCids.clear();
-          this.failedDiscoveredCids.clear();
-          const deviceName = body.deviceName || body.senderIpns.slice(0, 12);
-          const clearVault = Boolean(body.clearVault);
-          this.processingQueue = this.processingQueue
-            .then(async () => {
-              await this.events.onRepoReset?.({
-                resetId: body.resetId,
-                resetAt: body.resetAt,
-                clearVault,
-                senderIpns: body.senderIpns,
-                deviceName,
-              });
-            })
-            .catch((err) => {
-              this.logOp(
-                "error",
-                "in",
-                "repo_reset_error",
-                "Falha ao aplicar reset remoto do repositório",
-                err instanceof Error ? err.message : String(err)
-              );
-            });
-        }
-        void this.publishSecureMessage({
-          type: "repo_reset_ack",
-          resetId: body.resetId,
-          resetAt: body.resetAt,
-          clearVault: Boolean(body.clearVault),
-          senderIpns: this.config.deviceIpns,
-          deviceName: this.config.deviceName || "Obsidian",
-          alreadyApplied,
-        }).catch(() => {});
-        break;
-      }
-      case "repo_reset_ack": {
-        if (body.senderIpns === this.config.deviceIpns) return;
-        this.events.onRepoResetAck?.({
-          resetId: body.resetId,
-          resetAt: body.resetAt,
-          clearVault: Boolean(body.clearVault),
-          senderIpns: body.senderIpns,
-          deviceName: body.deviceName,
-          alreadyApplied: body.alreadyApplied,
-        });
-        break;
-      }
+    const handler = this.messageHandlers[body.type] as (
+      body: PubSubMessageBody,
+      config: SyncChainConfig
+    ) => Promise<void> | void;
+    await handler(body, config);
+  }
+
+  private async handlePeerRemoved(
+    body: Extract<PubSubMessageBody, { type: "peer_removed" }>,
+    config: SyncChainConfig
+  ): Promise<void> {
+    if (!body.targetIpns) return;
+    const sendAck = (alreadyApplied: boolean) =>
+      void this.publishSecureMessage({
+        type: "peer_removed_ack",
+        targetIpns: body.targetIpns,
+        removedAt: body.removedAt,
+        ...this.selfIdentity(config),
+        alreadyApplied,
+      }).catch(() => {});
+
+    if (body.targetIpns === config.deviceIpns) {
+      // Remoção anterior a esta conexão já foi tratada (ou o aparelho voltou depois dela)
+      if (body.removedAt < this.connectedAt) return;
+      sendAck(false);
+      await this.events.onSelfRemoved?.({
+        removedByIpns: body.senderIpns,
+        removedByDeviceName: senderDisplayName(body),
+        removedAt: body.removedAt,
+      });
+      return;
     }
+
+    const changed = await this.applyPeerRemoval(body.targetIpns, body.removedAt);
+    const ackKey = `${body.targetIpns}:${body.removedAt}`;
+    if (!this.ackedRemovals.has(ackKey)) {
+      addBoundedSetEntry(this.ackedRemovals, ackKey);
+      sendAck(!changed);
+    }
+  }
+
+  private async handlePeerRemovedAck(
+    body: Extract<PubSubMessageBody, { type: "peer_removed_ack" }>,
+    config: SyncChainConfig
+  ): Promise<void> {
+    this.events.onPeerRemovedAck?.({
+      targetIpns: body.targetIpns,
+      removedAt: body.removedAt,
+      senderIpns: body.senderIpns,
+      deviceName: body.deviceName,
+      alreadyApplied: body.alreadyApplied,
+    });
+    if (body.targetIpns && body.targetIpns !== config.deviceIpns) {
+      await this.applyPeerRemoval(body.targetIpns, body.removedAt);
+    }
+  }
+
+  /** Remove o par do estado e publica a nova raiz se mudou; retorna se mudou. */
+  private async applyPeerRemoval(targetIpns: string, removedAt: number): Promise<boolean> {
+    const changed = this.state.removePeer(targetIpns, removedAt);
+    if (changed) {
+      await this.state.syncRoot();
+      this.events.onPeersChanged?.();
+    }
+    return changed;
+  }
+
+  private handleRepoReset(body: Extract<PubSubMessageBody, { type: "repo_reset" }>, config: SyncChainConfig): void {
+    // Reset de antes desta conexão (com folga de 1 min) é histórico, não comando
+    if (!body.resetId || body.resetAt < this.connectedAt - 60_000) return;
+    const firstTime = this.markResetApplied(body.resetId);
+    if (firstTime) {
+      const clearVault = Boolean(body.clearVault);
+      this.processingQueue = this.processingQueue
+        .then(async () => {
+          await this.events.onRepoReset?.({
+            resetId: body.resetId,
+            resetAt: body.resetAt,
+            clearVault,
+            senderIpns: body.senderIpns,
+            deviceName: senderDisplayName(body),
+          });
+        })
+        .catch((err) => {
+          this.logOp(
+            "error",
+            "in",
+            "repo_reset_error",
+            "Falha ao aplicar reset remoto do repositório",
+            err instanceof Error ? err.message : String(err)
+          );
+        });
+    }
+    void this.publishSecureMessage({
+      type: "repo_reset_ack",
+      resetId: body.resetId,
+      resetAt: body.resetAt,
+      clearVault: Boolean(body.clearVault),
+      ...this.selfIdentity(config),
+      alreadyApplied: !firstTime,
+    }).catch(() => {});
   }
 
   /**
@@ -779,12 +724,7 @@ export class SyncChainManager<TApplyResult = unknown> {
 
     if (inspection.pendingRemoteReset) {
       const r = inspection.pendingRemoteReset;
-      if (!this.appliedResets.has(r.resetId)) {
-        addBoundedSetEntry(this.appliedResets, r.resetId);
-        this.clearRetryTimers();
-        this.announcedForRemote.clear();
-        this.inFlightRootCids.clear();
-        this.failedDiscoveredCids.clear();
+      if (this.markResetApplied(r.resetId)) {
         await this.events.onRepoReset?.({
           resetId: r.resetId,
           resetAt: r.resetAt,
@@ -868,7 +808,6 @@ export class SyncChainManager<TApplyResult = unknown> {
     req: Extract<PubSubMessageBody, { type: "root_request" }>
   ): Promise<void> {
     if (!this.config || !this.envelopeCodec) return;
-    if (req.senderIpns === this.config.deviceIpns) return;
 
     let localRootCid: string | null = null;
     try {
@@ -878,8 +817,7 @@ export class SyncChainManager<TApplyResult = unknown> {
           type: "root_response",
           requestId: req.requestId,
           targetIpns: req.senderIpns,
-          senderIpns: this.config.deviceIpns,
-          deviceName: this.config.deviceName || "Obsidian",
+          ...this.selfIdentity(this.config),
           status: "empty",
           rootCid: null,
         });
@@ -889,8 +827,7 @@ export class SyncChainManager<TApplyResult = unknown> {
           type: "root_response",
           requestId: req.requestId,
           targetIpns: req.senderIpns,
-          senderIpns: this.config.deviceIpns,
-          deviceName: this.config.deviceName || "Obsidian",
+          ...this.selfIdentity(this.config),
           status: "ok",
           rootCid: localRootCid,
         });
@@ -900,8 +837,7 @@ export class SyncChainManager<TApplyResult = unknown> {
         type: "root_response",
         requestId: req.requestId,
         targetIpns: req.senderIpns,
-        senderIpns: this.config.deviceIpns,
-        deviceName: this.config.deviceName || "Obsidian",
+        ...this.selfIdentity(this.config),
         status: "error",
         rootCid: null,
         errorMessage: err instanceof Error ? err.message : "Erro ao ler raiz local.",
@@ -920,7 +856,6 @@ export class SyncChainManager<TApplyResult = unknown> {
     resp: Extract<PubSubMessageBody, { type: "root_response" }>
   ): Promise<void> {
     if (!this.config) return;
-    if (resp.senderIpns === this.config.deviceIpns) return;
 
     const localCid = await this.state.getRootCidString();
     const alreadyInSync =
@@ -950,7 +885,6 @@ export class SyncChainManager<TApplyResult = unknown> {
     req: Extract<PubSubMessageBody, { type: "file_request" }>
   ): Promise<void> {
     if (!this.config || !this.envelopeCodec) return;
-    if (req.senderIpns === this.config.deviceIpns) return;
     if (!this.state.findItemForSyncRequest) return;
 
     const match = await this.state.findItemForSyncRequest(req.filePath, req.renameHistory);
@@ -962,8 +896,7 @@ export class SyncChainManager<TApplyResult = unknown> {
       type: "file_response",
       requestId: req.requestId,
       targetIpns: req.senderIpns,
-      senderIpns: this.config.deviceIpns,
-      deviceName: this.config.deviceName || "Obsidian",
+      ...this.selfIdentity(this.config),
       filePath: match.itemPath,
       branchName: match.branchName,
       branchCid: match.branchCid,
@@ -974,7 +907,7 @@ export class SyncChainManager<TApplyResult = unknown> {
   private enqueueFileResponse(
     resp: Extract<PubSubMessageBody, { type: "file_response" }>
   ): void {
-    if (!this.config || resp.senderIpns === this.config.deviceIpns) return;
+    if (!this.config) return;
     if (!this.state.getItemSyncContext || !this.state.applyImportedItem) return;
 
     this.processingQueue = this.processingQueue
