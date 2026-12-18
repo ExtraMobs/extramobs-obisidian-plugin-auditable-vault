@@ -2,6 +2,29 @@
 
 Todas as mudanças notáveis deste projeto serão documentadas neste arquivo.
 
+## [0.0.5] - 2026-12-18
+
+### Adicionado
+- **Convivência com outros sincronizadores** (Obsidian Sync, Syncthing, iCloud, Dropbox, OneDrive, Google Drive, Git), sem desativar nenhum: com outro sincronizador ativo, a cadeia P2P leva só o histórico e as notas ficam com o sincronizador externo. Configuração por dispositivo **Outro sincronizador de notas** (`auto`/`on`/`off`), com detecção automática.
+  - Alterações trazidas pelo sincronizador externo viram um commit **externo**. Quando o histórico original chega, esse commit é absorvido e a linha do tempo mostra uma única edição, do autor real.
+  - Um aparelho com os dois sincronizadores repassa as alterações para os demais da grade.
+  - **Recomendado: use apenas uma forma de sincronização.** Combinar várias pode gerar conflitos.
+
+### Alterado
+- Identidade e segredos do dispositivo saem do `data.json` e passam a ficar no armazenamento local do Obsidian, com migração automática. `minAppVersion` passa a ser **1.8.7**.
+- Exclusões remotas e o reset com limpeza do vault agora usam a lixeira.
+- Removido o modo de sincronização sem cifra.
+
+### Corrigido
+- Reset antigo da cadeia não é mais reaplicado em um dispositivo que entrou depois.
+- Editar ao mesmo tempo que chega uma sincronização não desfaz mais o merge.
+- Uma edição comum recebida não percorre mais o histórico do vault inteiro.
+- Reabrir uma nota antes de ela ser salva não gera mais uma alteração externa falsa.
+- Convite malformado mostra "Canal do convite inválido." em vez de um erro técnico.
+- Logs de sincronização ficam numa pasta por dispositivo.
+
+**Full Changelog**: https://github.com/ExtraMobs/extramobs-obisidian-plugin-auditable-vault/compare/0.0.4...0.0.5
+
 ## [0.0.4] - 2026-12-15
 
 ### Adicionado
