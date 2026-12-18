@@ -263,7 +263,7 @@ export class SyncOrchestrator {
   async activateNewChain(password: string): Promise<void> {
     const sc = this.deps.getSettings().syncChain;
     sc.enabled = true;
-    sc.joinedAt = Date.now();
+    sc.joinedAt = this.deps.engine.getClock().now();
     sc.chainSaltHex = generateChainSaltHex();
     await this.initializePassword(password);
     await this.deps.savePluginData();
@@ -467,7 +467,7 @@ export class SyncOrchestrator {
     progressModal.open();
 
     sc.enabled = true;
-    sc.joinedAt = Date.now();
+    sc.joinedAt = this.deps.engine.getClock().now();
     sc.topic = invite.topic;
     sc.chainSaltHex = resolvedSaltHex;
     sc.chainFingerprint = resolvedFingerprint;

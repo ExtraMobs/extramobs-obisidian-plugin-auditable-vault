@@ -1,5 +1,6 @@
 import { CID } from "multiformats/cid";
 import { randomHex } from "../core/encoding";
+import type { HybridClock } from "../core/hybrid-clock";
 import {
   HybridChainAuth,
   type SerializedChainCredentials,
@@ -159,17 +160,27 @@ export class SyncChainManager<TApplyResult = unknown> {
   private readonly failedDiscoveredCids = new Map<string, number>();
   private readonly createEnvelopeCodec: EnvelopeCodecFactory;
   private readonly logger?: ISyncLogger;
+  private readonly clock?: HybridClock;
 
   constructor(
     private readonly state: ISyncStateAdapter<TApplyResult>,
     private readonly transport: ISyncTransport,
     private readonly events: SyncChainEvents<TApplyResult> = {},
-    options?: { createEnvelopeCodec?: EnvelopeCodecFactory; logger?: ISyncLogger }
+    options?: {
+      createEnvelopeCodec?: EnvelopeCodecFactory;
+      logger?: ISyncLogger;
+      clock?: HybridClock;
+    }
   ) {
+    this.clock = options?.clock;
     this.createEnvelopeCodec =
       options?.createEnvelopeCodec ??
-      ((auth, fingerprint) => new HybridEnvelopeCodec(auth, fingerprint));
+      ((auth, fingerprint) => new HybridEnvelopeCodec(auth, fingerprint, this.clock));
     this.logger = options?.logger;
+  }
+
+  private now(): number {
+    return this.clock ? this.clock.now() : Date.now();
   }
 
   private logOp(
@@ -300,7 +311,7 @@ export class SyncChainManager<TApplyResult = unknown> {
     this.auth = auth;
     this.chainFingerprint = fingerprint;
     this.envelopeCodec = this.createEnvelopeCodec(auth, fingerprint);
-    this.connectedAt = Date.now();
+    this.connectedAt = this.now();
     this.config = {
       ...config,
       topic: cleanTopic,
@@ -489,7 +500,7 @@ export class SyncChainManager<TApplyResult = unknown> {
   async removePeer(targetIpns: string): Promise<void> {
     const cleanTarget = targetIpns.trim();
     if (!cleanTarget) return;
-    const removedAt = Date.now();
+    const removedAt = this.now();
     this.state.removePeer(cleanTarget, removedAt);
     await this.state.syncRoot();
     if (this.config && this.envelopeCodec && this.transport.getStatus() === "connected") {
@@ -513,7 +524,7 @@ export class SyncChainManager<TApplyResult = unknown> {
       throw new Error("Sincronização não conectada.");
     }
     const resetId = resetOverride?.resetId || randomHex(12);
-    const resetAt = resetOverride?.resetAt ?? Date.now();
+    const resetAt = resetOverride?.resetAt ?? this.now();
     addBoundedSetEntry(this.appliedResets, resetId);
     this.clearRetryTimers();
     this.announcedForRemote.clear();

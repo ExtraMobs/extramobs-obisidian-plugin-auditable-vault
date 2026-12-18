@@ -2,6 +2,7 @@ import { unzlibSync, zlibSync } from "fflate";
 import {
   bytesToHex,
   hexToBytes as decodeHex,
+  HybridClock,
   toArrayBuffer,
   UTF8_DECODER,
   UTF8_ENCODER,
@@ -117,7 +118,10 @@ export function parseTreeBuffer(buf: Uint8Array): TreeEntry[] {
  * via `IBinaryStorageAdapter`, `fflate` e `crypto.subtle` (Desktop e Mobile, zero RAM mirror).
  */
 export class GitObjectStore {
-  constructor(private readonly storage: IBinaryStorageAdapter) {}
+  constructor(
+    private readonly storage: IBinaryStorageAdapter,
+    private readonly clock: HybridClock = new HybridClock()
+  ) {}
 
   objectRelPath(sha: string): string {
     const clean = sha.trim().toLowerCase();
@@ -223,7 +227,7 @@ export class GitObjectStore {
   }
 
   async writeCommit(params: WriteCommitParams): Promise<string> {
-    const timestampSec = params.timestampSec ?? Math.floor(Date.now() / 1000);
+    const timestampSec = params.timestampSec ?? this.clock.nextCommitSec();
     const tzOffset = params.tzOffset ?? formatLocalTzOffset();
     const authorName = sanitizeIdentityField(params.authorName, "Obsidian Audit");
     const authorEmail = sanitizeIdentityField(params.authorEmail, "audit@obsidian.local");

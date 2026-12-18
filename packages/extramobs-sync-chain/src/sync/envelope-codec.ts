@@ -5,6 +5,7 @@ import {
   UTF8_DECODER,
   UTF8_ENCODER,
 } from "../core/encoding";
+import type { HybridClock } from "../core/hybrid-clock";
 import type { HybridChainAuth, RepoRootHybridSignature } from "../crypto/chain-auth";
 import type { SecurePubSubEnvelope, SerializedHybridSignature } from "./sync-transport";
 
@@ -143,7 +144,8 @@ export class HybridEnvelopeCodec implements IEnvelopeCodec {
 
   constructor(
     private readonly auth: HybridChainAuth,
-    private readonly chainFingerprint: string
+    private readonly chainFingerprint: string,
+    private readonly clock?: HybridClock
   ) {}
 
   reset(): void {
@@ -151,7 +153,7 @@ export class HybridEnvelopeCodec implements IEnvelopeCodec {
   }
 
   async seal(body: PubSubMessageBody): Promise<SecurePubSubEnvelope> {
-    const timestamp = Date.now();
+    const timestamp = this.clock ? this.clock.now() : Date.now();
     const nonce = randomHex(16);
     const plaintext = UTF8_ENCODER.encode(JSON.stringify(body));
     const { iv, ciphertext } = await this.auth.encryptEnvelopePayload(plaintext);
@@ -219,6 +221,7 @@ export class HybridEnvelopeCodec implements IEnvelopeCodec {
         fromBase64(envelope.ciphertextB64)
       );
       this.seenNonces.set(envelope.nonce, now);
+      this.clock?.observe(envelope.timestamp);
       while (this.seenNonces.size > MAX_SEEN_NONCES) {
         const oldest = this.seenNonces.keys().next().value;
         if (!oldest) break;

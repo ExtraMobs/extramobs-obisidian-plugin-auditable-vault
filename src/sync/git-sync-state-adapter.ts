@@ -321,6 +321,6 @@ export function createGitSyncChainManager(
     new GitSyncStateAdapter(engine, options?.getJoinedAt),
     transport,
     events,
-    options
+    { ...options, clock: engine.getClock() }
   );
 }

@@ -1,5 +1,6 @@
 import {
   AsyncSerialQueue,
+  HybridClock,
   UTF8_ENCODER,
   type IBlockTransform,
   type RepoResetState,
@@ -45,6 +46,8 @@ export interface DiskGitEngineOptions {
   blockTransform?: IBlockTransform;
   /** Estratégia injetável de reconciliação/merge entre dispositivos. */
   reconciler?: IBranchReconcileStrategy;
+  /** Relógio lógico híbrido compartilhado com a sincronização (horário dos commits). */
+  clock?: HybridClock;
 }
 
 export interface MaterializedVaultFile {
@@ -91,13 +94,15 @@ export class DiskGitEngine implements IGitAuditEngine {
   private authorEmail: string;
   private deviceIpns: string | null;
   private initialized = false;
+  private readonly clock: HybridClock;
 
   constructor(options: DiskGitEngineOptions) {
+    this.clock = options.clock ?? new HybridClock();
     this.storage = options.storage;
     this.authorName = options.authorName?.trim() || "Obsidian Audit";
     this.authorEmail = options.authorEmail?.trim() || "audit@obsidian.local";
     this.deviceIpns = options.deviceIpns?.trim() || null;
-    this.objects = new GitObjectStore(options.storage);
+    this.objects = new GitObjectStore(options.storage, this.clock);
     this.refs = new GitRefStore(options.storage);
     this.ipld = new IpldRepoBridge(
       this.objects,
@@ -119,6 +124,10 @@ export class DiskGitEngine implements IGitAuditEngine {
 
   getIpldBridge(): IpldRepoBridge {
     return this.ipld;
+  }
+
+  getClock(): HybridClock {
+    return this.clock;
   }
 
   getObjectStore(): GitObjectStore {

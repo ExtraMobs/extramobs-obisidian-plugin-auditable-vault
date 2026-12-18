@@ -122,12 +122,12 @@ export function formatEditBranchName(branchName: string): string {
   return `${EDIT_BRANCH_PREFIX}${branchName}`;
 }
 
-/** Formata o timestamp usado no arquivamento de branches deletadas (`YYYYMMDD-HHmmss`). */
+/** Formata o timestamp (UTC) usado no arquivamento de branches deletadas (`YYYYMMDD-HHmmss`). */
 export function formatDeleteTimestamp(date = new Date()): string {
   const pad = (n: number) => String(n).padStart(2, "0");
-  return `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}-${pad(
-    date.getHours()
-  )}${pad(date.getMinutes())}${pad(date.getSeconds())}`;
+  return `${date.getUTCFullYear()}${pad(date.getUTCMonth() + 1)}${pad(date.getUTCDate())}-${pad(
+    date.getUTCHours()
+  )}${pad(date.getUTCMinutes())}${pad(date.getUTCSeconds())}`;
 }
 
 /** Formata o nome de arquivo morto para uma branch deletada. */

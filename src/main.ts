@@ -3,6 +3,7 @@ import { MarkdownView, Notice, Plugin, TFile } from "obsidian";
 import {
   generateLocalDeviceIpns,
   generateNodePrivateKeyBase64,
+  HybridClock,
   NoopBlockTransform,
   SyncLogStore,
   type SyncChainManager,
@@ -35,6 +36,7 @@ import { AuditHistoryModal } from "./ui/audit-modal";
 import { RecentLogsModal } from "./ui/recent-logs-modal";
 
 const DEVICE_LOCAL_STORAGE_KEY = "extramobs-auditable-vault:device";
+const HLC_STORAGE_KEY = "extramobs-auditable-vault:hlc";
 
 function isMarkdownFile(file: unknown): file is TFile {
   return file instanceof TFile && file.extension.toLowerCase() === "md";
@@ -99,6 +101,10 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
       authorEmail: this.settings.authorEmail,
       deviceIpns: this.settings.syncChain.deviceIpns,
       blockTransform: new NoopBlockTransform(),
+      clock: new HybridClock({
+        initial: Number(this.app.loadLocalStorage(HLC_STORAGE_KEY)) || 0,
+        persist: (lastMs) => this.app.saveLocalStorage(HLC_STORAGE_KEY, lastMs),
+      }),
     });
 
     try {
