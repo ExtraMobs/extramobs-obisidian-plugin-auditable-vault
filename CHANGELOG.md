@@ -2,12 +2,6 @@
 
 Todas as mudanças notáveis deste projeto serão documentadas neste arquivo.
 
-## [Não publicado]
-
-### Corrigido
-- **Plugin não iniciava ao reabrir o app depois de ativar a cadeia.** A raiz do repositório fica cifrada em disco, e o motor tentava lê-la antes de a cadeia ser desbloqueada. Agora ele inicia normalmente, mantém a raiz cifrada intacta até o desbloqueio e só então a atualiza, sem perder a lista de aparelhos nem o reset.
-- **Obsidian Sync detectado sem estar em uso.** O plugin núcleo Sync vem ligado por padrão; agora só conta como outro sincronizador quando está vinculado a um cofre remoto. Antes, notas novas com texto eram marcadas como chegada externa.
-
 ## [0.0.7] - 2026-12-18
 
 ### Alterado
@@ -19,6 +13,10 @@ Todas as mudanças notáveis deste projeto serão documentadas neste arquivo.
   - Uma regra única define quais arquivos têm histórico (`src/vault/tracked-files.ts`).
 - Mensagens da cadeia enviadas pelo próprio aparelho são ignoradas de forma uniforme.
 - Testes divididos por área.
+
+### Corrigido
+- **Plugin não iniciava ao reabrir o app depois de ativar a cadeia.** A raiz do repositório fica cifrada em disco, e o motor tentava lê-la antes de a cadeia ser desbloqueada. Agora ele inicia normalmente, mantém a raiz cifrada intacta até o desbloqueio e só então a atualiza, sem perder a lista de aparelhos nem o reset.
+- **Obsidian Sync detectado sem estar em uso.** O plugin núcleo Sync vem ligado por padrão; agora só conta como outro sincronizador quando está vinculado a um cofre remoto. Antes, notas novas com texto eram marcadas como chegada externa.
 
 **Full Changelog**: https://github.com/ExtraMobs/extramobs-obisidian-plugin-auditable-vault/compare/0.0.6...0.0.7
 
