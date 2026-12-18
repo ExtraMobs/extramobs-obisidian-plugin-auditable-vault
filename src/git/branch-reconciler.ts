@@ -187,7 +187,7 @@ export class TimestampMergeReconciler implements IBranchReconcileStrategy {
       for (const entry of entries) {
         const editSha = editByBranch.get(entry.branchName);
         if (editSha && editSha !== entry.sha && (await objects.isAncestor(editSha, entry.sha))) {
-          const resolved = await objects.readSingleMarkdownFileAtCommit(entry.sha);
+          const resolved = await objects.readTrackedFileAtCommit(entry.sha);
           if (resolved) {
             await refs.setEditPointer(
               resolved.vaultPath,
@@ -229,7 +229,7 @@ export class TimestampMergeReconciler implements IBranchReconcileStrategy {
           }
         }
         await refs.createBranchAt(localBest.branchName, targetSha);
-        const resolved = await objects.readSingleMarkdownFileAtCommit(targetSha);
+        const resolved = await objects.readTrackedFileAtCommit(targetSha);
         if (resolved) {
           await refs.setEditPointer(resolved.vaultPath, localBest.branchName, targetSha, localIpns);
         }
@@ -269,7 +269,7 @@ export class TimestampMergeReconciler implements IBranchReconcileStrategy {
           localMeta.treeSha === remoteMeta.treeSha &&
           (isExternalArrivalMessage(localMeta.message) || isExternalArrivalMessage(remoteMeta.message))
         ) {
-          const resolved = await objects.readSingleMarkdownFileAtCommit(remoteEntry.sha);
+          const resolved = await objects.readTrackedFileAtCommit(remoteEntry.sha);
           if (resolved) {
             const localIsExternal = isExternalArrivalMessage(localMeta.message);
             const absorbSha = await createMergeCommit({
@@ -301,7 +301,7 @@ export class TimestampMergeReconciler implements IBranchReconcileStrategy {
           if (allRemoteParentsKnown) {
             if (remoteEntry.sha > currentLocalSha) {
               await refs.createBranchAt(localBest.branchName, remoteEntry.sha);
-              const resolvedWinner = await objects.readSingleMarkdownFileAtCommit(remoteEntry.sha);
+              const resolvedWinner = await objects.readTrackedFileAtCommit(remoteEntry.sha);
               if (resolvedWinner) {
                 await refs.setEditPointer(
                   resolvedWinner.vaultPath,
@@ -322,8 +322,8 @@ export class TimestampMergeReconciler implements IBranchReconcileStrategy {
           remoteEntry.ts > localTs ||
           (remoteEntry.ts === localTs && remoteEntry.sha > currentLocalSha);
 
-        const resolvedLocal = await objects.readSingleMarkdownFileAtCommit(currentLocalSha);
-        const resolvedRemote = await objects.readSingleMarkdownFileAtCommit(remoteEntry.sha);
+        const resolvedLocal = await objects.readTrackedFileAtCommit(currentLocalSha);
+        const resolvedRemote = await objects.readTrackedFileAtCommit(remoteEntry.sha);
         const winning = remoteWins
           ? (resolvedRemote ?? resolvedLocal)
           : (resolvedLocal ?? resolvedRemote);
@@ -462,7 +462,7 @@ export async function findMatchingBranchForFileRequest(params: {
         const targetPath = newNorm || oldNorm;
         const editSha = allRefs[`refs/heads/${EDIT_BRANCH_PREFIX}${branch}`];
         const tipSha = editSha ?? rawTipSha;
-        const resolved = await params.objects.readSingleMarkdownFileAtCommit(tipSha);
+        const resolved = await params.objects.readTrackedFileAtCommit(tipSha);
         return {
           filePath: resolved?.vaultPath ?? targetPath,
           branchName: branch,
@@ -494,7 +494,7 @@ export async function findMatchingBranchForFileRequest(params: {
     }
 
     if (branchName && tipSha) {
-      const resolved = await params.objects.readSingleMarkdownFileAtCommit(tipSha);
+      const resolved = await params.objects.readTrackedFileAtCommit(tipSha);
       return {
         filePath: resolved?.vaultPath ?? targetPath,
         branchName,

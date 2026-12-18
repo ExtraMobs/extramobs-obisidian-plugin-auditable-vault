@@ -174,6 +174,7 @@ export { TimestampMergeReconciler } from ${JSON.stringify(join(projectRoot, "src
 export { formatCommitMessage, parseCommitMessage } from ${JSON.stringify(join(projectRoot, "src/git/commit-message.ts"))};
 export { presentCommit } from ${JSON.stringify(join(projectRoot, "src/ui/commit-presenter.ts"))};
 export { formatLocalDateTime } from ${JSON.stringify(join(projectRoot, "src/ui/time-format.ts"))};
+export { isTrackedNotePath } from ${JSON.stringify(join(projectRoot, "src/vault/tracked-files.ts"))};
 export { computeLineDiff, computeDiffStats } from ${JSON.stringify(join(projectRoot, "src/ui/text-diff.ts"))};
 `
 );
@@ -226,6 +227,7 @@ export const {
   TimestampMergeReconciler,
   HybridClock,
   formatLocalDateTime,
+  isTrackedNotePath,
   formatCommitMessage,
   parseCommitMessage,
   presentCommit,

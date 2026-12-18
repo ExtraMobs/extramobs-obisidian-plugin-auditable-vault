@@ -1,14 +1,15 @@
 import type { EditorView } from "@codemirror/view";
 import { type App, MarkdownView, TFile } from "obsidian";
+import { isTrackedNoteExtension } from "../vault/tracked-files";
 
-/** Notas Markdown são os arquivos rastreados pelo histórico. */
-export function isMarkdownFile(file: unknown): file is TFile {
-  return file instanceof TFile && file.extension.toLowerCase() === "md";
+/** Arquivo do vault com histórico (regra em `vault/tracked-files`). */
+export function isTrackedNoteFile(file: unknown): file is TFile {
+  return file instanceof TFile && isTrackedNoteExtension(file.extension);
 }
 
 export function getActiveMarkdownFile(app: App): TFile | null {
   const view = app.workspace.getActiveViewOfType(MarkdownView);
-  return view && isMarkdownFile(view.file) ? view.file : null;
+  return view && isTrackedNoteFile(view.file) ? view.file : null;
 }
 
 /** Editor CodeMirror 6 por trás de uma view Markdown (API interna do Obsidian). */
@@ -40,5 +41,5 @@ export async function readCurrentNoteContent(app: App, file: TFile): Promise<str
 
 export async function diskHasContent(app: App, vaultPath: string, content: string): Promise<boolean> {
   const file = app.vault.getAbstractFileByPath(vaultPath);
-  return isMarkdownFile(file) && (await app.vault.read(file)) === content;
+  return isTrackedNoteFile(file) && (await app.vault.read(file)) === content;
 }

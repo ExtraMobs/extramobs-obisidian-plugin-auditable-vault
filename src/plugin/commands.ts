@@ -4,7 +4,7 @@ import { formatCommitMessage } from "../git/commit-message";
 import type { AuditPluginSettings } from "../settings/settings-model";
 import { AuditHistoryModal } from "../ui/audit-modal";
 import type { AuditServices } from "./audit-services";
-import { findMarkdownView, getCmView, isMarkdownFile } from "./workspace-notes";
+import { findMarkdownView, getCmView, isTrackedNoteFile } from "./workspace-notes";
 
 export interface AuditCommandsContext {
   services: () => AuditServices | null;
@@ -54,7 +54,7 @@ export function registerAuditCommands(plugin: Plugin, ctx: AuditCommandsContext)
 
   plugin.registerEvent(
     plugin.app.workspace.on("file-menu", (menu, file) => {
-      if (!isMarkdownFile(file)) return;
+      if (!isTrackedNoteFile(file)) return;
       menu.addItem((item) => {
         item
           .setTitle("Histórico de Auditoria")
@@ -102,7 +102,7 @@ async function openAuditModal(plugin: Plugin, ctx: AuditCommandsContext, targetF
   const s = ctx.services();
   const mdView = app.workspace.getActiveViewOfType(MarkdownView);
   const activeFile = targetFile ?? mdView?.file ?? app.workspace.getActiveFile();
-  if (!isMarkdownFile(activeFile) || !s) {
+  if (!isTrackedNoteFile(activeFile) || !s) {
     new Notice("Abra uma nota Markdown para inspecionar o histórico de auditoria.");
     return;
   }

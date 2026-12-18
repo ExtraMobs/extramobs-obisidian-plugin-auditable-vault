@@ -390,7 +390,7 @@ export class DiskGitEngine implements IGitAuditEngine {
         const active = editByNsPath.get(nsKey);
         const branchName = active ? active.branchName : chosen.branchName;
         const commitSha = active ? active.sha : chosen.sha;
-        const resolved = await this.objects.readSingleMarkdownFileAtCommit(commitSha);
+        const resolved = await this.objects.readTrackedFileAtCommit(commitSha);
         if (!resolved) continue;
 
         let hasOtherDeviceVersions = false;

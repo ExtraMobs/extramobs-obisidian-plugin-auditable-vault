@@ -1,12 +1,13 @@
 import { MarkdownView, Notice, type Plugin, type TFile } from "obsidian";
 import { formatCommitMessage } from "../git/commit-message";
 import { createAuditEditorExtension } from "../editor/cm6-audit-extension";
+import { isTrackedNotePath } from "../vault/tracked-files";
 import type { AuditPluginSettings } from "../settings/settings-model";
 import type { AuditServices } from "./audit-services";
 import {
   diskHasContent,
   getActiveMarkdownFile,
-  isMarkdownFile,
+  isTrackedNoteFile,
   isOpenInEditor,
   readCurrentNoteContent,
 } from "./workspace-notes";
@@ -47,7 +48,7 @@ export class VaultEventHandlers {
     const s = this.services();
     const mdView = this.app.workspace.getActiveViewOfType(MarkdownView);
     const file = mdView?.file;
-    if (!s || !mdView || !isMarkdownFile(file)) return;
+    if (!s || !mdView || !isTrackedNoteFile(file)) return;
 
     s.sync.scheduler.clearIdleSealIfPath(file.path);
     const content = mdView.editor.getValue();
@@ -114,7 +115,7 @@ export class VaultEventHandlers {
   private registerVaultEvents(): void {
     this.plugin.registerEvent(
       this.app.vault.on("rename", (file, oldPath) => {
-        if (!isMarkdownFile(file) || !oldPath.toLowerCase().endsWith(".md")) return;
+        if (!isTrackedNoteFile(file) || !isTrackedNotePath(oldPath)) return;
         const controller = this.services()?.controller;
         if (controller?.isSuppressed(oldPath) || controller?.isSuppressed(file.path)) return;
         void this.handleFileRename(oldPath, file);
@@ -131,7 +132,7 @@ export class VaultEventHandlers {
     this.plugin.registerEvent(
       this.app.vault.on("delete", (file) => {
         const s = this.services();
-        if (!isMarkdownFile(file) || s?.controller.isSuppressed(file.path)) return;
+        if (!isTrackedNoteFile(file) || s?.controller.isSuppressed(file.path)) return;
         void s?.controller
           .handleDelete(file.path)
           .then(() => {
@@ -202,7 +203,7 @@ export class VaultEventHandlers {
 
   private handleCreate(file: unknown): void {
     const s = this.services();
-    if (!isMarkdownFile(file) || !s || s.controller.isSuppressed(file.path)) return;
+    if (!isTrackedNoteFile(file) || !s || s.controller.isSuppressed(file.path)) return;
     void readCurrentNoteContent(this.app, file)
       .then(async (content) => {
         // shortcut: nota nova com conteúdo, com outro sincronizador ativo, é tratada como chegada externa;
@@ -221,7 +222,7 @@ export class VaultEventHandlers {
 
   private handleExternalModify(file: unknown): void {
     const s = this.services();
-    if (!isMarkdownFile(file) || !s || !this.isExternalFileSync()) return;
+    if (!isTrackedNoteFile(file) || !s || !this.isExternalFileSync()) return;
     if (s.controller.isSuppressed(file.path) || isOpenInEditor(this.app, file.path)) return;
     void this.app.vault
       .read(file)
@@ -250,7 +251,7 @@ export class VaultEventHandlers {
 
     if (this.lastActiveMdPath) {
       const prevAbstract = this.app.vault.getAbstractFileByPath(this.lastActiveMdPath);
-      if (isMarkdownFile(prevAbstract)) {
+      if (isTrackedNoteFile(prevAbstract)) {
         await s.controller.closeEditGroup(
           prevAbstract.path,
           undefined,

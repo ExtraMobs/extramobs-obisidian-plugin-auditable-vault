@@ -11,6 +11,7 @@ import {
   branchNaming,
   DiskGitEngine,
   formatCommitMessage,
+  isTrackedNotePath,
 } from "./helpers/harness.mjs";
 
 describe("branch-naming", () => {
@@ -238,5 +239,16 @@ describe("DiskGitEngine modular ref store & updateAuthor", () => {
     } finally {
       rmSync(repoDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("tracked-files", () => {
+  it("tracks only note extensions in the file name, not in folder names", () => {
+    assert.equal(isTrackedNotePath("Nota.md"), true);
+    assert.equal(isTrackedNotePath("pasta/Nota.MD"), true);
+    assert.equal(isTrackedNotePath(".md"), true);
+    assert.equal(isTrackedNotePath("imagem.png"), false);
+    assert.equal(isTrackedNotePath("pasta.md/arquivo"), false);
+    assert.equal(isTrackedNotePath("sem-extensao"), false);
   });
 });

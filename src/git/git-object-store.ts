@@ -7,6 +7,7 @@ import {
   UTF8_DECODER,
   UTF8_ENCODER,
 } from "extramobs-sync-chain";
+import { isTrackedNotePath } from "../vault/tracked-files";
 import { normalizeVaultPath } from "./branch-naming";
 import { joinPosix, type IBinaryStorageAdapter } from "./storage-adapter";
 import type { AuditCommit } from "./types";
@@ -59,6 +60,13 @@ function compareGitTreeEntries(
     }
   }
   return aBytes.length - bBytes.length;
+}
+
+const TREE_LINE_RE = /^tree\s+([0-9a-f]{40})/m;
+
+/** SHA da árvore raiz no texto de um commit. */
+function parseTreeSha(commitText: string | null | undefined): string | null {
+  return commitText?.match(TREE_LINE_RE)?.[1] ?? null;
 }
 
 function sanitizeIdentityField(value: string, fallback: string): string {
@@ -240,42 +248,29 @@ export class GitObjectStore {
     const commitText = await this.readCommitText(commitSha);
     if (!commitText) return null;
 
-    const treeMatch = commitText.match(/^tree\s+([0-9a-f]{40})/m);
-    if (!treeMatch) return null;
+    const rootTreeSha = parseTreeSha(commitText);
+    if (!rootTreeSha) return null;
 
-    const rootTreeSha = treeMatch[1];
     const exact = await this.readPathFromTree(rootTreeSha, vaultPath);
     if (exact !== null) return exact;
 
-    return this.findFirstMarkdownBlobInTree(rootTreeSha);
+    return (await this.findTrackedFileInTree(rootTreeSha))?.content ?? null;
   }
 
-  /**
-   * Lê a nota `.md` presente em um commit junto com seu caminho relativo real no vault.
-   */
-  async readSingleMarkdownFileAtCommit(
-    commitSha: string
-  ): Promise<{ vaultPath: string; content: string } | null> {
-    const commitText = await this.readCommitText(commitSha);
-    if (!commitText) return null;
-
-    const treeMatch = commitText.match(/^tree\s+([0-9a-f]{40})/m);
-    if (!treeMatch) return null;
-
-    return this.findFirstMarkdownWithPath(treeMatch[1], "");
+  /** Lê o arquivo rastreado (`isTrackedNotePath`) de um commit junto com seu caminho real no vault. */
+  async readTrackedFileAtCommit(commitSha: string): Promise<{ vaultPath: string; content: string } | null> {
+    const treeSha = parseTreeSha(await this.readCommitText(commitSha));
+    return treeSha ? this.findTrackedFileInTree(treeSha) : null;
   }
 
-  /**
-   * Lê apenas o caminho relativo da nota `.md` presente em um commit sem descomprimir blobs.
-   */
-  async readSingleMarkdownPathAtCommit(commitSha: string): Promise<string | null> {
-    const commitText = await this.readCommitText(commitSha);
-    if (!commitText) return null;
-
-    const treeMatch = commitText.match(/^tree\s+([0-9a-f]{40})/m);
-    if (!treeMatch) return null;
-
-    return this.findFirstMarkdownPathInTree(treeMatch[1], "");
+  /** Lê só o caminho do arquivo rastreado de um commit, sem descomprimir blobs. */
+  async readTrackedPathAtCommit(commitSha: string): Promise<string | null> {
+    const treeSha = parseTreeSha(await this.readCommitText(commitSha));
+    if (!treeSha) return null;
+    for await (const entry of this.trackedBlobsInTree(treeSha, "")) {
+      return entry.vaultPath;
+    }
+    return null;
   }
 
   /** Árvore raiz e mensagem de um commit (sem descomprimir blobs). */
@@ -283,7 +278,7 @@ export class GitObjectStore {
     commitSha: string
   ): Promise<{ treeSha: string; message: string } | null> {
     const raw = await this.readCommitText(commitSha);
-    const treeSha = raw?.match(/^tree\s+([0-9a-f]{40})/m)?.[1];
+    const treeSha = parseTreeSha(raw);
     if (!raw || !treeSha) return null;
     const sepIdx = raw.indexOf("\n\n");
     return { treeSha, message: sepIdx !== -1 ? raw.slice(sepIdx + 2).trim() : "" };
@@ -349,7 +344,7 @@ export class GitObjectStore {
         parents.push(match[1]);
       }
       const authorLine = raw.match(/^author\s+(.+?)\s+(\d+)\s+([+-]\d{4})$/m);
-      const treeSha = raw.match(/^tree\s+([0-9a-f]{40})/m)?.[1];
+      const treeSha = parseTreeSha(raw);
       const sepIdx = raw.indexOf("\n\n");
       const message = sepIdx !== -1 ? raw.slice(sepIdx + 2).trim() : "";
 
@@ -396,9 +391,9 @@ export class GitObjectStore {
       reachable.add(sha);
 
       const text = UTF8_DECODER.decode(obj.body);
-      const treeMatch = text.match(/^tree\s+([0-9a-f]{40})/m);
-      if (treeMatch && !reachable.has(treeMatch[1])) {
-        treeQueue.push(treeMatch[1]);
+      const treeSha = parseTreeSha(text);
+      if (treeSha && !reachable.has(treeSha)) {
+        treeQueue.push(treeSha);
       }
       for (const match of text.matchAll(/^parent\s+([0-9a-f]{40})/gm)) {
         if (!reachable.has(match[1])) {
@@ -489,46 +484,29 @@ export class GitObjectStore {
     return null;
   }
 
-  private async findFirstMarkdownBlobInTree(treeSha: string): Promise<string | null> {
-    const found = await this.findFirstMarkdownWithPath(treeSha, "");
-    return found ? found.content : null;
-  }
-
-  private async findFirstMarkdownWithPath(
-    treeSha: string,
-    prefix: string
-  ): Promise<{ vaultPath: string; content: string } | null> {
-    for (const entry of await this.readTreeEntries(treeSha)) {
-      const nextPath = prefix ? `${prefix}/${entry.name}` : entry.name;
-      if (entry.kind === "blob" && entry.name.toLowerCase().endsWith(".md")) {
-        const content = await this.readBlob(entry.sha);
-        if (content !== null) {
-          return { vaultPath: nextPath, content };
-        }
-      }
-      if (entry.kind === "tree") {
-        const nested = await this.findFirstMarkdownWithPath(entry.sha, nextPath);
-        if (nested !== null) return nested;
-      }
+  /** Primeiro arquivo rastreado legível da árvore (cada branch guarda um só). */
+  private async findTrackedFileInTree(treeSha: string): Promise<{ vaultPath: string; content: string } | null> {
+    for await (const entry of this.trackedBlobsInTree(treeSha, "")) {
+      const content = await this.readBlob(entry.sha);
+      if (content !== null) return { vaultPath: entry.vaultPath, content };
     }
     return null;
   }
 
-  private async findFirstMarkdownPathInTree(
+  /** Percorre a árvore em profundidade, na ordem das entradas, entregando os blobs rastreados. */
+  private async *trackedBlobsInTree(
     treeSha: string,
     prefix: string
-  ): Promise<string | null> {
+  ): AsyncGenerator<{ vaultPath: string; sha: string }> {
     for (const entry of await this.readTreeEntries(treeSha)) {
       const nextPath = prefix ? `${prefix}/${entry.name}` : entry.name;
-      if (entry.kind === "blob" && entry.name.toLowerCase().endsWith(".md")) {
-        return nextPath;
+      if (entry.kind === "blob" && isTrackedNotePath(entry.name)) {
+        yield { vaultPath: nextPath, sha: entry.sha };
       }
       if (entry.kind === "tree") {
-        const nested = await this.findFirstMarkdownPathInTree(entry.sha, nextPath);
-        if (nested !== null) return nested;
+        yield* this.trackedBlobsInTree(entry.sha, nextPath);
       }
     }
-    return null;
   }
 
   private async readBlob(blobSha: string): Promise<string | null> {

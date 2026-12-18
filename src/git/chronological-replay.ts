@@ -192,7 +192,7 @@ export async function replayChronologicalOperations(
       if (parsedMsg.group === "delete" && parsedMsg.detail === "note_deleted") {
         let vaultPath = parsedMsg.context ? normalizeVaultPath(parsedMsg.context) : "";
         if (!vaultPath && info.parentShas && info.parentShas.length > 0) {
-          const prevPath = await objects.readSingleMarkdownPathAtCommit(info.parentShas[0]);
+          const prevPath = await objects.readTrackedPathAtCommit(info.parentShas[0]);
           if (prevPath) vaultPath = normalizeVaultPath(prevPath);
         }
         const pathKey = vaultPath ? sanitizePathForRef(vaultPath) : cur.pathKey;
@@ -235,7 +235,7 @@ export async function replayChronologicalOperations(
             ? normalizeVaultPath(parsedMsg.context)
             : "";
         if (!vaultPath) {
-          const pathFromTree = await objects.readSingleMarkdownPathAtCommit(cur.sha);
+          const pathFromTree = await objects.readTrackedPathAtCommit(cur.sha);
           if (pathFromTree) {
             vaultPath = normalizeVaultPath(pathFromTree);
           }
@@ -441,8 +441,8 @@ export async function replayChronologicalOperations(
     const dstTs = await objects.getCommitTimestampSec(targetBranch.sha);
     const srcWins = srcTs > dstTs || (srcTs === dstTs && mergeTask.sourceSha > targetBranch.sha);
 
-    const resolvedSrc = await objects.readSingleMarkdownFileAtCommit(mergeTask.sourceSha);
-    const resolvedDst = await objects.readSingleMarkdownFileAtCommit(targetBranch.sha);
+    const resolvedSrc = await objects.readTrackedFileAtCommit(mergeTask.sourceSha);
+    const resolvedDst = await objects.readTrackedFileAtCommit(targetBranch.sha);
     const targetVaultPath = normalizeVaultPath(
       resolvedDst?.vaultPath ?? mergeTask.targetVaultPath
     );
@@ -500,7 +500,7 @@ export async function replayChronologicalOperations(
     } else {
       const editSha = editByBranch.get(branch.branchName);
       if (editSha && editSha !== branch.sha && supersededShas.has(editSha)) {
-        const pathFromTree = await objects.readSingleMarkdownPathAtCommit(branch.sha);
+        const pathFromTree = await objects.readTrackedPathAtCommit(branch.sha);
         if (pathFromTree) {
           await refs.setEditPointer(
             pathFromTree,
@@ -550,7 +550,7 @@ export async function replayChronologicalOperations(
       if (!parsed || parsed.sequence === 1) continue;
       const tipSha = await refs.tryResolveBranchTip(only.branchName);
       if (!tipSha) continue;
-      const pathFromTree = await objects.readSingleMarkdownPathAtCommit(tipSha);
+      const pathFromTree = await objects.readTrackedPathAtCommit(tipSha);
       const vaultPath = pathFromTree ?? only.pathKey;
       const canonicalName = formatBranchName(vaultPath, 1, only.deviceIpns);
       if (canonicalName !== only.branchName && !(await refs.tryResolveBranchTip(canonicalName))) {
