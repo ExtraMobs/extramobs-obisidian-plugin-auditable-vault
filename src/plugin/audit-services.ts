@@ -7,6 +7,7 @@ import { ObsidianVaultStorageAdapter } from "../git/storage-adapter";
 import type { IpldRepoBridge } from "../ipld/ipld-repo-bridge";
 import type { AuditPluginSettings } from "../settings/settings-model";
 import { SyncOrchestrator } from "../sync/sync-orchestrator";
+import { isTrackedNoteFile } from "./workspace-notes";
 
 /** Serviços que existem enquanto o plugin está carregado; criados juntos e descartados juntos. */
 export interface AuditServices {
@@ -41,6 +42,18 @@ export function registerSelfPeer(bridge: IpldRepoBridge, settings: AuditPluginSe
   });
 }
 
+/** Registra no histórico as notas que o plugin não viu: existiam antes dele ou mudaram com o app fechado. */
+async function reconcileVaultWithHistory(app: App, controller: AuditController): Promise<void> {
+  for (const file of app.vault.getFiles()) {
+    if (!isTrackedNoteFile(file) || controller.isSuppressed(file.path)) continue;
+    try {
+      await controller.reconcileWithDisk(file.path, await app.vault.read(file));
+    } catch (err) {
+      console.error(`Falha ao alinhar o histórico de ${file.path}:`, err);
+    }
+  }
+}
+
 /** Monta motor Git, controlador, materializador, logs e sincronização. Retorna `null` se o motor não iniciar. */
 export async function createAuditServices(options: AuditServicesOptions): Promise<AuditServices | null> {
   const { app, pluginDir } = options;
@@ -63,21 +76,24 @@ export async function createAuditServices(options: AuditServicesOptions): Promis
     return null;
   }
 
-  // Limpeza pesada fora do onload; a sincronização só conecta depois, senão apagaria blocos recém-baixados ainda sem ref
-  let markPruneDone: () => void = () => {};
-  const startupPrune = new Promise<void>((resolve) => {
-    markPruneDone = resolve;
+  registerSelfPeer(engine.getIpldBridge(), settings);
+
+  const controller = new AuditController(engine, options.auditState, options.onAuditStateChanged);
+
+  // Fora do onload: limpeza pesada e depois o histórico alinhado ao disco. A cadeia só conecta depois:
+  // antes, a limpeza apagaria blocos recém-baixados ainda sem ref, e uma nota vinda de outro aparelho
+  // poderia sobrescrever uma mudança feita com o app fechado antes de ela entrar no histórico
+  let markStartupDone: () => void = () => {};
+  const startupWork = new Promise<void>((resolve) => {
+    markStartupDone = resolve;
   });
   app.workspace.onLayoutReady(() => {
     void engine
       .pruneUnreachableObjects()
       .catch(() => 0)
-      .finally(() => markPruneDone());
+      .then(() => reconcileVaultWithHistory(app, controller))
+      .finally(() => markStartupDone());
   });
-
-  registerSelfPeer(engine.getIpldBridge(), settings);
-
-  const controller = new AuditController(engine, options.auditState, options.onAuditStateChanged);
   const materializer = new VaultNoteMaterializer(app, engine, controller);
 
   // Uma pasta por dispositivo: sincronizadores de arquivos não misturam nem sobrescrevem logs de outro aparelho
@@ -101,7 +117,7 @@ export async function createAuditServices(options: AuditServicesOptions): Promis
     savePluginData: options.savePluginData,
     refreshSettingsTab: options.refreshSettingsTab,
     onBifurcation: options.onBifurcation,
-    beforeConnect: () => startupPrune,
+    beforeConnect: () => startupWork,
     isExternalFileSync: options.isExternalFileSync,
   });
 

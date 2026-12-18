@@ -5,6 +5,8 @@ Todas as mudanças notáveis deste projeto serão documentadas neste arquivo.
 ## [Não publicado]
 
 ### Corrigido
+- **Notas que já existiam antes do plugin não sincronizavam** até serem abertas. Ao abrir o cofre, o plugin agora dá histórico a toda nota que ainda não tem, antes de conectar a cadeia.
+- **Mudanças feitas fora do Obsidian se perdiam.** Uma nota alterada com o app fechado ou por outro programa não entrava no histórico, e a próxima edição vinda de outro aparelho a sobrescrevia sem registro. Agora ela é registrada como chegada externa ao abrir o cofre e, com o app aberto, sempre que muda fora do editor.
 - **Nota que nunca terminava de sincronizar.** Se a gravação de um objeto do histórico fosse interrompida (o Android suspende ou fecha o app com frequência), ficava um arquivo vazio que o plugin tratava como presente. O outro aparelho nunca reenviava esse objeto e a nota não aparecia. Agora um objeto vazio ou corrompido conta como ausente: ele é pedido de novo e regravado, mesmo quando os dois aparelhos já estão com o mesmo estado.
 
 ## [0.0.7] - 2026-12-18

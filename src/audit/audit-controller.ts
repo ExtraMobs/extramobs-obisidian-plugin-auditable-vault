@@ -225,6 +225,24 @@ export class AuditController {
   }
 
   /**
+   * Alinha o histórico com o disco ao abrir o cofre: nota sem histórico (existia antes do plugin) ganha o
+   * commit inicial, e nota alterada com o app fechado ou por outro programa vira chegada externa, para a
+   * próxima edição vinda de outro aparelho não sobrescrevê-la sem registro.
+   */
+  async reconcileWithDisk(
+    vaultPath: string,
+    diskContent: string
+  ): Promise<"created" | "unchanged" | "known" | "external"> {
+    return this.queue.enqueue(async () => {
+      if ((await this.engine.listBranches(vaultPath)).length === 0) {
+        await this.ensureFileTrackedInternal(vaultPath, diskContent);
+        return "created";
+      }
+      return this.recordExternalArrivalInternal(vaultPath, diskContent);
+    });
+  }
+
+  /**
    * Nota recém-aberta: só é chegada externa se o editor já mostra exatamente o disco. Se diferirem, o
    * Obsidian ainda não salvou a última digitação (disco atrasado) e nada deve ser registrado.
    */

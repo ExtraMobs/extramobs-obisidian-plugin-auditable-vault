@@ -7,6 +7,7 @@ import { dirname, join, resolve } from "node:path";
 import { describe, it } from "node:test";
 import {
   createNodeFsStorage,
+  createInMemoryStorage,
   DiskGitEngine,
   AuditController,
   AsyncSerialQueue,
@@ -288,6 +289,31 @@ describe("AuditController", () => {
     } finally {
       rmSync(repoDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("AuditController.reconcileWithDisk", () => {
+  it("tracks notes the plugin never saw and records changes made while it was closed", async () => {
+    const engine = new DiskGitEngine({ storage: createInMemoryStorage() });
+    await engine.init();
+    const controller = new AuditController(engine, { cursors: {} }, async () => {});
+
+    // Nota que já existia no cofre antes do plugin
+    assert.equal(await controller.reconcileWithDisk("Antiga.md", "conteúdo antigo"), "created");
+    const [branch] = await engine.listBranches("Antiga.md");
+    assert.ok(branch, "nota antiga ganhou histórico");
+
+    // Disco igual ao histórico: nada a fazer
+    assert.equal(await controller.reconcileWithDisk("Antiga.md", "conteúdo antigo"), "unchanged");
+
+    // Editada por outro programa com o app fechado: entra no histórico em vez de ser sobrescrita depois
+    const fresh = new AuditController(engine, { cursors: {} }, async () => {});
+    assert.equal(await fresh.reconcileWithDisk("Antiga.md", "editada fora"), "external");
+    const log = await engine.getLog(branch.name, 5);
+    assert.equal(log.length, 2);
+    assert.match(log[0].message, /^external/);
+    assert.equal(await engine.readFileAtCommit("Antiga.md", log[0].sha), "editada fora");
+    await engine.dispose();
   });
 });
 

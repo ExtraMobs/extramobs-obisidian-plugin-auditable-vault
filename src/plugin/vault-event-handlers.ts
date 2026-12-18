@@ -125,7 +125,7 @@ export class VaultEventHandlers {
     // O Obsidian dispara "create" para cada arquivo existente ao carregar o vault; só escuta após o layout
     this.app.workspace.onLayoutReady(() => {
       this.plugin.registerEvent(this.app.vault.on("create", (file) => this.handleCreate(file)));
-      // Notas fechadas alteradas por outro sincronizador (as abertas chegam pelo editor como mudança programática)
+      // Notas fechadas alteradas fora do editor (as abertas chegam pelo editor como mudança programática)
       this.plugin.registerEvent(this.app.vault.on("modify", (file) => this.handleExternalModify(file)));
     });
 
@@ -222,7 +222,9 @@ export class VaultEventHandlers {
 
   private handleExternalModify(file: unknown): void {
     const s = this.services();
-    if (!isTrackedNoteFile(file) || !s || !this.isExternalFileSync()) return;
+    // Mudança fora do editor (outro sincronizador, app ou plugin): registra em qualquer modo, senão a
+    // próxima edição vinda da cadeia a sobrescreveria sem deixar rastro no histórico
+    if (!isTrackedNoteFile(file) || !s) return;
     if (s.controller.isSuppressed(file.path) || isOpenInEditor(this.app, file.path)) return;
     void this.app.vault
       .read(file)
