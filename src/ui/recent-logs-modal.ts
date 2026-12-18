@@ -1,4 +1,5 @@
 import { App, Modal } from "obsidian";
+import { formatLocalDateTime } from "./time-format";
 import type {
   SyncLogDirection,
   SyncLogEntry,
@@ -19,11 +20,7 @@ const DIRECTION_LABEL: Record<SyncLogDirection, string> = {
 
 function formatLogTimestamp(ms: number): string {
   if (!ms || ms <= 0) return "Data desconhecida";
-  const d = new Date(ms);
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${pad(d.getDate())}/${pad(d.getMonth() + 1)}/${d.getFullYear()} ${pad(
-    d.getHours()
-  )}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  return formatLocalDateTime(ms, true);
 }
 
 /**

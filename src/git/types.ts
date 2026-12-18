@@ -3,7 +3,8 @@ export interface AuditCommit {
   parentSha: string | null;
   parentShas?: string[];
   message: string;
-  timestamp: string;
+  /** Horário do commit em ms epoch UTC; formatar só na exibição (`formatLocalDateTime`). */
+  timestampMs: number;
   author: string;
   /** Árvore do commit: igual entre commits de mesmo caminho e mesmo conteúdo (base da absorção externa). */
   treeSha?: string;

@@ -1,5 +1,6 @@
 import { App, Notice, Plugin, PluginSettingTab, Setting } from "obsidian";
 import { promptResetRepository } from "../ui/reset-repo-modal";
+import { formatLocalDateTime } from "../ui/time-format";
 import type { ExternalFileSyncMode } from "./external-sync-detect";
 import type { PersistedAuditState } from "../audit/audit-controller";
 import type {
@@ -267,11 +268,7 @@ function formatLastActive(ts: number, isCurrent: boolean, isConnected: boolean):
   if (hours < 24) {
     return `Última atividade: há ${hours} h`;
   }
-  const d = new Date(ts);
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `Última atividade: ${pad(d.getDate())}/${pad(d.getMonth() + 1)}/${d.getFullYear()} ${pad(
-    d.getHours()
-  )}:${pad(d.getMinutes())}`;
+  return `Última atividade: ${formatLocalDateTime(ts)}`;
 }
 
 export class AuditSettingTab extends PluginSettingTab {

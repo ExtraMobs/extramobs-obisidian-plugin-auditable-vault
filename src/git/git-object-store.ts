@@ -33,7 +33,6 @@ export interface WriteCommitParams {
   authorEmail: string;
   message: string;
   timestampSec?: number;
-  tzOffset?: string;
 }
 
 function indexOfByte(buf: Uint8Array, byte: number, start = 0): number {
@@ -65,15 +64,6 @@ function compareGitTreeEntries(
 function sanitizeIdentityField(value: string, fallback: string): string {
   const cleaned = value.replace(/[<>\r\n]+/g, " ").trim();
   return cleaned.length > 0 ? cleaned : fallback;
-}
-
-function formatLocalTzOffset(date = new Date()): string {
-  const offsetMin = -date.getTimezoneOffset();
-  const sign = offsetMin >= 0 ? "+" : "-";
-  const absMin = Math.abs(offsetMin);
-  const hh = String(Math.floor(absMin / 60)).padStart(2, "0");
-  const mm = String(absMin % 60).padStart(2, "0");
-  return `${sign}${hh}${mm}`;
 }
 
 export function encodeGitObject(type: GitObjectType, body: Uint8Array): Uint8Array {
@@ -228,7 +218,6 @@ export class GitObjectStore {
 
   async writeCommit(params: WriteCommitParams): Promise<string> {
     const timestampSec = params.timestampSec ?? this.clock.nextCommitSec();
-    const tzOffset = params.tzOffset ?? formatLocalTzOffset();
     const authorName = sanitizeIdentityField(params.authorName, "Obsidian Audit");
     const authorEmail = sanitizeIdentityField(params.authorEmail, "audit@obsidian.local");
 
@@ -236,7 +225,8 @@ export class GitObjectStore {
     for (const parentSha of params.parentShas) {
       lines.push(`parent ${parentSha}`);
     }
-    const identity = `${authorName} <${authorEmail}> ${timestampSec} ${tzOffset}`;
+    // Sempre UTC+0: o fuso do aparelho não entra nos dados, só na exibição
+    const identity = `${authorName} <${authorEmail}> ${timestampSec} +0000`;
     lines.push(`author ${identity}`);
     lines.push(`committer ${identity}`);
     lines.push("");
@@ -364,11 +354,10 @@ export class GitObjectStore {
       const message = sepIdx !== -1 ? raw.slice(sepIdx + 2).trim() : "";
 
       let author = "";
-      let timestamp = "";
+      let timestampMs = 0;
       if (authorLine) {
         author = authorLine[1].trim();
-        const epochMs = Number.parseInt(authorLine[2], 10) * 1000;
-        timestamp = new Date(epochMs).toLocaleString();
+        timestampMs = Number.parseInt(authorLine[2], 10) * 1000;
       }
 
       commits.push({
@@ -376,7 +365,7 @@ export class GitObjectStore {
         parentSha: parents[0] ?? null,
         parentShas: parents,
         author,
-        timestamp,
+        timestampMs,
         message,
         ...(treeSha ? { treeSha } : {}),
       });

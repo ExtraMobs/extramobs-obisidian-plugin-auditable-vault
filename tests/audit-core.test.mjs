@@ -128,6 +128,7 @@ let buildCommitGraph;
 let buildLinearTimeline;
 let TimestampMergeReconciler;
 let HybridClock;
+let formatLocalDateTime;
 let formatCommitMessage;
 let parseCommitMessage;
 let presentCommit;
@@ -217,6 +218,7 @@ export { buildLinearTimeline } from ${JSON.stringify(join(projectRoot, "src/ui/l
 export { TimestampMergeReconciler } from ${JSON.stringify(join(projectRoot, "src/git/branch-reconciler.ts"))};
 export { formatCommitMessage, parseCommitMessage } from ${JSON.stringify(join(projectRoot, "src/git/commit-message.ts"))};
 export { presentCommit } from ${JSON.stringify(join(projectRoot, "src/ui/commit-presenter.ts"))};
+export { formatLocalDateTime } from ${JSON.stringify(join(projectRoot, "src/ui/time-format.ts"))};
 export { computeLineDiff, computeDiffStats } from ${JSON.stringify(join(projectRoot, "src/ui/text-diff.ts"))};
 `
   );
@@ -265,6 +267,7 @@ export { computeLineDiff, computeDiffStats } from ${JSON.stringify(join(projectR
   buildLinearTimeline = loaded.buildLinearTimeline;
   TimestampMergeReconciler = loaded.TimestampMergeReconciler;
   HybridClock = loaded.HybridClock;
+  formatLocalDateTime = loaded.formatLocalDateTime;
   formatCommitMessage = loaded.formatCommitMessage;
   parseCommitMessage = loaded.parseCommitMessage;
   presentCommit = loaded.presentCommit;
@@ -4384,6 +4387,23 @@ describe("Hybrid logical clock (HLC) and UTC", () => {
 
     await engineA.dispose();
     await engineB.dispose();
+  });
+
+  it("stores commit times as UTC+0 and converts to local time only for display", async () => {
+    const engine = new DiskGitEngine({ storage: createInMemoryStorage(), deviceIpns: generateLocalDeviceIpns() });
+    await engine.init();
+    const objects = engine.getObjectStore();
+    const tree = await objects.writeTreeForSingleFile("N.md", await objects.writeBlob("x"));
+    const sha = await objects.writeCommit({ treeSha: tree, parentShas: [], authorName: "A", authorEmail: "a@l", message: "m", timestampSec: 1_760_000_000 });
+    const raw = new TextDecoder().decode((await objects.readRawObject(sha)).body);
+    assert.match(raw, /^author A <a@l> 1760000000 \+0000$/m);
+    const [commit] = await objects.getLogFromTip(sha, 1);
+    assert.equal(commit.timestampMs, 1_760_000_000_000);
+
+    const local = new Date(2026, 0, 2, 3, 4, 5); // componentes no fuso local
+    assert.equal(formatLocalDateTime(local.getTime()), "02/01/2026 03:04");
+    assert.equal(formatLocalDateTime(local.getTime(), true), "02/01/2026 03:04:05");
+    await engine.dispose();
   });
 
   it("archives deleted branches with a UTC timestamp", () => {

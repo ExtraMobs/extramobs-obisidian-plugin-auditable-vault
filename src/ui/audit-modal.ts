@@ -10,6 +10,7 @@ import {
   updateGraphSvgSelection,
 } from "./graph-svg-renderer";
 import { buildLinearTimeline } from "./linear-timeline";
+import { formatLocalDateTime } from "./time-format";
 
 const LOG_PAGE_SIZE = 200;
 type HistoryViewMode = "linear" | "graph";
@@ -274,7 +275,7 @@ export class AuditHistoryModal extends Modal {
       } else {
         rowEl.setAttr("title", presentation.tooltip);
       }
-      rowEl.createDiv({ cls: "audit-commit-date", text: step.commit.timestamp });
+      rowEl.createDiv({ cls: "audit-commit-date", text: formatLocalDateTime(step.commit.timestampMs, true) });
 
       rowEl.addEventListener("click", () => this.selectItem(step.stepId));
     }
@@ -360,7 +361,7 @@ export class AuditHistoryModal extends Modal {
       } else {
         rowEl.setAttr("title", presentation.tooltip);
       }
-      rowEl.createDiv({ cls: "audit-commit-date", text: node.commit.timestamp });
+      rowEl.createDiv({ cls: "audit-commit-date", text: formatLocalDateTime(node.commit.timestampMs, true) });
 
       rowEl.addEventListener("click", () => this.selectItem(sha));
     }
