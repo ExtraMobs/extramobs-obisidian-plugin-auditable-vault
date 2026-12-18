@@ -143,8 +143,8 @@ export class DelegatedIpnsDiscovery {
   private lastDiscoveredRootCid: string | null = null;
 
   async start(
-    chainEd25519Seed?: Uint8Array,
-    wireCipher?: IWireCipher | null,
+    chainEd25519Seed: Uint8Array | undefined,
+    wireCipher: IWireCipher,
     chainFingerprint?: string
   ): Promise<void> {
     const client = delegatedRoutingV1HttpApiClient({
@@ -153,7 +153,7 @@ export class DelegatedIpnsDiscovery {
     })({ logger: createSilentLogger() as never });
     await client.start().catch(() => {});
     this.delegatedClient = client;
-    this.wireCipher = wireCipher ?? null;
+    this.wireCipher = wireCipher;
     this.chainFingerprint = chainFingerprint ?? "";
 
     if (chainEd25519Seed) {
@@ -179,13 +179,14 @@ export class DelegatedIpnsDiscovery {
   async publishChainRootPointer(rootCid: string): Promise<void> {
     const client = this.delegatedClient;
     const identity = this.rootIdentity;
-    if (!client || !identity) return;
+    const cipher = this.wireCipher;
+    if (!client || !identity || !cipher) return;
 
     try {
-      const plainValue = `/ipfs/${rootCid.trim()}`;
-      const recordValue = this.wireCipher
-        ? await this.wireCipher.encryptString(plainValue, `${this.chainFingerprint}|ipns-root`)
-        : plainValue;
+      const recordValue = await cipher.encryptString(
+        `/ipfs/${rootCid.trim()}`,
+        `${this.chainFingerprint}|ipns-root`
+      );
       const record = await createIPNSRecord(
         identity.privateKey as never,
         recordValue,
@@ -202,7 +203,7 @@ export class DelegatedIpnsDiscovery {
   }
 
   async publishPresenceIfReady(listenMultiaddrs: string[]): Promise<void> {
-    if (!this.delegatedClient || !this.presenceIdentity) return;
+    if (!this.delegatedClient || !this.presenceIdentity || !this.wireCipher) return;
     const bestAddr = pickBestBrowserDialableMultiaddr(listenMultiaddrs);
     if (!bestAddr) return;
 
@@ -215,9 +216,10 @@ export class DelegatedIpnsDiscovery {
     }
 
     try {
-      const recordValue = this.wireCipher
-        ? await this.wireCipher.encryptString(bestAddr, `${this.chainFingerprint}|ipns-presence`)
-        : bestAddr;
+      const recordValue = await this.wireCipher.encryptString(
+        bestAddr,
+        `${this.chainFingerprint}|ipns-presence`
+      );
       const record = await createIPNSRecord(
         this.presenceIdentity.privateKey as never,
         recordValue,
@@ -257,8 +259,9 @@ export class DelegatedIpnsDiscovery {
       onRemoteRootDiscovered,
     } = params;
     const connectedIds = new Set(node.libp2p.getPeers().map((p) => p.toString()));
+    const cipher = this.wireCipher;
 
-    if (this.delegatedClient && this.presenceIdentity) {
+    if (this.delegatedClient && this.presenceIdentity && cipher) {
       let shouldPublishPresence = true;
       try {
         const raw = await this.delegatedClient.getIPNS(this.presenceIdentity.libp2pCid, {
@@ -267,11 +270,9 @@ export class DelegatedIpnsDiscovery {
         const record = unmarshalIPNSRecord(raw);
         let decodedAddr: string | null = null;
         if (typeof record.value === "string") {
-          decodedAddr = this.wireCipher
-            ? await this.wireCipher
-                .decryptString(record.value, `${this.chainFingerprint}|ipns-presence`)
-                .catch(() => null)
-            : record.value;
+          decodedAddr = await cipher
+            .decryptString(record.value, `${this.chainFingerprint}|ipns-presence`)
+            .catch(() => null);
         }
         if (decodedAddr && decodedAddr.startsWith("/")) {
           const remotePeerId = extractPeerIdFromMultiaddr(decodedAddr);
@@ -303,7 +304,7 @@ export class DelegatedIpnsDiscovery {
       }
     }
 
-    if (this.delegatedClient && this.rootIdentity) {
+    if (this.delegatedClient && this.rootIdentity && cipher) {
       try {
         const raw = await this.delegatedClient.getIPNS(this.rootIdentity.libp2pCid, {
           signal: AbortSignal.timeout(12_000),
@@ -311,11 +312,9 @@ export class DelegatedIpnsDiscovery {
         const record = unmarshalIPNSRecord(raw);
         let decodedRoot: string | null = null;
         if (typeof record.value === "string") {
-          decodedRoot = this.wireCipher
-            ? await this.wireCipher
-                .decryptString(record.value, `${this.chainFingerprint}|ipns-root`)
-                .catch(() => null)
-            : record.value;
+          decodedRoot = await cipher
+            .decryptString(record.value, `${this.chainFingerprint}|ipns-root`)
+            .catch(() => null);
         }
         if (decodedRoot && decodedRoot.startsWith("/ipfs/")) {
           const remoteCid = decodedRoot.slice("/ipfs/".length).split("/")[0]?.trim();

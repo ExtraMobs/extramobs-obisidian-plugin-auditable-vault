@@ -16,8 +16,17 @@ Um plugin para o editor de notas Obsidian que permite a auditoria da sua escrita
 ### Recursos
 
 - [x] Auditoria histórica de cada trecho escrito dos seus arquivos.
-- [ ] Sincronização com outros dispositivos.
+- [x] Sincronização P2P entre seus dispositivos (opcional, beta).
 - [x] Suporte a Mobile (Android e iOS).
+
+### Rede e privacidade
+
+O plugin **não usa a rede** enquanto a sincronização estiver desligada (padrão). Ao ativá-la, ele se conecta a:
+
+- **Rede pública do IPFS/libp2p** (nós de bootstrap e relays *Circuit Relay v2*) para achar seus outros dispositivos e atravessar NAT;
+- **`https://delegated-ipfs.dev`** (roteador HTTP público do IPFS) para publicar e ler registros IPNS de presença e do último estado da cadeia.
+
+Todo conteúdo trafega cifrado (`AES-256-GCM`, com chaves derivadas da senha da cadeia) e assinado (`Ed25519 + ML-DSA-65`): esses serviços só veem dados cifrados e endereços de rede. A senha nunca sai do aparelho. Não há telemetria, anúncios nem servidor próprio.
 
 ### Como usar
 
@@ -53,8 +62,17 @@ A plugin for the Obsidian note editor that enables auditing of your writing whil
 ### Features
 
 - [x] Historical auditing of every written passage in your files.
-- [ ] Sync across other devices.
+- [x] P2P sync across your devices (optional, beta).
 - [x] Mobile support (Android and iOS).
+
+### Network and privacy
+
+The plugin makes **no network requests** while sync is off (the default). When you turn it on, it connects to:
+
+- **The public IPFS/libp2p network** (bootstrap nodes and *Circuit Relay v2* relays) to find your other devices and traverse NAT;
+- **`https://delegated-ipfs.dev`** (public IPFS HTTP router) to publish and read IPNS records for presence and the latest chain state.
+
+All content travels encrypted (`AES-256-GCM`, keys derived from the chain password) and signed (`Ed25519 + ML-DSA-65`): these services only see ciphertext and network addresses. The password never leaves the device. No telemetry, no ads, no server of our own.
 
 ### How to use
 

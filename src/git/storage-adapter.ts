@@ -27,6 +27,8 @@ export function dirnamePosix(path: string): string {
  */
 export class ObsidianVaultStorageAdapter implements IBinaryStorageAdapter {
   private readonly root: string;
+  // Pastas já confirmadas: evita um `exists()` por segmento do caminho em toda gravação
+  private readonly knownDirs = new Set<string>();
 
   constructor(
     private readonly adapter: DataAdapter,
@@ -48,10 +50,13 @@ export class ObsidianVaultStorageAdapter implements IBinaryStorageAdapter {
       return;
     }
 
+    const target = this.resolve(clean);
+    if (this.knownDirs.has(target)) return;
     const parts = [this.root, ...clean.split("/").filter(Boolean)];
     let current = "";
     for (const part of parts) {
       current = current ? `${current}/${part}` : part;
+      if (this.knownDirs.has(current)) continue;
       if (!(await this.adapter.exists(current))) {
         try {
           await this.adapter.mkdir(current);
@@ -59,6 +64,7 @@ export class ObsidianVaultStorageAdapter implements IBinaryStorageAdapter {
           // ignore concurrent directory creation
         }
       }
+      this.knownDirs.add(current);
     }
   }
 
@@ -71,13 +77,24 @@ export class ObsidianVaultStorageAdapter implements IBinaryStorageAdapter {
     const parent = dirnamePosix(normalizePosixPath(relPath));
     await this.mkdir(parent);
     const arrayBuffer = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) as ArrayBuffer;
-    await this.adapter.writeBinary(this.resolve(relPath), arrayBuffer);
+    try {
+      await this.adapter.writeBinary(this.resolve(relPath), arrayBuffer);
+    } catch {
+      // Pasta apagada por fora (ex.: sincronizador de arquivos): revalida o cache e tenta de novo uma vez
+      this.knownDirs.clear();
+      await this.mkdir(parent);
+      await this.adapter.writeBinary(this.resolve(relPath), arrayBuffer);
+    }
   }
 
   async remove(relPath: string): Promise<void> {
     const full = this.resolve(relPath);
     if (await this.adapter.exists(full)) {
       await this.adapter.remove(full);
+    }
+    // `remove` pode apagar uma pasta inteira (ex.: reset): esquece ela e tudo abaixo
+    for (const dir of this.knownDirs) {
+      if (dir === full || dir.startsWith(`${full}/`)) this.knownDirs.delete(dir);
     }
   }
 

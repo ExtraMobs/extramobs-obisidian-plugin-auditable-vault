@@ -230,8 +230,11 @@ export class HeliaP2pTransport implements ISyncTransport {
       await this.stop();
     }
 
+    if (!config.wireCipher) {
+      throw new Error("HeliaP2pTransport exige wireCipher: não há modo em texto claro.");
+    }
     this.status = "connecting";
-    this.wireCipher = config.wireCipher ?? null;
+    this.wireCipher = config.wireCipher;
     this.chainFingerprint = config.chainFingerprint ?? "";
     const channel = topicChannel(config.topic, config.chainFingerprint);
 
@@ -243,9 +246,8 @@ export class HeliaP2pTransport implements ISyncTransport {
         : undefined;
 
       const heliaNode = createHelia({
-        blockstore: (this.wireCipher
-          ? createClosedHeliaBlockstore()
-          : this.blockstore.toHeliaBlockstore()) as never,
+        // Blocos só trafegam cifrados pelo RPC próprio; o Bitswap público nunca vê o repositório
+        blockstore: createClosedHeliaBlockstore() as never,
         bitswap: {
           runOnLimitedConnections: true,
         },
@@ -281,7 +283,7 @@ export class HeliaP2pTransport implements ISyncTransport {
       if (!config.disableDiscovery) {
         await this.discovery.start(
           config.chainEd25519Seed,
-          this.wireCipher,
+          config.wireCipher,
           this.chainFingerprint
         );
       }
@@ -348,7 +350,7 @@ export class HeliaP2pTransport implements ISyncTransport {
       pubsub.addEventListener("subscription-change", this.subscriptionHandler);
 
       await registerDirectBlockProtocols(heliaNode, this.blockstore, {
-        wireCipher: this.wireCipher ?? undefined,
+        wireCipher: config.wireCipher,
         chainFingerprint: this.chainFingerprint,
       });
 
@@ -479,15 +481,11 @@ export class HeliaP2pTransport implements ISyncTransport {
   }
 
   async fetchBlock(cid: CID): Promise<Uint8Array> {
-    if (!this.helia) {
+    if (!this.helia || !this.wireCipher) {
       return this.blockstore.get(cid);
     }
 
-    let lastErr: unknown = null;
-    const rpcOptions = {
-      wireCipher: this.wireCipher ?? undefined,
-      chainFingerprint: this.chainFingerprint,
-    };
+    const rpcOptions = { wireCipher: this.wireCipher, chainFingerprint: this.chainFingerprint };
     for (let attempt = 0; attempt < 2; attempt++) {
       const direct = await fetchBlockDirect(
         this.helia,
@@ -499,61 +497,23 @@ export class HeliaP2pTransport implements ISyncTransport {
       if (direct) {
         return direct;
       }
-
-      if (this.wireCipher) {
-        if (attempt === 0) {
-          await sleep(1_200);
-        }
-        continue;
-      }
-
-      try {
-        const chunks: Uint8Array[] = [];
-        let total = 0;
-        for await (const chunk of this.helia.blockstore.get(cid as never, {
-          signal: AbortSignal.timeout(12_000),
-        })) {
-          chunks.push(chunk);
-          total += chunk.byteLength;
-        }
-
-        const out = new Uint8Array(total);
-        let offset = 0;
-        for (const chunk of chunks) {
-          out.set(chunk, offset);
-          offset += chunk.byteLength;
-        }
-        await this.blockstore.put(cid, out);
-        return out;
-      } catch (err) {
-        lastErr = err;
-        if (attempt === 0) {
-          await sleep(1_200);
-        }
+      if (attempt === 0) {
+        await sleep(1_200);
       }
     }
 
-    throw lastErr instanceof Error
-      ? lastErr
-      : new Error(
-          this.wireCipher
-            ? "Falha ao buscar bloco cifrado dos peers da cadeia."
-            : "Falha ao buscar bloco via Bitswap."
-        );
+    throw new Error("Falha ao buscar bloco cifrado dos peers da cadeia.");
   }
 
   async fetchDag(rootCid: CID, stopAtCids?: Set<string>): Promise<number> {
-    if (this.helia) {
+    if (this.helia && this.wireCipher) {
       const viaCar = await fetchDagViaCar(
         this.helia,
         this.blockstore,
         this.getDirectPeerCandidates(),
         rootCid,
         stopAtCids,
-        {
-          wireCipher: this.wireCipher ?? undefined,
-          chainFingerprint: this.chainFingerprint,
-        }
+        { wireCipher: this.wireCipher, chainFingerprint: this.chainFingerprint }
       );
       if (viaCar !== null) {
         return viaCar;

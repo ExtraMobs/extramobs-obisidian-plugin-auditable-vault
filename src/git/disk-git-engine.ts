@@ -132,7 +132,7 @@ export class DiskGitEngine implements IGitAuditEngine {
 
       await this.ensureGitSkeleton();
       await this.ipld.hydratePeersFromCurrentRoot();
-      await this.pruneUnreachableInternal();
+      // A limpeza de objetos soltos varre o repositório inteiro: quem inicializa chama `pruneUnreachableObjects()` em segundo plano
       await this.ipld.syncRoot();
       this.initialized = true;
     });
@@ -410,7 +410,7 @@ export class DiskGitEngine implements IGitAuditEngine {
         if (fromCommitSha) {
           parentSha = fromCommitSha;
         } else {
-          await this.refs.setOrphanHead(branchName);
+          await this.refs.pointHeadToBranch(branchName);
         }
       } else if (fromCommitSha) {
         const matchingTip = deviceBranches.find((b) => b.tipSha === fromCommitSha);

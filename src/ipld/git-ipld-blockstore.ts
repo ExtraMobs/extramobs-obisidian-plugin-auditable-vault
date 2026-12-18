@@ -54,25 +54,6 @@ function collectCidsFromValue(value: unknown, out: CID[]): void {
   }
 }
 
-async function collectInputBytes(
-  val: Uint8Array | Iterable<Uint8Array> | AsyncIterable<Uint8Array>
-): Promise<Uint8Array> {
-  if (val instanceof Uint8Array) return val;
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  for await (const chunk of val) {
-    chunks.push(chunk);
-    total += chunk.byteLength;
-  }
-  const out = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    out.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return out;
-}
-
 /**
  * Blockstore IPLD com armazenamento único:
  * - Blocos `git-raw` (`0x78`) são lidos e gravados direto em `.git/objects/xx/yyyy...`
@@ -214,86 +195,6 @@ export class GitIpldBlockstore implements IpldBlockstore, IDagBlockstore {
       return extractGitObjectLinks(bytes);
     }
     return [];
-  }
-
-  /**
-   * Adapta o `GitIpldBlockstore` para a interface completa esperada pelo `createHelia`.
-   */
-  toHeliaBlockstore() {
-    const self = this;
-    return {
-      async open(): Promise<void> {},
-      async close(): Promise<void> {},
-      async has(key: CID): Promise<boolean> {
-        return self.has(key);
-      },
-      async *get(key: CID): AsyncGenerator<Uint8Array> {
-        yield await self.get(key);
-      },
-      async put(
-        key: CID,
-        val: Uint8Array | Iterable<Uint8Array> | AsyncIterable<Uint8Array>
-      ): Promise<CID> {
-        return self.put(key, await collectInputBytes(val));
-      },
-      async delete(key: CID): Promise<void> {
-        await self.delete(key);
-      },
-      async *putMany(
-        source:
-          | AsyncIterable<{
-              cid: CID;
-              bytes?: Uint8Array | Iterable<Uint8Array> | AsyncIterable<Uint8Array>;
-              block?: Uint8Array;
-            }>
-          | Iterable<{
-              cid: CID;
-              bytes?: Uint8Array | Iterable<Uint8Array> | AsyncIterable<Uint8Array>;
-              block?: Uint8Array;
-            }>
-      ): AsyncGenerator<CID> {
-        for await (const entry of source) {
-          const payload = entry.bytes ?? entry.block;
-          if (!payload) continue;
-          yield self.put(entry.cid, await collectInputBytes(payload));
-        }
-      },
-      async *getMany(
-        source: AsyncIterable<CID> | Iterable<CID>
-      ): AsyncGenerator<{ cid: CID; bytes: AsyncGenerator<Uint8Array> }> {
-        for await (const cid of source) {
-          yield {
-            cid,
-            bytes: (async function* () {
-              yield await self.get(cid);
-            })(),
-          };
-        }
-      },
-      async *deleteMany(source: AsyncIterable<CID> | Iterable<CID>): AsyncGenerator<CID> {
-        for await (const cid of source) {
-          await self.delete(cid);
-          yield cid;
-        }
-      },
-      async *getAll(): AsyncGenerator<{ cid: CID; bytes: AsyncGenerator<Uint8Array> }> {
-        for (const fileRel of await self.listCborBlockFiles()) {
-          const name = fileRel.split("/").pop() ?? "";
-          if (!name.endsWith(".cbor")) continue;
-          try {
-            const cid = CID.parse(name.slice(0, -5));
-            yield {
-              cid,
-              bytes: (async function* () {
-                yield await self.get(cid);
-              })(),
-            };
-          } catch {
-            // ignore malformed filename
-          }
-        }
-      },
-    };
   }
 
   /**

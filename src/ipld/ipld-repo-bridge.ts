@@ -292,14 +292,6 @@ export class IpldRepoBridge {
     return out;
   }
 
-  async diffMissingCids(targetRootCid: CID, knownCids: Set<string>): Promise<CID[]> {
-    const missing: CID[] = [];
-    for await (const block of this.blockstore.walkDag(targetRootCid, knownCids)) {
-      missing.push(block.cid);
-    }
-    return missing;
-  }
-
   /**
    * Exporta o repositório (ou apenas o delta excluindo `since` — CID ou conjunto de CIDs já conhecidos) no formato CAR v1.
    */

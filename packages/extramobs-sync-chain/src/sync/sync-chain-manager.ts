@@ -449,10 +449,6 @@ export class SyncChainManager<TApplyResult = unknown> {
     return requestId;
   }
 
-  async requestLatestRoot(): Promise<string | null> {
-    return this.requestRootSync();
-  }
-
   async requestFileSync(vaultPath: string): Promise<string | null> {
     if (!this.config || !this.envelopeCodec || this.transport.getStatus() !== "connected") {
       return null;
@@ -822,7 +818,7 @@ export class SyncChainManager<TApplyResult = unknown> {
     }
 
     const knownCids = localCid
-      ? await this.state.collectReachableCids(CID.parse(localCid))
+      ? await this.state.collectKnownCids(CID.parse(localCid))
       : undefined;
     const blocksFetched = await this.transport.fetchDag(remoteCid, knownCids);
     const importResult = await this.state.applyImportedRoot(remoteCidStr, blocksFetched);
@@ -986,7 +982,7 @@ export class SyncChainManager<TApplyResult = unknown> {
 
         const branchCid = CID.parse(resp.branchCid);
         const knownCids = ctx.branchCid
-          ? await this.state.collectReachableCids(CID.parse(ctx.branchCid))
+          ? await this.state.collectKnownCids(CID.parse(ctx.branchCid))
           : undefined;
         const blocksFetched = await this.transport.fetchDag(branchCid, knownCids);
 

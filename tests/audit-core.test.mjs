@@ -134,6 +134,7 @@ let computeDiffStats;
 let AsyncSerialQueue;
 let DraftQueue;
 let sanitizeSettings;
+let splitDeviceLocalSettings;
 let detectDefaultDeviceName;
 let VaultNoteMaterializer;
 let MockTFile;
@@ -201,7 +202,7 @@ export { createGitSyncChainManager, GitSyncStateAdapter } from ${JSON.stringify(
 export { encodeRepoRoot, verifyRepoRootBytes } from ${JSON.stringify(join(projectRoot, "src/ipld/repo-root.ts"))};
 export { AuditController } from ${JSON.stringify(join(projectRoot, "src/audit/audit-controller.ts"))};
 export { DraftQueue } from ${JSON.stringify(join(projectRoot, "src/audit/draft-queue.ts"))};
-export { sanitizeSettings } from ${JSON.stringify(join(projectRoot, "src/settings/audit-settings.ts"))};
+export { sanitizeSettings, splitDeviceLocalSettings } from ${JSON.stringify(join(projectRoot, "src/settings/audit-settings.ts"))};
 export { detectDefaultDeviceName } from ${JSON.stringify(join(projectRoot, "src/settings/device-name.ts"))};
 export { VaultNoteMaterializer } from ${JSON.stringify(join(projectRoot, "src/audit/vault-note-materializer.ts"))};
 export { TFile as MockTFile } from "obsidian";
@@ -266,6 +267,7 @@ export { computeLineDiff, computeDiffStats } from ${JSON.stringify(join(projectR
   AsyncSerialQueue = loaded.AsyncSerialQueue;
   DraftQueue = loaded.DraftQueue;
   sanitizeSettings = loaded.sanitizeSettings;
+  splitDeviceLocalSettings = loaded.splitDeviceLocalSettings;
   detectDefaultDeviceName = loaded.detectDefaultDeviceName;
   VaultNoteMaterializer = loaded.VaultNoteMaterializer;
   MockTFile = loaded.MockTFile;
@@ -1009,6 +1011,30 @@ describe("Double native undo after parent fallback & sanitizeSettings & CM6 exte
     );
   });
 
+  it("keeps device identity and secrets out of the shared data.json payload", () => {
+    const settings = sanitizeSettings({
+      syncChain: {
+        deviceIpns: "k51device",
+        deviceName: "PC",
+        nodePrivateKeyBase64: "c2VjcmV0",
+        rememberCredentials: true,
+        savedCredentials: { ed25519SeedHex: "aa", mlDsaSeedHex: "bb" },
+        topic: "canal",
+        joinedAt: 123,
+      },
+    });
+    const { shared, local } = splitDeviceLocalSettings(settings);
+    for (const key of ["deviceIpns", "deviceName", "nodePrivateKeyBase64", "rememberCredentials", "savedCredentials"]) {
+      assert.equal(key in shared.syncChain, false, key);
+    }
+    assert.equal(shared.syncChain.topic, "canal");
+    assert.equal(shared.syncChain.joinedAt, 123);
+    assert.equal(local.deviceIpns, "k51device");
+    assert.equal(local.savedCredentials.ed25519SeedHex, "aa");
+    const merged = sanitizeSettings({ ...shared, syncChain: { ...shared.syncChain, ...local } });
+    assert.deepEqual(merged, settings);
+  });
+
   it("translates real CM6 transactions into liveEdit, groupBoundary, undo, and redo hooks", () => {
     const events = [];
     const ext = createAuditEditorExtension({
@@ -1623,7 +1649,7 @@ describe("v0.0.3 Hybrid PQC (Ed25519 + ML-DSA-65), <IPNS>/... namespace, IBlockT
 
     // SYNC_REQUEST assinado faz PC publicar o último CID para o novo dispositivo
     await engineA.commitFile("NotaSyncRequest.md", "via sync_request", "init: NotaSyncRequest.md\n\nnote_created");
-    await managerB.requestLatestRoot();
+    await managerB.requestRootSync();
     for (let i = 0; i < 50; i++) {
       const files = await engineB.collectActiveVaultFiles(ipnsB);
       if (files.some((f) => f.vaultPath === "NotaSyncRequest.md")) break;
@@ -1841,10 +1867,16 @@ describe("v0.0.3 Hybrid PQC (Ed25519 + ML-DSA-65), <IPNS>/... namespace, IBlockT
 
     try {
       const nodeKey = await generateNodePrivateKeyBase64();
+      const wireCipher = (await HybridChainAuth.fromPassword("start-pwd", "obsidian-vault", generateChainSaltHex())).createWireCipher();
+      await assert.rejects(
+        transport.start({ topic: "obsidian-vault", nodePrivateKeyBase64: nodeKey, disableDiscovery: true }),
+        /wireCipher/
+      );
       await transport.start({
         topic: "obsidian-vault",
         nodePrivateKeyBase64: nodeKey,
         disableDiscovery: true,
+        wireCipher,
       });
       assert.equal(transport.getStatus(), "connected");
       const firstPeerId = transport.getPeerId();
@@ -1855,6 +1887,7 @@ describe("v0.0.3 Hybrid PQC (Ed25519 + ML-DSA-65), <IPNS>/... namespace, IBlockT
         topic: "obsidian-vault",
         nodePrivateKeyBase64: nodeKey,
         disableDiscovery: true,
+        wireCipher,
       });
       assert.equal(transport.getPeerId(), firstPeerId);
 
@@ -2363,6 +2396,7 @@ describe("Encrypted PubSub Protocol (root_request, zero-loop convergence, file_r
         },
         createFolder: async () => {},
       },
+      fileManager: { trashFile: async (file) => vaultB.delete(file.path) },
     });
 
     const controllerB = new AuditController(engineB, { cursors: {} }, async () => {}, 0);
@@ -2478,6 +2512,7 @@ describe("Encrypted PubSub Protocol (root_request, zero-loop convergence, file_r
         },
         createFolder: async () => {},
       },
+      fileManager: { trashFile: async (file) => vaultMap.delete(file.path) },
     });
 
     const controllerA = new AuditController(engineA, { cursors: {} }, async () => {}, 0);
@@ -2899,7 +2934,7 @@ describe("Encrypted PubSub Protocol (root_request, zero-loop convergence, file_r
             localHasUpdatesForRemote: false,
           };
         },
-        async collectReachableCids() {
+        async collectKnownCids() {
           return new Set();
         },
         async applyImportedRoot(remoteCidStr) {
@@ -2994,6 +3029,7 @@ describe("Encrypted PubSub Protocol (root_request, zero-loop convergence, file_r
         },
         createFolder: async () => {},
       },
+      fileManager: { trashFile: async (file) => vaultMap.delete(file.path) },
     });
 
     const controllerA = new AuditController(engineA, { cursors: {} }, async () => {}, 0);
@@ -3129,6 +3165,7 @@ describe("Encrypted PubSub Protocol (root_request, zero-loop convergence, file_r
         },
         createFolder: async () => {},
       },
+      fileManager: { trashFile: async (file) => vaultMap.delete(file.path) },
     });
 
     const controllerA = new AuditController(engineA, { cursors: {} }, async () => {}, 0);
@@ -3233,6 +3270,7 @@ describe("Encrypted PubSub Protocol (root_request, zero-loop convergence, file_r
         },
         createFolder: async () => {},
       },
+      fileManager: { trashFile: async (file) => vaultMap.delete(file.path) },
     });
 
     const controllerA = new AuditController(engineA, { cursors: {} }, async () => {}, 0);
@@ -3344,6 +3382,7 @@ describe("Encrypted PubSub Protocol (root_request, zero-loop convergence, file_r
         },
         createFolder: async () => {},
       },
+      fileManager: { trashFile: async (file) => vault.delete(file.path) },
     };
 
     const controller = new AuditController(engine, { cursors: {} }, async () => {}, 0);
@@ -3445,6 +3484,7 @@ describe("Encrypted PubSub Protocol (root_request, zero-loop convergence, file_r
         },
         createFolder: async () => {},
       },
+      fileManager: { trashFile: async (file) => vault.delete(file.path) },
     };
     const mat = new VaultNoteMaterializer(mockApp, engine, controller);
 
@@ -3756,6 +3796,115 @@ describe("Encrypted PubSub Protocol (root_request, zero-loop convergence, file_r
     await managerB.disconnect();
     await engineA.dispose();
     await engineB.dispose();
+  });
+
+  it("does not replay an old chain reset on a device that joined after it (keeps its own notes)", async () => {
+    const ipnsA = generateLocalDeviceIpns();
+    const ipnsC = generateLocalDeviceIpns();
+    const engineA = new DiskGitEngine({ storage: createInMemoryStorage(), deviceIpns: ipnsA });
+    const engineC = new DiskGitEngine({ storage: createInMemoryStorage(), deviceIpns: ipnsC });
+    await engineA.init();
+    await engineC.init();
+
+    const sharedBlocks = new Map();
+    const bus = [];
+    const makeTransport = (engine, peerId) => {
+      let status = "disconnected";
+      const bs = engine.getIpldBridge().getBlockstore();
+      const origPut = bs.put.bind(bs);
+      bs.put = async (cid, bytes) => {
+        sharedBlocks.set(cid.toString(), new Uint8Array(bytes));
+        return origPut(cid, bytes);
+      };
+      return {
+        getStatus: () => status,
+        getPeerId: () => peerId,
+        getNetworkStats: () => ({ connectedPeers: 1, channelSubscribers: 1, listenMultiaddrs: [] }),
+        async start() {
+          status = "connected";
+        },
+        async stop() {
+          status = "disconnected";
+        },
+        async dialPeer() {
+          return true;
+        },
+        async fetchBlock(cid) {
+          const bytes = sharedBlocks.get(cid.toString());
+          if (!bytes) throw new Error(`Missing block ${cid.toString()}`);
+          return bytes;
+        },
+        async fetchDag(rootCid) {
+          const stack = [rootCid];
+          const seen = new Set();
+          let count = 0;
+          while (stack.length > 0) {
+            const c = stack.pop();
+            const key = c.toString();
+            if (seen.has(key)) continue;
+            seen.add(key);
+            const bytes = sharedBlocks.get(key);
+            if (!bytes) continue;
+            if (!(await bs.has(c))) {
+              await bs.put(c, bytes);
+              count++;
+            }
+          }
+          return count;
+        },
+        async publishEnvelope(env) {
+          for (const cb of bus) await cb(env);
+        },
+        onEnvelope(cb) {
+          bus.push(cb);
+          return () => {
+            const idx = bus.indexOf(cb);
+            if (idx >= 0) bus.splice(idx, 1);
+          };
+        },
+        onPeerSubscribed() {
+          return () => {};
+        },
+      };
+    };
+
+    // A reseta a cadeia (com limpeza do vault) antes de C existir
+    const resetState = {
+      resetId: "reset-before-join",
+      resetAt: Date.now() - 60_000,
+      clearVault: true,
+      resetByIpns: ipnsA,
+      resetByDeviceName: "PeerA",
+    };
+    const managerA = createGitSyncChainManager(engineA, makeTransport(engineA, "12D3KooWJoinA"));
+    await managerA.connect({ topic: "join-test", deviceIpns: ipnsA, deviceName: "PeerA" }, { password: "join-pwd" });
+    await engineA.resetRepository(resetState);
+    await engineA.commitFile("NotaNova.md", "depois do reset", "init\n\nnote_created\nNotaNova.md");
+
+    // C tem notas próprias e entra na cadeia agora
+    await engineC.commitFile("Minha.md", "nota do celular novo", "init\n\nnote_created\nMinha.md");
+    const resetsOnC = [];
+    const joinedAt = Date.now();
+    const managerC = createGitSyncChainManager(engineC, makeTransport(engineC, "12D3KooWJoinC"), {
+      onRepoReset: (evt) => {
+        resetsOnC.push(evt);
+      },
+    }, { getJoinedAt: () => joinedAt });
+    await managerC.connect({ topic: "join-test", deviceIpns: ipnsC, deviceName: "PeerC" }, { password: "join-pwd" });
+    await managerA.syncNow();
+    for (let i = 0; i < 60 && (await engineC.listBranches("NotaNova.md")).length === 0; i++) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+
+    assert.equal(resetsOnC.length, 0);
+    assert.equal((await engineC.listBranches("Minha.md")).length, 1);
+    assert.equal((await engineC.listBranches("NotaNova.md")).length, 1);
+    assert.deepEqual(engineC.getIpldBridge().getLastReset(), resetState);
+
+    await managerA.disconnect();
+    await managerC.disconnect();
+    await engineA.dispose();
+    await engineC.dispose();
   });
 
   it("never resurrects deleted notes or edit pointers when an older RepoRoot arrives from DHT/IPNS", async () => {

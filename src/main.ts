@@ -22,7 +22,9 @@ import {
   type AuditSettingsHost,
   AuditSettingTab,
   DEFAULT_SETTINGS,
+  type DeviceLocalSettings,
   sanitizeSettings,
+  splitDeviceLocalSettings,
   type StoredPluginData,
   type SyncChainPeerView,
 } from "./settings/audit-settings";
@@ -30,6 +32,8 @@ import { detectDefaultDeviceName } from "./settings/device-name";
 import { SyncOrchestrator } from "./sync/sync-orchestrator";
 import { AuditHistoryModal } from "./ui/audit-modal";
 import { RecentLogsModal } from "./ui/recent-logs-modal";
+
+const DEVICE_LOCAL_STORAGE_KEY = "extramobs-auditable-vault:device";
 
 function isMarkdownFile(file: unknown): file is TFile {
   return file instanceof TFile && file.extension.toLowerCase() === "md";
@@ -92,6 +96,18 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
       return;
     }
 
+    // Limpeza pesada fora do onload; a sincronização só conecta depois, senão apagaria blocos recém-baixados ainda sem ref
+    let markPruneDone: () => void = () => {};
+    const startupPrune = new Promise<void>((resolve) => {
+      markPruneDone = resolve;
+    });
+    this.app.workspace.onLayoutReady(() => {
+      void engine
+        .pruneUnreachableObjects()
+        .catch(() => 0)
+        .finally(() => markPruneDone());
+    });
+
     this.engine = engine;
     this.diskEngine = engine;
     this.ipldBridge = engine.getIpldBridge();
@@ -127,6 +143,7 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
       onBifurcation: (branchName) => this.notifyBifurcation(branchName),
       getActiveMarkdownFile: () => this.getActiveMarkdownFile(),
       getCmView: (mdView) => this.getCmView(mdView),
+      beforeConnect: () => startupPrune,
     });
 
     if (settingsDirty) {
@@ -330,26 +347,34 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
       })
     );
 
-    this.registerEvent(
-      this.app.vault.on("create", (file) => {
-        if (!isMarkdownFile(file) || !this.controller) return;
-        if (this.controller.isSuppressed(file.path)) return;
-        void this.readCurrentNoteContent(file)
-          .then((content) => this.controller?.ensureFileTracked(file.path, content))
-          .then(() => {
-            this.sync?.scheduleAutoSyncPublish();
-          })
-          .catch(() => {});
-      })
-    );
+    // O Obsidian dispara "create" para cada arquivo existente ao carregar o vault; só escuta após o layout
+    this.app.workspace.onLayoutReady(() => {
+      this.registerEvent(
+        this.app.vault.on("create", (file) => {
+          if (!isMarkdownFile(file) || !this.controller) return;
+          if (this.controller.isSuppressed(file.path)) return;
+          void this.readCurrentNoteContent(file)
+            .then((content) => this.controller?.ensureFileTracked(file.path, content))
+            .then(() => {
+              this.sync?.scheduleAutoSyncPublish();
+            })
+            .catch(() => {});
+        })
+      );
+    });
 
     this.registerEvent(
       this.app.vault.on("delete", (file) => {
         if (!isMarkdownFile(file)) return;
         if (this.controller?.isSuppressed(file.path)) return;
-        void this.controller?.handleDelete(file.path).then(() => {
-          this.sync?.scheduleAutoSyncPublish();
-        });
+        void this.controller
+          ?.handleDelete(file.path)
+          .then(() => {
+            this.sync?.scheduleAutoSyncPublish();
+          })
+          .catch((err) => {
+            console.error("Falha ao registrar exclusão da nota no histórico:", err);
+          });
       })
     );
 
@@ -618,13 +643,23 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
 
   private async loadPluginData(): Promise<void> {
     const raw = (await this.loadData()) as StoredPluginData | null;
-    this.settings = sanitizeSettings(raw?.settings);
+    const local = this.app.loadLocalStorage(DEVICE_LOCAL_STORAGE_KEY) as Partial<DeviceLocalSettings> | null;
+    // Sem registro local: migra a identidade antiga do data.json uma única vez e a remove de lá
+    this.settings = sanitizeSettings({
+      ...raw?.settings,
+      syncChain: { ...raw?.settings?.syncChain, ...local },
+    });
     this.auditState = raw?.auditState ?? { cursors: {} };
+    if (!local) {
+      await this.savePluginData();
+    }
   }
 
   private async savePluginData(): Promise<void> {
+    const { shared, local } = splitDeviceLocalSettings(sanitizeSettings(this.settings));
+    this.app.saveLocalStorage(DEVICE_LOCAL_STORAGE_KEY, local);
     const payload: StoredPluginData = {
-      settings: sanitizeSettings(this.settings),
+      settings: shared,
       auditState: this.auditState,
     };
     await this.saveData(payload);

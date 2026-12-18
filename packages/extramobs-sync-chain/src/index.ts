@@ -48,9 +48,7 @@ export {
   normalizePeerIdString,
 } from "./sync/helia-routing";
 export {
-  BLOCK_PROTOCOL,
   BLOCK_PROTOCOL_V2,
-  CAR_PROTOCOL,
   CAR_PROTOCOL_V2,
   fetchBlockDirect,
   fetchDagViaCar,

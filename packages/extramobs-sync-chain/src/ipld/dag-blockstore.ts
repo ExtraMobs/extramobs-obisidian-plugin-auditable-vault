@@ -10,5 +10,4 @@ export interface IDagBlockstore {
   put(cid: CID, bytes: Uint8Array): Promise<unknown>;
   walkDag(rootCid: CID, stopAt?: Set<string>): AsyncGenerator<{ cid: CID; bytes: Uint8Array }>;
   extractLinks(cid: CID, bytes: Uint8Array): CID[];
-  toHeliaBlockstore(): Record<string, unknown>;
 }

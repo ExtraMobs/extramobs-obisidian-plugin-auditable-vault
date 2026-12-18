@@ -26,6 +26,8 @@ export interface SyncChainSettings {
   relayMultiaddrs: string[];
   nodePrivateKeyBase64: string;
   knownPeerEndpoints: SyncPeerEndpoint[];
+  /** Momento (ms) em que este dispositivo ativou/entrou na cadeia atual; 0 = membro anterior a este campo. */
+  joinedAt: number;
 }
 
 export interface SyncChainPeerView {
@@ -42,9 +44,34 @@ export interface AuditPluginSettings {
   syncChain: SyncChainSettings;
 }
 
+export type StoredSettings = Omit<Partial<AuditPluginSettings>, "syncChain"> & {
+  syncChain?: Partial<SyncChainSettings>;
+};
+
 export interface StoredPluginData {
-  settings?: Partial<AuditPluginSettings> | (Partial<AuditPluginSettings> & Record<string, unknown>);
+  settings?: StoredSettings;
   auditState?: PersistedAuditState;
+}
+
+/**
+ * Campos exclusivos de cada aparelho (identidade e segredos): ficam no `localStorage` do Obsidian
+ * e nunca no `data.json`, para não serem clonados quando a pasta `.obsidian` é copiada/sincronizada.
+ */
+export type DeviceLocalSettings = Pick<
+  SyncChainSettings,
+  "deviceIpns" | "deviceName" | "nodePrivateKeyBase64" | "rememberCredentials" | "savedCredentials"
+>;
+
+export function splitDeviceLocalSettings(settings: AuditPluginSettings): {
+  shared: StoredSettings;
+  local: DeviceLocalSettings;
+} {
+  const { deviceIpns, deviceName, nodePrivateKeyBase64, rememberCredentials, savedCredentials, ...sharedSync } =
+    settings.syncChain;
+  return {
+    shared: { ...settings, syncChain: sharedSync },
+    local: { deviceIpns, deviceName, nodePrivateKeyBase64, rememberCredentials, savedCredentials },
+  };
 }
 
 export const DEFAULT_SYNC_CHAIN_SETTINGS: SyncChainSettings = {
@@ -60,6 +87,7 @@ export const DEFAULT_SYNC_CHAIN_SETTINGS: SyncChainSettings = {
   relayMultiaddrs: [],
   nodePrivateKeyBase64: "",
   knownPeerEndpoints: [],
+  joinedAt: 0,
 };
 
 export const DEFAULT_SETTINGS: AuditPluginSettings = {
@@ -150,6 +178,10 @@ function sanitizeSyncChainSettings(raw?: Partial<SyncChainSettings> | null): Syn
               : {}),
           }))
       : [],
+    joinedAt:
+      typeof raw?.joinedAt === "number" && Number.isFinite(raw.joinedAt) && raw.joinedAt > 0
+        ? raw.joinedAt
+        : 0,
   };
 }
 
@@ -157,7 +189,7 @@ function sanitizeSyncChainSettings(raw?: Partial<SyncChainSettings> | null): Syn
  * Normaliza as configurações persistidas, removendo campos legados (ex.: `idleFlushMs`)
  * e aplicando defaults seguros.
  */
-export function sanitizeSettings(raw?: Partial<AuditPluginSettings> | null): AuditPluginSettings {
+export function sanitizeSettings(raw?: StoredSettings | null): AuditPluginSettings {
   return {
     authorName: sanitizeSingleLine(raw?.authorName, DEFAULT_SETTINGS.authorName),
     authorEmail: sanitizeSingleLine(raw?.authorEmail, DEFAULT_SETTINGS.authorEmail),

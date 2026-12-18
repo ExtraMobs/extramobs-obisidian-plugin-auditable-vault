@@ -94,7 +94,7 @@ export class VaultNoteMaterializer {
       await this.controller.withSuppressed(vaultPath, async () => {
         const existing = this.app.vault.getAbstractFileByPath(vaultPath);
         if (existing instanceof TFile) {
-          await this.app.vault.delete(existing);
+          await this.app.fileManager.trashFile(existing);
           deletedCount++;
         }
       });
@@ -283,7 +283,7 @@ export class VaultNoteMaterializer {
     for (const file of files) {
       try {
         await this.controller.withSuppressed(file.path, async () => {
-          await this.app.vault.delete(file);
+          await this.app.fileManager.trashFile(file);
         });
         deletedCount++;
       } catch {

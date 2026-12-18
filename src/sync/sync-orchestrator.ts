@@ -40,6 +40,8 @@ export interface SyncOrchestratorDeps {
   onBifurcation: (branchName: string) => void;
   getActiveMarkdownFile: () => TFile | null;
   getCmView: (mdView: MarkdownView) => EditorView | null;
+  /** Aguardado antes de conectar (ex.: limpeza de objetos soltos na inicialização). */
+  beforeConnect?: () => Promise<void>;
 }
 
 /**
@@ -182,7 +184,7 @@ export class SyncOrchestrator {
           deps.refreshSettingsTab();
         },
       },
-      { logger: deps.syncLogger }
+      { logger: deps.syncLogger, getJoinedAt: () => deps.getSettings().syncChain.joinedAt }
     );
   }
 
@@ -256,6 +258,7 @@ export class SyncOrchestrator {
   async activateNewChain(password: string): Promise<void> {
     const sc = this.deps.getSettings().syncChain;
     sc.enabled = true;
+    sc.joinedAt = Date.now();
     sc.chainSaltHex = generateChainSaltHex();
     await this.initializePassword(password);
     await this.deps.savePluginData();
@@ -278,6 +281,7 @@ export class SyncOrchestrator {
     sc.chainFingerprint = "";
     sc.relayMultiaddrs = [];
     sc.knownPeerEndpoints = [];
+    sc.joinedAt = 0;
     this.ipldBridge.setAuth(null);
     await this.deps.savePluginData();
     new Notice(
@@ -317,6 +321,7 @@ export class SyncOrchestrator {
   }
 
   async connect(password?: string, expectedChainFingerprint?: string): Promise<void> {
+    await this.deps.beforeConnect?.();
     const sc = this.deps.getSettings().syncChain;
     const expectedFp = expectedChainFingerprint || sc.chainFingerprint || undefined;
     const creds = await this.syncManager.connect(
@@ -457,6 +462,7 @@ export class SyncOrchestrator {
     progressModal.open();
 
     sc.enabled = true;
+    sc.joinedAt = Date.now();
     sc.topic = invite.topic;
     sc.chainSaltHex = resolvedSaltHex;
     sc.chainFingerprint = resolvedFingerprint;
@@ -472,7 +478,7 @@ export class SyncOrchestrator {
     this.deps.refreshSettingsTab();
 
     progressModal.setStage("Solicitando último CID assinado no GossipSub...");
-    await this.syncManager.requestLatestRoot().catch(() => {});
+    await this.syncManager.requestRootSync().catch(() => {});
 
     let elapsed = 0;
     timer = window.setInterval(() => {
@@ -490,7 +496,7 @@ export class SyncOrchestrator {
         }
         return;
       }
-      void this.syncManager.requestLatestRoot().catch(() => {});
+      void this.syncManager.requestRootSync().catch(() => {});
     }, 5_000);
     if (this.activeJoinProgress) {
       this.activeJoinProgress.timer = timer;

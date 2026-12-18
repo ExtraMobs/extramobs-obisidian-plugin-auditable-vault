@@ -40,7 +40,8 @@ export interface SyncTransportStartConfig {
   bootstrapPeers?: SyncPeerEndpoint[];
   nodePrivateKeyBase64?: string;
   disableDiscovery?: boolean;
-  wireCipher?: IWireCipher;
+  /** Obrigatório: todo tráfego de blocos entre peers é cifrado; não existe modo em texto claro. */
+  wireCipher: IWireCipher;
 }
 
 export type SyncEnvelopeListener = (envelope: SecurePubSubEnvelope) => void;

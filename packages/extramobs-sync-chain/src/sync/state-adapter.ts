@@ -64,7 +64,11 @@ export interface ISyncStateAdapter<TApplyResult = unknown> {
     senderIpns?: string
   ): Promise<RemoteRootInspection>;
 
-  collectReachableCids(rootCid: CID): Promise<Set<string>>;
+  /**
+   * CIDs locais que bastam para o peer remoto parar o percurso do DAG ao montar o delta
+   * (ex.: a raiz e as pontas das refs). Não precisa listar o histórico inteiro.
+   */
+  collectKnownCids(rootCid: CID): Promise<Set<string>>;
   applyImportedRoot(remoteCidStr: string, blocksFetched: number): Promise<TApplyResult>;
   summarizeApplyResult?(result: TApplyResult): string;
 

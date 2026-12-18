@@ -15,7 +15,7 @@ import {
 } from "extramobs-sync-chain";
 import { EDIT_BRANCH_PREFIX, parseAuditBranchName } from "../git/branch-naming";
 import type { DiskGitEngine } from "../git/disk-git-engine";
-import { cidToGitSha } from "../ipld/git-cid";
+import { cidToGitSha, gitShaToCid } from "../ipld/git-cid";
 import type { ImportCarResult } from "../ipld/ipld-repo-bridge";
 import {
   isPeerActive,
@@ -29,7 +29,10 @@ import {
  * à interface agnóstica `ISyncStateAdapter` do pacote `extramobs-sync-chain`.
  */
 export class GitSyncStateAdapter implements ISyncStateAdapter<ImportCarResult> {
-  constructor(private readonly engine: DiskGitEngine) {}
+  constructor(
+    private readonly engine: DiskGitEngine,
+    private readonly getJoinedAt: () => number = () => 0
+  ) {}
 
   async getRootCidString(): Promise<string | null> {
     return this.engine.getRootCidString();
@@ -113,12 +116,16 @@ export class GitSyncStateAdapter implements ISyncStateAdapter<ImportCarResult> {
     }
 
     if (isResetNewer(remoteReset, localReset) && remoteReset) {
-      return {
-        valid: true,
-        remoteHasUpdates: true,
-        localHasUpdatesForRemote: false,
-        pendingRemoteReset: remoteReset,
-      };
+      if (remoteReset.resetAt >= this.getJoinedAt()) {
+        return {
+          valid: true,
+          remoteHasUpdates: true,
+          localHasUpdatesForRemote: false,
+          pendingRemoteReset: remoteReset,
+        };
+      }
+      // Reset anterior à entrada deste dispositivo na cadeia: só adota a época, nunca apaga notas/histórico locais
+      bridge.setLastReset(remoteReset);
     }
 
     const remoteRefs = repoRootRefsToShaMap(verification.root);
@@ -252,8 +259,13 @@ export class GitSyncStateAdapter implements ISyncStateAdapter<ImportCarResult> {
     };
   }
 
-  async collectReachableCids(rootCid: CID): Promise<Set<string>> {
-    return this.engine.getIpldBridge().collectReachableCids(rootCid);
+  async collectKnownCids(rootCid: CID): Promise<Set<string>> {
+    // Raiz + pontas das refs: o peer remoto para nelas sem que precisemos ler o histórico inteiro do disco
+    const known = new Set([rootCid.toString()]);
+    for (const sha of Object.values(await this.engine.getIpldBridge().listHeadRefs())) {
+      known.add(gitShaToCid(sha).toString());
+    }
+    return known;
   }
 
   async applyImportedRoot(remoteCidStr: string, blocksFetched: number): Promise<ImportCarResult> {
@@ -299,10 +311,14 @@ export function createGitSyncChainManager(
   engine: DiskGitEngine,
   transport: ISyncTransport,
   events: SyncChainEvents<ImportCarResult> = {},
-  options?: { createEnvelopeCodec?: EnvelopeCodecFactory; logger?: ISyncLogger }
+  options?: {
+    createEnvelopeCodec?: EnvelopeCodecFactory;
+    logger?: ISyncLogger;
+    getJoinedAt?: () => number;
+  }
 ): SyncChainManager<ImportCarResult> {
   return new SyncChainManager<ImportCarResult>(
-    new GitSyncStateAdapter(engine),
+    new GitSyncStateAdapter(engine, options?.getJoinedAt),
     transport,
     events,
     options

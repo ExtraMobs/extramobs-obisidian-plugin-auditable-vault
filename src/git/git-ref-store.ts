@@ -184,10 +184,6 @@ export class GitRefStore {
     }
   }
 
-  async setOrphanHead(branchName: string): Promise<void> {
-    await this.pointHeadToBranch(branchName);
-  }
-
   async pointHeadToBranch(branchName: string): Promise<void> {
     await this.storage.writeBinary(
       ".git/HEAD",

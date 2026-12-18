@@ -2,7 +2,7 @@
   "id": "extramobs-auditable-vault",
   "name": "ExtraMobs - Auditable Vault",
   "version": "0.0.4",
-  "minAppVersion": "1.5.0",
+  "minAppVersion": "1.8.7",
   "description": "Track note history in a hidden Git repository with reactive versioning, branching, and inline diffs.",
   "author": "ExtraMobs",
   "authorUrl": "https://github.com/ExtraMobs",
