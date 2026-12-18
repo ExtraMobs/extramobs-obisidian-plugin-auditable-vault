@@ -136,7 +136,8 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
     });
     this.materializer = new VaultNoteMaterializer(this.app, engine, this.controller);
 
-    const logDir = `${this.app.vault.configDir}/plugins/${this.manifest.id}/sync-logs`;
+    // Uma pasta por dispositivo: sincronizadores de arquivos não misturam nem sobrescrevem logs de outro aparelho
+    const logDir = `${this.app.vault.configDir}/plugins/${this.manifest.id}/sync-logs/${this.settings.syncChain.deviceIpns}`;
     this.syncLogStore = new SyncLogStore({
       storage: new ObsidianVaultStorageAdapter(this.app.vault.adapter, logDir),
       retentionDays: 7,
@@ -608,9 +609,13 @@ export default class ObsidianAuditPlugin extends Plugin implements AuditSettings
       const content = await this.readCurrentNoteContent(currentFile);
       await this.controller.ensureFileTracked(currentFile.path, content);
       // Nota aberta diferente do histórico sem edição local: mudou por fora (ex.: com o app fechado)
-      if (this.isExternalFileSync() && !this.controller.isEditingActive(currentFile.path)) {
+      if (this.isExternalFileSync()) {
         const diskContent = await this.app.vault.read(currentFile);
-        const result = await this.controller.recordExternalArrival(currentFile.path, diskContent);
+        const result = await this.controller.recordExternalArrivalOnOpen(
+          currentFile.path,
+          content,
+          diskContent
+        );
         if (result === "external" || result === "known") {
           this.sync?.scheduleAutoSyncPublish();
         }

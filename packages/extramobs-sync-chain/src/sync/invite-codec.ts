@@ -45,7 +45,14 @@ export function parseInviteCode(raw: string): SyncChainInvite {
   const atIdx = body.indexOf("@");
   const hexPart = (atIdx >= 0 ? body.slice(0, atIdx) : body).trim().toLowerCase();
   const rawTopic = atIdx >= 0 ? body.slice(atIdx + 1).trim() : "";
-  const topic = rawTopic ? decodeURIComponent(rawTopic).trim() : DEFAULT_SYNC_TOPIC;
+  let topic = DEFAULT_SYNC_TOPIC;
+  if (rawTopic) {
+    try {
+      topic = decodeURIComponent(rawTopic).trim();
+    } catch {
+      topic = "";
+    }
+  }
   if (!topic) {
     throw new Error("Canal do convite inválido.");
   }

@@ -8,6 +8,7 @@ import { replayChronologicalOperations } from "./chronological-replay";
 import {
   formatCommitMessage,
   isExternalArrivalMessage,
+  parseCommitMessage,
   parseRenameTransition,
 } from "./commit-message";
 import type { GitObjectStore } from "./git-object-store";
@@ -46,7 +47,65 @@ export interface IBranchReconcileStrategy {
  * - Fase 2: executa replay cronológico por hash de commits (`write`, `rename`, `delete`) para conciliar
  *   exclusões, renomeações e colisões cruzadas em ordem temporal determinística.
  */
+const PLAIN_SEGMENT_MAX_COMMITS = 64;
+
+function withoutEditRefs(refsByName: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [name, sha] of Object.entries(refsByName)) {
+    if (!name.startsWith(`refs/heads/${EDIT_BRANCH_PREFIX}`)) out[name] = sha;
+  }
+  return out;
+}
+
+/**
+ * `true` se de `oldSha` até `newSha` só há commits comuns de edição (1 pai, sem renomear/excluir),
+ * aceitando que `oldSha` tenha sido substituído por `--amend` (mesmo pai).
+ */
+async function isPlainEditSegment(objects: GitObjectStore, newSha: string, oldSha: string): Promise<boolean> {
+  const oldParents = new Set(await objects.getCommitParents(oldSha));
+  let current = newSha;
+  for (let step = 0; step < PLAIN_SEGMENT_MAX_COMMITS; step++) {
+    if (current === oldSha || oldParents.has(current)) return true;
+    const parents = await objects.getCommitParents(current);
+    const meta = await objects.getCommitTreeAndMessage(current);
+    if (parents.length !== 1 || !meta) return false;
+    const group = parseCommitMessage(meta.message).group;
+    if (group === "rename" || group === "delete") return false;
+    current = parents[0];
+  }
+  return false;
+}
+
 export class TimestampMergeReconciler implements IBranchReconcileStrategy {
+  /** Refs (sem `edit_`) ao fim da última reconciliação; `null` força a fase 2 completa. */
+  private lastRefs: Record<string, string> | null = null;
+  /** Caminhos com renomeação/exclusão no histórico: mudanças neles sempre exigem a fase 2. */
+  private historyOpPathKeys = new Set<string>();
+  /** Quantas vezes a fase 2 completa (replay de todo o histórico) rodou; usado em diagnóstico e testes. */
+  fullReplayCount = 0;
+
+  /**
+   * A fase 2 lê o histórico de todas as notas. Ela só é necessária quando surge ref nova ou removida,
+   * quando uma ref anda por algo que não seja edição simples (merge, renomear, excluir, reescrita)
+   * ou quando o caminho já teve renomeação/exclusão. Edições comuns recebidas pulam a fase 2.
+   */
+  private async needsFullReplay(objects: GitObjectStore, current: Record<string, string>): Promise<boolean> {
+    const previous = this.lastRefs;
+    if (!previous) return true;
+    for (const refName of Object.keys(previous)) {
+      if (!(refName in current)) return true;
+    }
+    for (const [refName, sha] of Object.entries(current)) {
+      const oldSha = previous[refName];
+      if (oldSha === sha) continue;
+      if (!oldSha) return true;
+      const parsed = parseAuditBranchName(refName.slice("refs/heads/".length));
+      if (!parsed || this.historyOpPathKeys.has(parsed.pathKey)) return true;
+      if (!(await isPlainEditSegment(objects, sha, oldSha))) return true;
+    }
+    return false;
+  }
+
   async reconcile(ctx: BranchReconcileContext): Promise<BranchReconcileResult> {
     const { localIpns, objects, refs, createMergeCommit } = ctx;
     const allRefs = await refs.listAllHeadRefs();
@@ -288,16 +347,23 @@ export class TimestampMergeReconciler implements IBranchReconcileStrategy {
     }
 
     // Fase 2: Replay cronológico topológico por hash de commits (write, rename, delete)
-    const replayResult = await replayChronologicalOperations(ctx);
-    for (const branch of replayResult.rebasedBranches) {
-      if (!rebased.includes(branch)) {
-        rebased.push(branch);
+    let deletedPaths: string[] = [];
+    if (await this.needsFullReplay(objects, withoutEditRefs(await refs.listAllHeadRefs()))) {
+      const replayResult = await replayChronologicalOperations(ctx);
+      this.fullReplayCount++;
+      this.historyOpPathKeys = new Set(replayResult.historyOpPathKeys);
+      deletedPaths = replayResult.deletedPaths;
+      for (const branch of replayResult.rebasedBranches) {
+        if (!rebased.includes(branch)) {
+          rebased.push(branch);
+        }
       }
     }
+    this.lastRefs = withoutEditRefs(await refs.listAllHeadRefs());
 
     return {
       rebasedBranches: rebased,
-      deletedPaths: replayResult.deletedPaths,
+      deletedPaths,
     };
   }
 }

@@ -85,6 +85,8 @@ export class DiskGitEngine implements IGitAuditEngine {
   private readonly refs: GitRefStore;
   private readonly ipld: IpldRepoBridge;
   private readonly reconciler: IBranchReconcileStrategy;
+  // Sobe a cada aplicação de histórico remoto: avisa o editor que suas branches podem ter avançado
+  private remoteApplyEpoch = 0;
   private authorName: string;
   private authorEmail: string;
   private deviceIpns: string | null;
@@ -254,9 +256,18 @@ export class DiskGitEngine implements IGitAuditEngine {
     });
   }
 
+  getRemoteApplyEpoch(): number {
+    return this.remoteApplyEpoch;
+  }
+
+  async isAncestor(ancestorSha: string, descendantSha: string): Promise<boolean> {
+    return this.queue.enqueue(() => this.objects.isAncestor(ancestorSha, descendantSha));
+  }
+
   private async autoRebaseConflictFreeBranchesInternal(
     preferredDeviceIpns?: string | null
   ): Promise<BranchReconcileResult> {
+    this.remoteApplyEpoch++;
     const localIpns = preferredDeviceIpns?.trim() || this.deviceIpns;
     const raw = await this.reconciler.reconcile({
       localIpns,

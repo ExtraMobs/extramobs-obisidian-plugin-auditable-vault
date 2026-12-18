@@ -90,6 +90,11 @@ export interface IGitAuditEngine {
   /** Recupera o ponteiro de edição ativo a partir da branch `edit_<branchName>` no Git. */
   getEditPointer(vaultPath: string): Promise<EditPointer | null>;
 
+  /** Contador que muda sempre que histórico remoto é aplicado (fast-forward/merge das branches locais). */
+  getRemoteApplyEpoch?(): number;
+
+  isAncestor?(ancestorSha: string, descendantSha: string): Promise<boolean>;
+
   /** Commit recente das branches deste dispositivo com exatamente este conteúdo (mesma árvore), se houver. */
   findLocalCommitWithContent?(
     vaultPath: string,

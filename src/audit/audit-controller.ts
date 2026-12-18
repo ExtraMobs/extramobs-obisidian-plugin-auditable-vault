@@ -32,6 +32,7 @@ export class AuditController {
   private readonly openGroupMessages = new Map<string, string>();
   private readonly queue = new AsyncSerialQueue();
   private readonly drafts: DraftQueue;
+  private readonly seenRemoteApplyEpoch = new Map<string, number>();
 
   constructor(
     private readonly engine: IGitAuditEngine,
@@ -221,6 +222,21 @@ export class AuditController {
       this.drafts.clearStale(vaultPath, cutoffSeq);
       return this.recordExternalArrivalInternal(vaultPath, content);
     });
+  }
+
+  /**
+   * Nota recém-aberta: só é chegada externa se o editor já mostra exatamente o disco. Se diferirem, o
+   * Obsidian ainda não salvou a última digitação (disco atrasado) e nada deve ser registrado.
+   */
+  async recordExternalArrivalOnOpen(
+    vaultPath: string,
+    editorContent: string,
+    diskContent: string
+  ): Promise<"unchanged" | "known" | "external"> {
+    if (editorContent !== diskContent || this.isEditingActive(vaultPath)) {
+      return "unchanged";
+    }
+    return this.recordExternalArrival(vaultPath, diskContent);
   }
 
   /**
@@ -597,6 +613,8 @@ export class AuditController {
       return null;
     }
 
+    await this.adoptRemoteAdvanceIfNeeded(vaultPath);
+
     // Nunca sobrescrever via amend uma nota com conteúdo por uma nota vazia
     if (this.openGroups.has(vaultPath) && (prevContent?.length ?? 0) > 0 && content.length === 0) {
       this.clearOpenGroup(vaultPath);
@@ -618,6 +636,7 @@ export class AuditController {
   }
 
   private async sealOpenGroupMessageIfNeeded(vaultPath: string, message: string): Promise<void> {
+    await this.adoptRemoteAdvanceIfNeeded(vaultPath);
     if (!this.openGroups.has(vaultPath)) return;
     if (this.openGroupMessages.get(vaultPath) === message) return;
 
@@ -628,6 +647,26 @@ export class AuditController {
     const res = await this.engine.amendFile(vaultPath, cursor.activeBranch, content, message);
     this.openGroupMessages.set(vaultPath, message);
     await this.moveCursorTo(vaultPath, res.branchName, res.commitSha, content, true);
+  }
+
+  /**
+   * A sincronização pode avançar a branch desta nota (fast-forward ou merge) enquanto o usuário digita,
+   * sem mover o cursor. Antes de gravar, adota a nova ponta e fecha o grupo: assim o próximo commit é
+   * filho dela, em vez de um `--amend` que apagaria o merge ou de uma bifurcação falsa.
+   */
+  private async adoptRemoteAdvanceIfNeeded(vaultPath: string): Promise<void> {
+    const epoch = this.engine.getRemoteApplyEpoch?.();
+    if (epoch === undefined || this.seenRemoteApplyEpoch.get(vaultPath) === epoch) return;
+    this.seenRemoteApplyEpoch.set(vaultPath, epoch);
+
+    const cursor = this.cursors.get(vaultPath);
+    if (!cursor) return;
+    const pointer = await this.engine.getEditPointer(vaultPath);
+    if (!pointer || pointer.activeCommitSha === cursor.activeCommitSha) return;
+    if (!(await this.engine.isAncestor?.(cursor.activeCommitSha, pointer.activeCommitSha))) return;
+
+    this.clearOpenGroup(vaultPath);
+    this.cursors.set(vaultPath, { ...pointer });
   }
 
   private clearOpenGroup(vaultPath: string): void {

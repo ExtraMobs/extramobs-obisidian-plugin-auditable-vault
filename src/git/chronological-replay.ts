@@ -29,6 +29,8 @@ export interface ReplayContext {
 export interface ReplayResult {
   rebasedBranches: string[];
   deletedPaths: string[];
+  /** Caminhos (`pathKey`) que têm renomeação ou exclusão no histórico. */
+  historyOpPathKeys: string[];
 }
 
 interface ActiveBranchRef {
@@ -565,8 +567,18 @@ export async function replayChronologicalOperations(
     }
   }
 
+  const historyOpPathKeys = new Set<string>();
+  for (const op of ordered) {
+    if (op.kind === "delete") historyOpPathKeys.add(op.pathKey);
+    if (op.kind === "rename") {
+      historyOpPathKeys.add(op.oldPathKey);
+      historyOpPathKeys.add(op.newPathKey);
+    }
+  }
+
   return {
     rebasedBranches,
     deletedPaths,
+    historyOpPathKeys: Array.from(historyOpPathKeys),
   };
 }
