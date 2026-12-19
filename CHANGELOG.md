@@ -2,14 +2,14 @@
 
 Todas as mudanças notáveis deste projeto serão documentadas neste arquivo.
 
-## [Não publicado]
+## [0.0.7] - 2026-12-18
 
 ### Corrigido
 - **Notas que já existiam antes do plugin não sincronizavam** até serem abertas. Ao abrir o cofre, o plugin agora dá histórico a toda nota que ainda não tem, antes de conectar a cadeia.
 - **Mudanças feitas fora do Obsidian se perdiam.** Uma nota alterada com o app fechado ou por outro programa não entrava no histórico, e a próxima edição vinda de outro aparelho a sobrescrevia sem registro. Agora ela é registrada como chegada externa ao abrir o cofre e, com o app aberto, sempre que muda fora do editor.
 - **Nota que nunca terminava de sincronizar.** Se a gravação de um objeto do histórico fosse interrompida (o Android suspende ou fecha o app com frequência), ficava um arquivo vazio que o plugin tratava como presente. O outro aparelho nunca reenviava esse objeto e a nota não aparecia. Agora um objeto vazio ou corrompido conta como ausente: ele é pedido de novo e regravado, mesmo quando os dois aparelhos já estão com o mesmo estado.
-
-## [0.0.7] - 2026-12-18
+- **Plugin não iniciava ao reabrir o app depois de ativar a cadeia.** A raiz do repositório fica cifrada em disco, e o motor tentava lê-la antes de a cadeia ser desbloqueada. Agora ele inicia normalmente, mantém a raiz cifrada intacta até o desbloqueio e só então a atualiza, sem perder a lista de aparelhos nem o reset.
+- **Obsidian Sync detectado sem estar em uso.** O plugin núcleo Sync vem ligado por padrão; agora só conta como outro sincronizador quando está vinculado a um cofre remoto. Antes, notas novas com texto eram marcadas como chegada externa.
 
 ### Alterado
 - **Código reorganizado em módulos de responsabilidade única**, preparando a sincronização de mídias. Sem mudança de comportamento esperada.
@@ -20,10 +20,6 @@ Todas as mudanças notáveis deste projeto serão documentadas neste arquivo.
   - Uma regra única define quais arquivos têm histórico (`src/vault/tracked-files.ts`).
 - Mensagens da cadeia enviadas pelo próprio aparelho são ignoradas de forma uniforme.
 - Testes divididos por área.
-
-### Corrigido
-- **Plugin não iniciava ao reabrir o app depois de ativar a cadeia.** A raiz do repositório fica cifrada em disco, e o motor tentava lê-la antes de a cadeia ser desbloqueada. Agora ele inicia normalmente, mantém a raiz cifrada intacta até o desbloqueio e só então a atualiza, sem perder a lista de aparelhos nem o reset.
-- **Obsidian Sync detectado sem estar em uso.** O plugin núcleo Sync vem ligado por padrão; agora só conta como outro sincronizador quando está vinculado a um cofre remoto. Antes, notas novas com texto eram marcadas como chegada externa.
 
 **Full Changelog**: https://github.com/ExtraMobs/extramobs-obisidian-plugin-auditable-vault/compare/0.0.6...0.0.7
 
