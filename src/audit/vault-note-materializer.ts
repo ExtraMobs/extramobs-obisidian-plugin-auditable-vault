@@ -3,6 +3,7 @@ import { normalizeVaultPath } from "../git/branch-naming";
 import { formatCommitMessage } from "../git/commit-message";
 import type { DiskGitEngine, MaterializedVaultFile } from "../git/disk-git-engine";
 import { dirnamePosix } from "../git/storage-adapter";
+import { isMediaPath } from "../vault/tracked-files";
 import type { AuditController } from "./audit-controller";
 
 const DEFAULT_CAR_EXPORT_FILENAME = "auditable-vault-export.car";
@@ -27,6 +28,12 @@ export interface MaterializeOptions {
   writeFiles?: boolean;
 }
 
+/** Mídias não viram arquivo pelo materializador (o histórico só tem o ponteiro): ficam com o coordenador de mídias. */
+export interface MaterializerMediaHooks {
+  onRemoteMedia(items: MaterializedVaultFile[]): void;
+  beforeRemoteDelete(vaultPath: string): Promise<void>;
+}
+
 export interface MaterializeResult {
   createdCount: number;
   updatedCount: number;
@@ -42,14 +49,22 @@ export class VaultNoteMaterializer {
   constructor(
     private readonly app: App,
     private readonly engine: DiskGitEngine,
-    private readonly controller: AuditController
+    private readonly controller: AuditController,
+    private readonly media: MaterializerMediaHooks | null = null
   ) {}
+
+  /** Separa as mídias (entregues ao coordenador, se as notas forem gravadas) das notas. */
+  private splitMedia(files: MaterializedVaultFile[], options?: MaterializeOptions): MaterializedVaultFile[] {
+    const media = files.filter((f) => isMediaPath(f.vaultPath));
+    if (media.length > 0 && options?.writeFiles !== false) this.media?.onRemoteMedia(media);
+    return files.filter((f) => !isMediaPath(f.vaultPath));
+  }
 
   async materializeActiveFiles(
     preferredDeviceIpns?: string | null,
     options?: MaterializeOptions
   ): Promise<MaterializeResult> {
-    const activeFiles = await this.engine.collectActiveVaultFiles(preferredDeviceIpns);
+    const activeFiles = this.splitMedia(await this.engine.collectActiveVaultFiles(preferredDeviceIpns), options);
     let createdCount = 0;
     let updatedCount = 0;
     const conflicts: string[] = [];
@@ -78,7 +93,8 @@ export class VaultNoteMaterializer {
   ): Promise<MaterializeResult & { updatedContent?: string }> {
     const target = normalizeVaultPath(vaultPath);
     const activeFiles = await this.engine.collectActiveVaultFiles(preferredDeviceIpns);
-    const item = activeFiles.find((f) => normalizeVaultPath(f.vaultPath) === target);
+    const found = activeFiles.find((f) => normalizeVaultPath(f.vaultPath) === target);
+    const item = found ? this.splitMedia([found], options)[0] : undefined;
     if (!item) {
       return { createdCount: 0, updatedCount: 0, conflicts: [], updatedFiles: [] };
     }
@@ -103,6 +119,7 @@ export class VaultNoteMaterializer {
       if (!vaultPath || seen.has(vaultPath)) continue;
       seen.add(vaultPath);
 
+      await this.media?.beforeRemoteDelete(vaultPath);
       await this.controller.withSuppressed(vaultPath, async () => {
         const existing = this.app.vault.getAbstractFileByPath(vaultPath);
         if (existing instanceof TFile) {

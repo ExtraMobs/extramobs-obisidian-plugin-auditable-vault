@@ -180,17 +180,21 @@ export class MediaService {
   }
 
   /** Deixa no cofre a versão do ponteiro ativo: baixa se faltar ou estiver desatualizada. */
-  async ensureLocal(vaultPath: string, pointerText?: string): Promise<EnsureResult> {
+  async ensureLocal(vaultPath: string, knownPointer?: MediaPointer): Promise<EnsureResult> {
     return this.queue.enqueue(async () => {
-      const pointer = pointerText
-        ? parseMediaPointer(pointerText)
-        : ((await this.readActivePointer(vaultPath))?.pointer ?? null);
+      const pointer = knownPointer ?? (await this.readActivePointer(vaultPath))?.pointer ?? null;
       if (!pointer) return "unavailable";
 
-      const current = await this.options.vault.readBinary(vaultPath);
+      // Caminho rápido (cada abertura de nota passa aqui): arquivo igual ao último visto, sem reler nem recalcular o hash
+      const known = this.store.getPath(vaultPath);
+      const stat = await this.options.vault.stat(vaultPath);
+      if (known?.sha === pointer.sha256Hex && stat && known.size === stat.size && known.mtime === stat.mtime) {
+        return "present";
+      }
+
+      const current = stat ? await this.options.vault.readBinary(vaultPath) : null;
       if (current) {
         const currentSha = await sha256Hex(current);
-        const stat = await this.options.vault.stat(vaultPath);
         if (currentSha === pointer.sha256Hex) {
           if (!this.store.hasBlob(currentSha)) await this.store.registerBlob(await encodeMedia(current));
           await this.store.setPath(vaultPath, { sha: currentSha, size: current.byteLength, mtime: stat?.mtime ?? 0 });
@@ -210,8 +214,8 @@ export class MediaService {
 
       if (current) await this.archiveVaultVersion(vaultPath);
       await this.options.vault.writeBinary(vaultPath, content);
-      const stat = await this.options.vault.stat(vaultPath);
-      await this.store.setPath(vaultPath, { sha: pointer.sha256Hex, size: content.byteLength, mtime: stat?.mtime ?? 0 });
+      const written = await this.options.vault.stat(vaultPath);
+      await this.store.setPath(vaultPath, { sha: pointer.sha256Hex, size: content.byteLength, mtime: written?.mtime ?? 0 });
       return "downloaded";
     });
   }

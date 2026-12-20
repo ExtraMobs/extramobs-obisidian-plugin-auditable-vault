@@ -34,6 +34,7 @@ export class VaultEventHandlers {
     this.registerEditorExtension();
     this.registerWorkspaceEvents();
     this.registerVaultEvents();
+    this.registerMediaEvents();
     this.registerWindowEvents();
   }
 
@@ -143,6 +144,25 @@ export class VaultEventHandlers {
           });
       })
     );
+  }
+
+  /** Mídias citadas pelas notas entram no histórico; mudanças, renomeações e exclusões delas também. */
+  private registerMediaEvents(): void {
+    const media = () => this.services()?.media;
+    let initialScanDone = false;
+    this.plugin.registerEvent(
+      this.app.metadataCache.on("resolved", () => {
+        if (initialScanDone) return;
+        initialScanDone = true;
+        void media()?.trackReferenced().catch((err) => console.error("Falha ao registrar mídias:", err));
+      })
+    );
+    this.plugin.registerEvent(this.app.metadataCache.on("resolve", (file) => media()?.handleNoteResolved(file)));
+    this.app.workspace.onLayoutReady(() => {
+      this.plugin.registerEvent(this.app.vault.on("modify", (file) => media()?.handleModify(file)));
+    });
+    this.plugin.registerEvent(this.app.vault.on("rename", (file, oldPath) => media()?.handleRename(file, oldPath)));
+    this.plugin.registerEvent(this.app.vault.on("delete", (file) => media()?.handleDelete(file)));
   }
 
   private registerWindowEvents(): void {
@@ -269,6 +289,7 @@ export class VaultEventHandlers {
 
     const content = await readCurrentNoteContent(this.app, currentFile);
     await s.controller.ensureFileTracked(currentFile.path, content);
+    void s.media.downloadForNote(currentFile).catch((err) => console.error("Falha ao baixar mídias da nota:", err));
     // Nota aberta diferente do histórico sem edição local: mudou por fora (ex.: com o app fechado)
     if (this.isExternalFileSync()) {
       const diskContent = await this.app.vault.read(currentFile);

@@ -1,8 +1,15 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  AuditController,
+  createGitSyncChainManager,
   createInMemoryStorage,
+  createSharedMockNetwork,
   DiskGitEngine,
+  generateChainSaltHex,
+  MockTFile,
+  resolveMediaLink,
+  VaultNoteMaterializer,
   formatMediaPointer,
   generateLocalDeviceIpns,
   isMediaPath,
@@ -256,5 +263,79 @@ describe("media: history and transfer between devices", () => {
     await a.service.remove("new.png");
     assert.equal(a.service.isKnown("new.png"), false);
     assert.equal((await a.engine.collectActiveVaultFiles()).length, 0);
+  });
+});
+
+describe("media: link resolution for files not in the vault yet", () => {
+  const candidates = ["anexos/foto.png", "Pasta/anexos/foto.png", "outra/imagem.jpg", "Pasta/doc.pdf"];
+  it("resolves relative, absolute and name-only links like Obsidian", () => {
+    assert.equal(resolveMediaLink("anexos/foto.png", "Pasta/Nota.md", candidates), "Pasta/anexos/foto.png");
+    assert.equal(resolveMediaLink("anexos/foto.png", "Raiz.md", candidates), "anexos/foto.png");
+    assert.equal(resolveMediaLink("foto.png", "x/Nota.md", candidates), "anexos/foto.png");
+    assert.equal(resolveMediaLink("imagem.jpg#page=2", "Nota.md", candidates), "outra/imagem.jpg");
+    assert.equal(resolveMediaLink("doc%20.pdf", "Nota.md", candidates), null);
+    assert.equal(resolveMediaLink("../doc.pdf", "Pasta/sub/Nota.md", candidates), "Pasta/doc.pdf");
+    assert.equal(resolveMediaLink("nada.png", "Nota.md", candidates), null);
+  });
+});
+
+describe("media: end to end through the sync chain", () => {
+  it("syncs the pointer with the note, never writes it as text, and downloads the content by CID", async () => {
+    const net = createSharedMockNetwork();
+    const peers = [];
+    const a = await createDevice(peers);
+    const b = await createDevice(peers);
+    const content = bytes(CHUNK + 999, 3);
+    a.vault.put("anexos/foto.png", content);
+
+    const notesB = new Map();
+    const appB = {
+      vault: {
+        adapter: { exists: async (p) => notesB.has(p) },
+        getAbstractFileByPath: (p) => (notesB.has(p) ? new MockTFile(p) : null),
+        read: async (file) => notesB.get(file.path),
+        modify: async (file, text) => notesB.set(file.path, text),
+        create: async (p, text) => {
+          notesB.set(p, text);
+          return new MockTFile(p);
+        },
+        createFolder: async () => {},
+      },
+    };
+    const received = [];
+    const controllerA = new AuditController(a.engine, { cursors: {} }, async () => {}, 0);
+    const controllerB = new AuditController(b.engine, { cursors: {} }, async () => {}, 0);
+    const matB = new VaultNoteMaterializer(appB, b.engine, controllerB, {
+      onRemoteMedia: (items) => received.push(...items),
+      beforeRemoteDelete: async () => {},
+    });
+
+    const managerA = createGitSyncChainManager(a.engine, net.createTransport(a.engine, "12D3KooWMA"));
+    const managerB = createGitSyncChainManager(b.engine, net.createTransport(b.engine, "12D3KooWMB"));
+    const salt = generateChainSaltHex();
+    const ipnsA = a.engine.getDeviceIpns();
+    const ipnsB = b.engine.getDeviceIpns();
+    await managerA.connect({ topic: "media", deviceIpns: ipnsA, deviceName: "PC", chainSaltHex: salt }, { password: "pw" });
+    await managerB.connect({ topic: "media", deviceIpns: ipnsB, deviceName: "Cel", chainSaltHex: salt }, { password: "pw" });
+
+    await controllerA.ensureFileTracked("Nota.md", "![[foto.png]]\n");
+    assert.equal(await a.service.track("anexos/foto.png"), "committed");
+    await managerA.publishCurrentRoot();
+    for (let i = 0; i < 60 && (await b.engine.collectActiveVaultFiles(ipnsB)).length < 2; i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    const mat = await matB.materializeActiveFiles(ipnsB);
+    assert.equal(notesB.get("Nota.md"), "![[foto.png]]\n");
+    assert.equal(notesB.has("anexos/foto.png"), false, "o ponteiro nunca vira arquivo de texto");
+    assert.equal(mat.createdCount, 1);
+    assert.deepEqual(received.map((i) => i.vaultPath), ["anexos/foto.png"]);
+
+    const pointer = parseMediaPointer(received[0].content);
+    assert.equal(await b.service.ensureLocal("anexos/foto.png", pointer), "downloaded");
+    assert.deepEqual(b.vault.files.get("anexos/foto.png").content, content);
+
+    await managerA.disconnect?.();
+    await managerB.disconnect?.();
   });
 });

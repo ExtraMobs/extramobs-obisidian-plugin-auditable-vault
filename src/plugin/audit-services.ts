@@ -5,6 +5,9 @@ import { VaultNoteMaterializer } from "../audit/vault-note-materializer";
 import { DiskGitEngine } from "../git/disk-git-engine";
 import { ObsidianVaultStorageAdapter } from "../git/storage-adapter";
 import type { IpldRepoBridge } from "../ipld/ipld-repo-bridge";
+import { createObsidianMediaVault, MediaCoordinator } from "../media/media-coordinator";
+import { MediaService } from "../media/media-service";
+import { MediaStore } from "../media/media-store";
 import type { AuditPluginSettings } from "../settings/settings-model";
 import { SyncOrchestrator } from "../sync/sync-orchestrator";
 import { isTrackedNoteFile } from "./workspace-notes";
@@ -16,6 +19,7 @@ export interface AuditServices {
   materializer: VaultNoteMaterializer;
   sync: SyncOrchestrator;
   syncLogStore: SyncLogStore;
+  media: MediaCoordinator;
 }
 
 export interface AuditServicesOptions {
@@ -59,8 +63,9 @@ export async function createAuditServices(options: AuditServicesOptions): Promis
   const { app, pluginDir } = options;
   const settings = options.getSettings();
 
+  const repoStorage = new ObsidianVaultStorageAdapter(app.vault.adapter, `${pluginDir}/audit-repo`);
   const engine = new DiskGitEngine({
-    storage: new ObsidianVaultStorageAdapter(app.vault.adapter, `${pluginDir}/audit-repo`),
+    storage: repoStorage,
     authorName: settings.authorName,
     authorEmail: settings.authorEmail,
     deviceIpns: settings.syncChain.deviceIpns,
@@ -80,6 +85,31 @@ export async function createAuditServices(options: AuditServicesOptions): Promis
 
   const controller = new AuditController(engine, options.auditState, options.onAuditStateChanged);
 
+  const mediaVault = createObsidianMediaVault(app, controller);
+  const mediaStore = new MediaStore(repoStorage, mediaVault);
+  await mediaStore.load();
+  let sync: SyncOrchestrator | null = null;
+  let media: MediaCoordinator | null = null;
+  const mediaService = new MediaService({
+    engine,
+    store: mediaStore,
+    vault: mediaVault,
+    fetchBlock: (cid) => sync?.fetchMediaBlock(cid) ?? Promise.resolve(null),
+    getMaxBytes: () => Math.round(options.getSettings().syncChain.mediaMaxSizeMb * 1024 * 1024),
+    onCommitted: () => {
+      media?.invalidatePointers();
+      sync?.scheduler.scheduleAutoSyncPublish();
+    },
+  });
+  media = new MediaCoordinator({
+    app,
+    engine,
+    controller,
+    media: mediaService,
+    getDownloadMode: () => options.getSettings().syncChain.mediaDownload,
+  });
+  const mediaCoordinator = media;
+
   // Fora do onload: limpeza pesada e depois o histórico alinhado ao disco. A cadeia só conecta depois:
   // antes, a limpeza apagaria blocos recém-baixados ainda sem ref, e uma nota vinda de outro aparelho
   // poderia sobrescrever uma mudança feita com o app fechado antes de ela entrar no histórico
@@ -92,9 +122,11 @@ export async function createAuditServices(options: AuditServicesOptions): Promis
       .pruneUnreachableObjects()
       .catch(() => 0)
       .then(() => reconcileVaultWithHistory(app, controller))
+      .then(() => mediaCoordinator.trackReferenced())
+      .catch((err) => console.error("Falha ao alinhar mídias com o histórico:", err))
       .finally(() => markStartupDone());
   });
-  const materializer = new VaultNoteMaterializer(app, engine, controller);
+  const materializer = new VaultNoteMaterializer(app, engine, controller, mediaCoordinator);
 
   // Uma pasta por dispositivo: sincronizadores de arquivos não misturam nem sobrescrevem logs de outro aparelho
   const syncLogStore = new SyncLogStore({
@@ -107,7 +139,7 @@ export async function createAuditServices(options: AuditServicesOptions): Promis
   });
   void syncLogStore.pruneExpired().catch(() => {});
 
-  const sync = new SyncOrchestrator({
+  sync = new SyncOrchestrator({
     app,
     engine,
     controller,
@@ -119,7 +151,8 @@ export async function createAuditServices(options: AuditServicesOptions): Promis
     onBifurcation: options.onBifurcation,
     beforeConnect: () => startupWork,
     isExternalFileSync: options.isExternalFileSync,
+    mediaProvider: mediaStore,
   });
 
-  return { engine, controller, materializer, sync, syncLogStore };
+  return { engine, controller, materializer, sync, syncLogStore, media: mediaCoordinator };
 }

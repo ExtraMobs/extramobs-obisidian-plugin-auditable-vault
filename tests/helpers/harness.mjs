@@ -179,6 +179,7 @@ export * as mediaCodec from ${JSON.stringify(join(projectRoot, "src/media/media-
 export { formatMediaPointer, parseMediaPointer } from ${JSON.stringify(join(projectRoot, "src/media/media-pointer.ts"))};
 export { MediaStore } from ${JSON.stringify(join(projectRoot, "src/media/media-store.ts"))};
 export { MediaService } from ${JSON.stringify(join(projectRoot, "src/media/media-service.ts"))};
+export { resolveMediaLink } from ${JSON.stringify(join(projectRoot, "src/media/media-links.ts"))};
 export { computeLineDiff, computeDiffStats } from ${JSON.stringify(join(projectRoot, "src/ui/text-diff.ts"))};
 `
 );
@@ -239,6 +240,7 @@ export const {
   parseMediaPointer,
   MediaStore,
   MediaService,
+  resolveMediaLink,
   formatCommitMessage,
   parseCommitMessage,
   presentCommit,

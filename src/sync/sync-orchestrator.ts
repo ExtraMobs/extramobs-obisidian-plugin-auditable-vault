@@ -3,6 +3,7 @@ import {
   generateChainSaltHex,
   HeliaP2pTransport,
   HybridChainAuth,
+  type IMediaBlockProvider,
   randomHex,
   SyncChainManager,
   type RepoResetState,
@@ -14,6 +15,7 @@ import {
   type SyncNetworkStats,
   type SyncTransportStatus,
 } from "extramobs-sync-chain";
+import type { CID } from "multiformats/cid";
 import type { AuditController } from "../audit/audit-controller";
 import type { MaterializeResult, VaultNoteMaterializer } from "../audit/vault-note-materializer";
 import { replaceEditorContent } from "../editor/cm6-audit-extension";
@@ -44,6 +46,8 @@ export interface SyncOrchestratorDeps {
   beforeConnect?: () => Promise<void>;
   /** Notas chegam por outro sincronizador: a cadeia aplica só o histórico, sem gravar/apagar notas. */
   isExternalFileSync?: () => boolean;
+  /** Responde aos outros aparelhos os pedaços de mídia que este tiver. */
+  mediaProvider?: IMediaBlockProvider;
 }
 
 /**
@@ -55,14 +59,16 @@ export class SyncOrchestrator {
   readonly scheduler: SyncScheduler;
   private readonly ipldBridge: IpldRepoBridge;
   private readonly syncManager: SyncChainManager<ImportCarResult>;
+  private readonly transport: HeliaP2pTransport;
   private sessionChainCredentials: SerializedChainCredentials | null = null;
   private joinProgress: JoinProgress | null = null;
 
   constructor(private readonly deps: SyncOrchestratorDeps) {
     this.ipldBridge = deps.engine.getIpldBridge();
+    this.transport = new HeliaP2pTransport(this.ipldBridge.getBlockstore(), deps.mediaProvider ?? null);
     this.syncManager = createGitSyncChainManager(
       deps.engine,
-      new HeliaP2pTransport(this.ipldBridge.getBlockstore()),
+      this.transport,
       this.createChainEvents(),
       { logger: deps.syncLogger, getJoinedAt: () => deps.getSettings().syncChain.joinedAt }
     );
@@ -187,6 +193,12 @@ export class SyncOrchestrator {
     details?: string
   ): void {
     this.deps.syncLogger?.log({ level, direction, operation, summary, details });
+  }
+
+  /** Pedaço de mídia pedido aos aparelhos da cadeia; `null` desconectado ou se ninguém tiver. */
+  async fetchMediaBlock(cid: CID): Promise<Uint8Array | null> {
+    if (this.transport.getStatus() !== "connected") return null;
+    return this.transport.fetchMediaBlock(cid);
   }
 
   getStatus(): SyncTransportStatus {

@@ -19,7 +19,13 @@ export interface SyncChainSettings {
   joinedAt: number;
   /** Notas já chegam por outro sincronizador (iCloud, Syncthing…): a cadeia P2P leva só o histórico. */
   externalFileSync: ExternalFileSyncMode;
+  /** Quando baixar as mídias vindas de outros aparelhos: ao abrir a nota que as cita, ou todas sozinhas. */
+  mediaDownload: MediaDownloadMode;
+  /** Tamanho máximo de cada mídia, em MB; 0 = sem limite. */
+  mediaMaxSizeMb: number;
 }
+
+export type MediaDownloadMode = "on-demand" | "automatic";
 
 export interface SyncChainPeerView {
   ipnsKey: string;
@@ -56,6 +62,8 @@ export type DeviceLocalSettings = Pick<
   | "rememberCredentials"
   | "savedCredentials"
   | "externalFileSync"
+  | "mediaDownload"
+  | "mediaMaxSizeMb"
 >;
 
 export function splitDeviceLocalSettings(settings: AuditPluginSettings): {
@@ -69,6 +77,8 @@ export function splitDeviceLocalSettings(settings: AuditPluginSettings): {
     rememberCredentials,
     savedCredentials,
     externalFileSync,
+    mediaDownload,
+    mediaMaxSizeMb,
     ...sharedSync
   } = settings.syncChain;
   return {
@@ -80,6 +90,8 @@ export function splitDeviceLocalSettings(settings: AuditPluginSettings): {
       rememberCredentials,
       savedCredentials,
       externalFileSync,
+      mediaDownload,
+      mediaMaxSizeMb,
     },
   };
 }
@@ -99,6 +111,8 @@ export const DEFAULT_SYNC_CHAIN_SETTINGS: SyncChainSettings = {
   knownPeerEndpoints: [],
   joinedAt: 0,
   externalFileSync: "auto",
+  mediaDownload: "on-demand",
+  mediaMaxSizeMb: 0,
 };
 
 export const DEFAULT_SETTINGS: AuditPluginSettings = {
@@ -186,6 +200,11 @@ function sanitizeSyncChainSettings(raw?: Partial<SyncChainSettings> | null): Syn
         : 0,
     externalFileSync:
       raw?.externalFileSync === "on" || raw?.externalFileSync === "off" ? raw.externalFileSync : "auto",
+    mediaDownload: raw?.mediaDownload === "automatic" ? "automatic" : "on-demand",
+    mediaMaxSizeMb:
+      typeof raw?.mediaMaxSizeMb === "number" && Number.isFinite(raw.mediaMaxSizeMb) && raw.mediaMaxSizeMb > 0
+        ? raw.mediaMaxSizeMb
+        : 0,
   };
 }
 
