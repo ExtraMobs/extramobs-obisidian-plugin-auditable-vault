@@ -69,6 +69,8 @@ export class MediaService {
       const pointer = text === null ? null : parseMediaPointer(text);
       return pointer ? { pointer, commitSha: edit.activeCommitSha } : null;
     }
+    // Mídia nova (sem histórico em nenhum aparelho): evita calcular o estado do cofre inteiro
+    if ((await this.engine.listBranches(vaultPath)).length === 0) return null;
     return (await this.activePointers()).get(vaultPath) ?? null;
   }
 

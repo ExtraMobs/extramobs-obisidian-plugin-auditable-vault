@@ -2,6 +2,15 @@
 
 Todas as mudanças notáveis deste projeto serão documentadas neste arquivo.
 
+## [Não publicado]
+
+### Adicionado
+- **Sincronização de mídias** (imagens, PDFs, áudio…) citadas nas notas com `![[...]]` ou link. Arquivos que nenhuma nota cita ficam de fora.
+  - O histórico guarda só um ponteiro de cada versão, como o Git LFS; o conteúdo viaja cifrado entre os aparelhos da cadeia, em pedaços conferidos pelo hash.
+  - Por padrão a mídia é baixada ao abrir a nota que a cita, na ordem em que aparece. Há um modo automático que baixa todas (útil num computador que guarda tudo).
+  - Sem limite de tamanho por padrão; dá para configurar um limite em MB.
+  - A versão atual não ocupa espaço extra: é cifrada na hora a partir do arquivo do cofre. Versões substituídas ou apagadas por outro aparelho ficam guardadas cifradas, e qualquer aparelho da cadeia pode pedi-las.
+
 ## [0.0.7] - 2026-12-18
 
 ### Corrigido
