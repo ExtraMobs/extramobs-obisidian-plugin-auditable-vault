@@ -7,7 +7,7 @@ import {
   UTF8_DECODER,
   UTF8_ENCODER,
 } from "extramobs-sync-chain";
-import { isTrackedNotePath } from "../vault/tracked-files";
+import { isTrackedHistoryPath } from "../vault/tracked-files";
 import { normalizeVaultPath } from "./branch-naming";
 import { joinPosix, type IBinaryStorageAdapter } from "./storage-adapter";
 import type { AuditCommit } from "./types";
@@ -256,7 +256,7 @@ export class GitObjectStore {
     return (await this.findTrackedFileInTree(rootTreeSha))?.content ?? null;
   }
 
-  /** Lê o arquivo rastreado (`isTrackedNotePath`) de um commit junto com seu caminho real no vault. */
+  /** Lê o arquivo rastreado (`isTrackedHistoryPath`) de um commit junto com seu caminho real no vault. */
   async readTrackedFileAtCommit(commitSha: string): Promise<{ vaultPath: string; content: string } | null> {
     const treeSha = parseTreeSha(await this.readCommitText(commitSha));
     return treeSha ? this.findTrackedFileInTree(treeSha) : null;
@@ -499,7 +499,7 @@ export class GitObjectStore {
   ): AsyncGenerator<{ vaultPath: string; sha: string }> {
     for (const entry of await this.readTreeEntries(treeSha)) {
       const nextPath = prefix ? `${prefix}/${entry.name}` : entry.name;
-      if (entry.kind === "blob" && isTrackedNotePath(entry.name)) {
+      if (entry.kind === "blob" && isTrackedHistoryPath(entry.name)) {
         yield { vaultPath: nextPath, sha: entry.sha };
       }
       if (entry.kind === "tree") {

@@ -174,7 +174,11 @@ export { TimestampMergeReconciler } from ${JSON.stringify(join(projectRoot, "src
 export { formatCommitMessage, parseCommitMessage } from ${JSON.stringify(join(projectRoot, "src/git/commit-message.ts"))};
 export { presentCommit } from ${JSON.stringify(join(projectRoot, "src/ui/commit-presenter.ts"))};
 export { formatLocalDateTime } from ${JSON.stringify(join(projectRoot, "src/ui/time-format.ts"))};
-export { isTrackedNotePath } from ${JSON.stringify(join(projectRoot, "src/vault/tracked-files.ts"))};
+export { isTrackedNotePath, isMediaPath, isTrackedHistoryPath } from ${JSON.stringify(join(projectRoot, "src/vault/tracked-files.ts"))};
+export * as mediaCodec from ${JSON.stringify(join(projectRoot, "src/media/media-codec.ts"))};
+export { formatMediaPointer, parseMediaPointer } from ${JSON.stringify(join(projectRoot, "src/media/media-pointer.ts"))};
+export { MediaStore } from ${JSON.stringify(join(projectRoot, "src/media/media-store.ts"))};
+export { MediaService } from ${JSON.stringify(join(projectRoot, "src/media/media-service.ts"))};
 export { computeLineDiff, computeDiffStats } from ${JSON.stringify(join(projectRoot, "src/ui/text-diff.ts"))};
 `
 );
@@ -228,6 +232,13 @@ export const {
   HybridClock,
   formatLocalDateTime,
   isTrackedNotePath,
+  isMediaPath,
+  isTrackedHistoryPath,
+  mediaCodec,
+  formatMediaPointer,
+  parseMediaPointer,
+  MediaStore,
+  MediaService,
   formatCommitMessage,
   parseCommitMessage,
   presentCommit,

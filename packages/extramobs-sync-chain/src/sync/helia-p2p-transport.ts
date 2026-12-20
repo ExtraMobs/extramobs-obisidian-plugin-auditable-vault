@@ -23,6 +23,8 @@ import {
 import {
   fetchBlockDirect,
   fetchDagViaCar,
+  fetchMediaBlockDirect,
+  type IMediaBlockProvider,
   registerDirectBlockProtocols,
   unregisterDirectBlockProtocols,
 } from "./helia-rpc";
@@ -116,7 +118,10 @@ export class HeliaP2pTransport implements ISyncTransport {
   private subscriptionHandler: ((evt: Event) => void) | null = null;
   private selfUpdateHandler: ((evt: Event) => void) | null = null;
 
-  constructor(private readonly blockstore: IDagBlockstore) {}
+  constructor(
+    private readonly blockstore: IDagBlockstore,
+    private readonly mediaProvider: IMediaBlockProvider | null = null
+  ) {}
 
   getStatus(): SyncTransportStatus {
     return this.status;
@@ -342,10 +347,12 @@ export class HeliaP2pTransport implements ISyncTransport {
       pubsub.addEventListener("message", this.messageHandler);
       pubsub.addEventListener("subscription-change", this.subscriptionHandler);
 
-      await registerDirectBlockProtocols(heliaNode, this.blockstore, {
-        wireCipher: config.wireCipher,
-        chainFingerprint: this.chainFingerprint,
-      });
+      await registerDirectBlockProtocols(
+        heliaNode,
+        this.blockstore,
+        { wireCipher: config.wireCipher, chainFingerprint: this.chainFingerprint },
+        this.mediaProvider
+      );
 
       if (config.relayMultiaddrs) {
         for (const addr of config.relayMultiaddrs) {
@@ -496,6 +503,14 @@ export class HeliaP2pTransport implements ISyncTransport {
     }
 
     throw new Error("Falha ao buscar bloco cifrado dos peers da cadeia.");
+  }
+
+  async fetchMediaBlock(cid: CID): Promise<Uint8Array | null> {
+    if (!this.helia || !this.wireCipher) return null;
+    return fetchMediaBlockDirect(this.helia, this.getDirectPeerCandidates(), cid, {
+      wireCipher: this.wireCipher,
+      chainFingerprint: this.chainFingerprint,
+    });
   }
 
   async fetchDag(rootCid: CID, stopAtCids?: Set<string>): Promise<number> {

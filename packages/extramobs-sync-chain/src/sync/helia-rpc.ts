@@ -1,6 +1,7 @@
 import { peerIdFromString } from "@libp2p/peer-id";
 import type { createHelia } from "helia";
 import { CID } from "multiformats/cid";
+import { sha256 } from "multiformats/hashes/sha2";
 import { UTF8_DECODER, UTF8_ENCODER } from "../core/encoding";
 import type { IWireCipher } from "../crypto/block-transform";
 import { decodeCarV1, encodeCarV1 } from "../ipld/car-codec";
@@ -8,6 +9,13 @@ import type { IDagBlockstore } from "../ipld/dag-blockstore";
 
 export const BLOCK_PROTOCOL_V2 = "/extramobs/block/2.0.0";
 export const CAR_PROTOCOL_V2 = "/extramobs/car/2.0.0";
+/** Pedaços de mídia por CID (raw/sha2-256), servidos por quem tiver o arquivo; não passam pelo blockstore Git. */
+export const MEDIA_PROTOCOL_V1 = "/extramobs/media/1.0.0";
+
+/** Quem responde pedidos de mídia: devolve os bytes do bloco ou `null` se não tiver. */
+export interface IMediaBlockProvider {
+  getMediaBlock(cid: CID): Promise<Uint8Array | null>;
+}
 
 const STREAM_CHUNK_BYTES = 64 * 1024;
 const MAX_BLOCK_REQ_BYTES = 4 * 1024;
@@ -69,7 +77,8 @@ function buildRpcAad(
 export async function registerDirectBlockProtocols(
   node: Awaited<ReturnType<typeof createHelia>>,
   blockstore: IDagBlockstore,
-  options: RpcCipherOptions
+  options: RpcCipherOptions,
+  mediaProvider?: IMediaBlockProvider | null
 ): Promise<void> {
   const cipher = options.wireCipher;
   const fp = options.chainFingerprint;
@@ -78,35 +87,10 @@ export async function registerDirectBlockProtocols(
     sendStreamChunked(s, await cipher.encrypt(rawResp, buildRpcAad(fp, protocol, "res")));
   };
 
-  const handleBlock = async (stream: unknown) => {
-    const s = stream as RawLibp2pStream;
-    const protocol = BLOCK_PROTOCOL_V2;
-    const respond = (rawResp: Uint8Array) => sendEncrypted(s, protocol, rawResp);
-
-    try {
-      const rawReq = await readStreamBytes(s, MAX_BLOCK_REQ_BYTES);
-      const reqBytes = await cipher.decrypt(rawReq, buildRpcAad(fp, protocol, "req"));
-      const cidStr = UTF8_DECODER.decode(reqBytes).trim();
-      const parsedCid = CID.parse(cidStr);
-      if (await blockstore.has(parsedCid)) {
-        const block = await blockstore.get(parsedCid);
-        const resp = new Uint8Array(1 + block.byteLength);
-        resp[0] = 1;
-        resp.set(block, 1);
-        await respond(resp);
-      } else {
-        await respond(new Uint8Array([0]));
-      }
-    } catch {
-      try {
-        await respond(new Uint8Array([0]));
-      } catch {
-        // ignore stream send error
-      }
-    } finally {
-      await s.close().catch(() => {});
-    }
-  };
+  const handleBlock = (stream: unknown) =>
+    serveCidRequest(stream as RawLibp2pStream, BLOCK_PROTOCOL_V2, options, async (cid) =>
+      (await blockstore.has(cid)) ? blockstore.get(cid) : null
+    );
 
   const handleCar = async (stream: unknown) => {
     const s = stream as RawLibp2pStream;
@@ -158,6 +142,48 @@ export async function registerDirectBlockProtocols(
   await node.libp2p.handle(CAR_PROTOCOL_V2, (stream) => void handleCar(stream), {
     runOnLimitedConnection: true,
   });
+  if (mediaProvider) {
+    await node.libp2p.handle(
+      MEDIA_PROTOCOL_V1,
+      (stream) =>
+        void serveCidRequest(stream as unknown as RawLibp2pStream, MEDIA_PROTOCOL_V1, options, (cid) =>
+          mediaProvider.getMediaBlock(cid)
+        ),
+      { runOnLimitedConnection: true }
+    );
+  }
+}
+
+/** Responde um pedido cifrado `<cid>` com `[1, ...bytes]` ou `[0]` (não tem / erro). */
+async function serveCidRequest(
+  s: RawLibp2pStream,
+  protocol: string,
+  options: RpcCipherOptions,
+  lookup: (cid: CID) => Promise<Uint8Array | null>
+): Promise<void> {
+  const respond = async (rawResp: Uint8Array) =>
+    sendStreamChunked(s, await options.wireCipher.encrypt(rawResp, buildRpcAad(options.chainFingerprint, protocol, "res")));
+  try {
+    const rawReq = await readStreamBytes(s, MAX_BLOCK_REQ_BYTES);
+    const reqBytes = await options.wireCipher.decrypt(rawReq, buildRpcAad(options.chainFingerprint, protocol, "req"));
+    const block = await lookup(CID.parse(UTF8_DECODER.decode(reqBytes).trim()));
+    if (block) {
+      const resp = new Uint8Array(1 + block.byteLength);
+      resp[0] = 1;
+      resp.set(block, 1);
+      await respond(resp);
+    } else {
+      await respond(new Uint8Array([0]));
+    }
+  } catch {
+    try {
+      await respond(new Uint8Array([0]));
+    } catch {
+      // ignore stream send error
+    }
+  } finally {
+    await s.close().catch(() => {});
+  }
 }
 
 export async function unregisterDirectBlockProtocols(
@@ -165,6 +191,7 @@ export async function unregisterDirectBlockProtocols(
 ): Promise<void> {
   await node.libp2p.unhandle(BLOCK_PROTOCOL_V2).catch(() => {});
   await node.libp2p.unhandle(CAR_PROTOCOL_V2).catch(() => {});
+  await node.libp2p.unhandle(MEDIA_PROTOCOL_V1).catch(() => {});
 }
 
 async function openPeerProtocolStream(
@@ -188,15 +215,16 @@ async function openPeerProtocolStream(
   return stream as unknown as RawLibp2pStream;
 }
 
-export async function fetchBlockDirect(
+/** Pede `cid` aos peers em ordem; aceita a primeira resposta que passar em `accept`. */
+async function requestCidFromPeers(
   node: Awaited<ReturnType<typeof createHelia>>,
-  blockstore: IDagBlockstore,
   candidates: string[],
+  protocol: string,
   cid: CID,
-  options: RpcCipherOptions
+  options: RpcCipherOptions,
+  accept: (bytes: Uint8Array) => Promise<boolean>
 ): Promise<Uint8Array | null> {
   const cipher = options.wireCipher;
-  const protocol = BLOCK_PROTOCOL_V2;
   const plainReq = UTF8_ENCODER.encode(cid.toString());
 
   for (const peerIdStr of candidates) {
@@ -210,14 +238,44 @@ export async function fetchBlockDirect(
       const rawResp = await readStreamBytes(stream);
       const full = await cipher.decrypt(rawResp, buildRpcAad(options.chainFingerprint, protocol, "res"));
       if (full.byteLength < 1 || full[0] !== 1) continue;
-      const blockBytes = full.slice(1);
-      await blockstore.put(cid, blockBytes);
-      return blockBytes;
+      const bytes = full.slice(1);
+      if (await accept(bytes)) return bytes;
     } catch {
       // tenta próximo peer
     }
   }
   return null;
+}
+
+export async function fetchBlockDirect(
+  node: Awaited<ReturnType<typeof createHelia>>,
+  blockstore: IDagBlockstore,
+  candidates: string[],
+  cid: CID,
+  options: RpcCipherOptions
+): Promise<Uint8Array | null> {
+  const bytes = await requestCidFromPeers(node, candidates, BLOCK_PROTOCOL_V2, cid, options, async () => true);
+  if (bytes) await blockstore.put(cid, bytes);
+  return bytes;
+}
+
+/** Bloco de mídia conferido pelo hash do CID: resposta adulterada faz tentar o próximo peer. */
+export async function fetchMediaBlockDirect(
+  node: Awaited<ReturnType<typeof createHelia>>,
+  candidates: string[],
+  cid: CID,
+  options: RpcCipherOptions
+): Promise<Uint8Array | null> {
+  return requestCidFromPeers(node, candidates, MEDIA_PROTOCOL_V1, cid, options, (bytes) =>
+    mediaBlockMatchesCid(cid, bytes)
+  );
+}
+
+export async function mediaBlockMatchesCid(cid: CID, bytes: Uint8Array): Promise<boolean> {
+  if (cid.multihash.code !== sha256.code) return false;
+  const digest = await sha256.digest(bytes);
+  const expected = cid.multihash.digest;
+  return digest.digest.length === expected.length && digest.digest.every((b, i) => b === expected[i]);
 }
 
 export async function fetchDagViaCar(

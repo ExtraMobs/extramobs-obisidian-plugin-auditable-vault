@@ -29,6 +29,8 @@ const DETAIL_DISPLAY_TEXT: Record<CommitDetailCode | "unknown", string> = {
   conflict_merged: "Merge automático entre dispositivos",
   external_sync: "Recebida de outro sincronizador (iCloud, Syncthing…)",
   external_absorbed: "Chegada externa absorvida pelo histórico original",
+  media_added: "Mídia adicionada",
+  media_changed: "Mídia substituída",
   unknown: "Evento desconhecido",
 };
 

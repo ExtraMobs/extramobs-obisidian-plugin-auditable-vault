@@ -15,6 +15,8 @@ export const COMMIT_DETAIL_CODES = [
   "conflict_merged",
   "external_sync",
   "external_absorbed",
+  "media_added",
+  "media_changed",
 ] as const;
 export type CommitDetailCode = (typeof COMMIT_DETAIL_CODES)[number];
 

@@ -67,4 +67,6 @@ export interface ISyncTransport {
   onRemoteRootDiscovered?(listener: SyncRootDiscoveredListener): () => void;
   fetchBlock(cid: CID): Promise<Uint8Array>;
   fetchDag(rootCid: CID, stopAtCids?: Set<string>): Promise<number>;
+  /** Pedaço de mídia por CID, conferido pelo hash; `null` se nenhum peer da cadeia tiver. */
+  fetchMediaBlock?(cid: CID): Promise<Uint8Array | null>;
 }
