@@ -2,7 +2,7 @@
 
 Todas as mudanças notáveis deste projeto serão documentadas neste arquivo.
 
-## [Não publicado]
+## [0.0.8] - 2026-12-20
 
 ### Adicionado
 - **Sincronização de mídias** (imagens, PDFs, áudio…) citadas nas notas com `![[...]]` ou link. Arquivos que nenhuma nota cita ficam de fora.
@@ -10,6 +10,8 @@ Todas as mudanças notáveis deste projeto serão documentadas neste arquivo.
   - Por padrão a mídia é baixada ao abrir a nota que a cita, na ordem em que aparece. Há um modo automático que baixa todas (útil num computador que guarda tudo).
   - Sem limite de tamanho por padrão; dá para configurar um limite em MB.
   - A versão atual não ocupa espaço extra: é cifrada na hora a partir do arquivo do cofre. Versões substituídas ou apagadas por outro aparelho ficam guardadas cifradas, e qualquer aparelho da cadeia pode pedi-las.
+
+**Full Changelog**: https://github.com/ExtraMobs/extramobs-obisidian-plugin-auditable-vault/compare/0.0.7...0.0.8
 
 ## [0.0.7] - 2026-12-18
 
